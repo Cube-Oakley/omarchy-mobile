@@ -6,6 +6,11 @@ up or taken out (omarchy-mobile-display ambient-sleep / ambient-wake).
   watch    follow the tilt and light through iio-sensor-proxy, and proximity
            only when it is dark and the phone is not lying flat (its infrared
            emitter shows through the panel as a dot), until killed
+
+While $XDG_RUNTIME_DIR/omarchy-mobile-sensors-paused exists the sensors are
+let go: a suspend adapter that sleeps under the clock sets it, since samples
+streamed to a sleeping phone wake it at once (the OnePlus 13's sensor hub,
+October 16).
 """
 import os
 from pathlib import Path
@@ -17,6 +22,7 @@ import sys
 import time
 
 DISPLAY = str(Path.home() / '.local/bin/omarchy-mobile-display')
+PAUSE = Path(os.environ.get('XDG_RUNTIME_DIR', '/tmp')) / 'omarchy-mobile-sensors-paused'
 LINE = re.compile(r'(?:Tilt changed: |tilt: )([a-z-]+)|(?:Light changed: |value: )([0-9.]+)|'
                   r'(?:Proximity value changed: |near: )([01])')
 
@@ -94,43 +100,89 @@ def monitor(*sensors):
                             stderr=subprocess.DEVNULL, preexec_fn=die_with_parent)
 
 
+def stop(proc):
+    """Ends a sensor monitor and reaps it (no zombie left behind)."""
+    proc.terminate()
+    try:
+        proc.wait(timeout=5)
+    except subprocess.TimeoutExpired:
+        proc.kill()
+        proc.wait()
+
+
 def watch():
     signal.signal(signal.SIGTERM, lambda *_: sys.exit(0))
-    while not (sensor_ready('HasAccelerometer') and sensor_ready('HasAmbientLight')):
-        time.sleep(3)
-    pocket, motion, proximity = Pocket(), monitor('--accel', '--light'), None
+    pocket = Pocket()
+    while True:
+        # A look for a pickup lasts seconds: notice its start at once (0.5 s
+        # steps here were most of a pocket pull's wait, October 22).
+        while PAUSE.exists():
+            time.sleep(0.1)
+        log('sensors back')
+        while not (sensor_ready('HasAccelerometer') and sensor_ready('HasAmbientLight')):
+            time.sleep(3)
+        if not follow(pocket):
+            return
+
+
+def log(what):
+    """Times of a look, for the wait from a pocket pull to the clock
+    (~/.local/state/omarchy-mobile/ambient.log, kept short)."""
+    path = Path(os.environ.get('XDG_STATE_HOME') or Path.home() / '.local/state') / 'omarchy-mobile/ambient.log'
+    try:
+        if path.exists() and path.stat().st_size > 200_000:
+            path.replace(path.with_suffix('.log.old'))
+        with path.open('a') as f:
+            f.write(f'{time.strftime("%H:%M:%S")}.{int(time.time() % 1 * 1000):03d} {what}\n')
+    except OSError:
+        pass
+
+
+def follow(pocket):
+    """Readings until a pause (True) or the sensor service goes (False)."""
+    motion, proximity = monitor('--accel', '--light'), None
     pending = {}
+    first = set()
     try:
         while motion.poll() is None:
+            if PAUSE.exists():
+                return True
             now = time.monotonic()
             want = pocket.wants_proximity(now)
             if want and proximity is None and sensor_ready('HasProximity'):
                 proximity = monitor('--proximity')
             elif not want and proximity is not None:
-                proximity.terminate()
+                stop(proximity)
                 proximity, pocket.near = None, None
             pipes = [motion.stdout] + ([proximity.stdout] if proximity else [])
             for pipe in select.select(pipes, [], [], 0.5)[0]:
                 data = os.read(pipe.fileno(), 4096)
                 if not data:
-                    return  # the sensor service went away: the shell starts this again
+                    return False  # the sensor service went away: the shell starts this again
                 if b'vanished' in data:
-                    return
+                    return False
                 *lines, pending[pipe] = (pending.get(pipe, b'') + data).split(b'\n')
                 for line in lines:
                     match = LINE.search(line.decode(errors='replace'))
                     if match:
                         tilt, lux, near = match.groups()
+                        kind = 'tilt' if tilt else 'light' if lux else 'proximity'
+                        if kind not in first:
+                            first.add(kind)
+                            log(f'first {kind}' + (f' ({pocket.asleep})' if pocket.asleep else ''))
                         pocket.reading(tilt=tilt, lux=float(lux) if lux else None,
                                        near=(near == '1') if near else None, now=time.monotonic())
             action = pocket.step(time.monotonic())
             if action:
+                log(f'{action} {pocket.asleep or ""}'.strip())
                 subprocess.run([DISPLAY, 'ambient-' + action], timeout=15)
                 print(action, pocket.asleep or '', flush=True)
+        return False
     finally:
-        motion.terminate()
+        stop(motion)
         if proximity:
-            proximity.terminate()
+            stop(proximity)
+            pocket.near = None
 
 
 def main(args):

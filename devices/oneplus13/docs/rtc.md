@@ -35,3 +35,18 @@ is in `out/native-persistent20-usb/rtc-*`. This does not validate long-term
 drift, battery-disconnected retention, RTC alarms or wake from suspend. No RTC
 time/alarm writes, Android offset changes or calibration partition writes
 were needed.
+
+## Network time (October 15)
+
+The anchor was set from the laptop over USB and nothing corrected the
+counter's drift in daily use (the Pixel ran 51 s fast before its sync).
+`scripts/op13-time.py` (the Pixel's `pixel-time`) asks three NTP servers by
+SNTP, uses the fastest answer once two agree within a second, steps the clock
+and writes a new anchor at the counter's next tick, so `rtc-clock.py
+--restore` brings the next boot within a second of network time; the RTC is
+never written. NetworkManager runs it when Wi-Fi or mobile data comes up, at
+most every six hours (`scripts/op13-time-dispatcher.sh`, installed as
+`/etc/NetworkManager/dispatcher.d/54-oneplus13-time`). First sync: the clock
+moved -0.233 s; the anchors three days apart show the counter within about a
+second over 268,660 s. The anchor before it is kept as
+`rtc-anchor.json.before-op13-time-20261015`.

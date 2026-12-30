@@ -11,6 +11,11 @@
  * The registers sit in PMIH0108 (SPMI SID 7) at 0xf000 (config), 0xf100
  * (pattern) and 0xf200 (boost, hardware-follow). The module reaches the PMIC's
  * regmap through its eUSB2 repeater child, so no device-tree change is needed.
+ *
+ * A system suspend stops the motor and refuses new effects until the resume:
+ * the effect's end (ff-memless's timer) and the 5 s guard are timers, which
+ * do not run while the phone sleeps, so a suspend in the middle of a buzz
+ * left the motor running until the next wake (20-30 s, October 23).
  */
 #include <linux/delay.h>
 #include <linux/input.h>
@@ -20,6 +25,7 @@
 #include <linux/of_platform.h>
 #include <linux/platform_device.h>
 #include <linux/regmap.h>
+#include <linux/suspend.h>
 #include <linux/workqueue.h>
 
 #define CFG		0xf000
@@ -61,8 +67,10 @@ struct op13_haptics {
 	struct work_struct work;
 	struct delayed_work guard;
 	struct mutex lock;
+	struct notifier_block pm;
 	u8 amplitude;	/* requested by ff-memless */
 	bool playing;
+	bool asleep;	/* between suspend prepare and its end */
 };
 
 static int hap_write(struct op13_haptics *h, unsigned int reg, u8 val)
@@ -124,11 +132,25 @@ static void hap_work(struct work_struct *work)
 	u8 amplitude = READ_ONCE(h->amplitude);
 
 	mutex_lock(&h->lock);
-	if (amplitude)
+	if (amplitude && !h->asleep)
 		hap_start(h, amplitude);
 	else
 		hap_stop(h);
 	mutex_unlock(&h->lock);
+}
+
+static int hap_pm(struct notifier_block *nb, unsigned long event, void *unused)
+{
+	struct op13_haptics *h = container_of(nb, struct op13_haptics, pm);
+
+	if (event != PM_SUSPEND_PREPARE && event != PM_POST_SUSPEND)
+		return NOTIFY_DONE;
+	mutex_lock(&h->lock);
+	h->asleep = event == PM_SUSPEND_PREPARE;
+	if (h->asleep)
+		hap_stop(h);
+	mutex_unlock(&h->lock);
+	return NOTIFY_DONE;
 }
 
 /* Never leave the motor running if userspace dies mid-effect. */
@@ -243,6 +265,8 @@ static int __init hap_init(void)
 	ret = input_register_device(h->input);
 	if (ret)
 		goto free_input;
+	h->pm.notifier_call = hap_pm;
+	register_pm_notifier(&h->pm);
 	haptics = h;
 	dev_info(pmic, "haptics ready: HAP530_HV, Vmax %u mV, direct play\n", vmax * 50);
 	return 0;
@@ -259,6 +283,7 @@ static void __exit hap_exit(void)
 {
 	struct op13_haptics *h = haptics;
 
+	unregister_pm_notifier(&h->pm);
 	input_unregister_device(h->input);
 	cancel_work_sync(&h->work);
 	cancel_delayed_work_sync(&h->guard);

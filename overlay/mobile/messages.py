@@ -990,6 +990,32 @@ class Monitors:
                         opened.append((int(match.group(1)), ('reply', text)))
 
 
+# A text that came while the phone slept woke it with no named source, and
+# the sleep policy holds such a wake only a second: too short for
+# ModemManager, this helper, the notification and its buzz (October 22).
+# From ModemManager's signal, and again once a new text is told of, the
+# phone is held HOLD_NEW seconds (an inhibit file with this process's ID),
+# as Android's radio layer holds a wakelock for an incoming SMS.
+HOLD_NEW = 5
+_hold_timer = None
+
+
+def hold_awake(seconds=HOLD_NEW):
+    global _hold_timer
+    base = Path(os.environ.get('XDG_RUNTIME_DIR') or f'/run/user/{os.getuid()}') / 'omarchy-mobile-sleep-inhibit'
+    path = base / 'messages'
+    try:
+        base.mkdir(parents=True, exist_ok=True)
+        path.write_text(f'{os.getpid()}\n')
+    except OSError:
+        return
+    if _hold_timer is not None:
+        _hold_timer.cancel()
+    _hold_timer = threading.Timer(seconds, lambda: path.unlink(missing_ok=True))
+    _hold_timer.daemon = True
+    _hold_timer.start()
+
+
 def watch():
     backend = device_backend()
     if not backend and not shutil.which('mmcli'):
@@ -1029,6 +1055,8 @@ def watch():
             # Picture messages are told of once they are here (or given up on).
             downloads.start(db)
             added += [m for m in downloads.finished() if not m['read']]
+            if added:
+                hold_awake()
             for message in added:
                 ident = notify(message)
                 if ident:
@@ -1042,6 +1070,8 @@ def watch():
         waiting = leader and db.execute("SELECT 1 FROM messages WHERE modem != '' LIMIT 1").fetchone()
         timeout = 1.0 if backend or downloads.running else 20.0 if waiting else (60.0 if leader else 1.0)
         hit, opened = monitors.wait(timeout)
+        if hit and leader:
+            hold_awake()
         pending = hit
         for ident, what in opened:
             if ident not in notified:

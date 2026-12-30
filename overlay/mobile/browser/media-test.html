@@ -1,0 +1,146 @@
+<!doctype html>
+<!-- The browser's MPRIS player, checked (test-media.py, README): generated
+     tracks in an <audio> element with Media Session metadata, artwork and
+     action handlers. Silent unless ?tone. ?plain: no Media Session, only the
+     element. ?webaudio: as the test dashboard's Sendspin player, the sound through Web
+     Audio, a 2 s silent loop in the <audio> kept playing, and the state only
+     in the Media Session. ?autoplay: starts at once (a page needs a tap,
+     or Chromium's --autoplay-policy=no-user-gesture-required). ?art=URL:
+     that artwork instead of the page's own picture. -->
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Media test</title>
+<style>
+  body { font: 16px system-ui, sans-serif; background: #15171c; color: #e8e8e8; margin: 0; padding: 20px; }
+  button { font: inherit; margin: 4px 4px 4px 0; padding: 12px 16px; border-radius: 10px; border: 1px solid #555; background: #252830; color: inherit; }
+  #now { margin: 16px 0; font-size: 20px; }
+  #log { font: 13px monospace; white-space: pre-wrap; color: #aaa; }
+  audio { width: 100%; }
+</style>
+</head>
+<body>
+<h1>Media test</h1>
+<audio id="audio" controls></audio>
+<div>
+  <button id="prev">Previous</button><button id="toggle">Play / pause</button><button id="next">Next</button>
+</div>
+<div id="now"></div>
+<div id="log"></div>
+<script>
+const params = new URLSearchParams(location.search);
+const plain = params.has('plain'), tone = params.has('tone'), webaudio = params.has('webaudio');
+const tracks = [
+  { title: 'First Light', artist: 'Omarchy Test', album: 'MPRIS Checks', seconds: 95, colour: '#d08a20' },
+  { title: 'Second Wind', artist: 'Omarchy Test', album: 'MPRIS Checks', seconds: 125, colour: '#2a8ad0' },
+  { title: 'Third Rail', artist: 'Omarchy Test', album: 'MPRIS Checks', seconds: 70, colour: '#6aa84f' },
+];
+const audio = document.getElementById('audio');
+let index = 0;
+const log = text => {
+  document.getElementById('log').textContent = new Date().toISOString().slice(11, 19) + ' ' + text + '\n'
+    + document.getElementById('log').textContent;
+};
+// A WAV of the track's length: 8 kHz, 8 bits, silence or a quiet tone.
+function wav(seconds, hz) {
+  const rate = 8000, n = rate * seconds, buffer = new ArrayBuffer(44 + n), v = new DataView(buffer);
+  const text = (at, s) => [...s].forEach((c, i) => v.setUint8(at + i, c.charCodeAt(0)));
+  text(0, 'RIFF'); v.setUint32(4, 36 + n, true); text(8, 'WAVE'); text(12, 'fmt ');
+  v.setUint32(16, 16, true); v.setUint16(20, 1, true); v.setUint16(22, 1, true);
+  v.setUint32(24, rate, true); v.setUint32(28, rate, true); v.setUint16(32, 1, true); v.setUint16(34, 8, true);
+  text(36, 'data'); v.setUint32(40, n, true);
+  for (let i = 0; i < n; i++) v.setUint8(44 + i, 128 + (hz ? Math.round(5 * Math.sin(2 * Math.PI * hz * i / rate)) : 0));
+  return URL.createObjectURL(new Blob([buffer], { type: 'audio/wav' }));
+}
+// The track's cover: its colour and number, as a blob: URL.
+function cover(track, number) {
+  const canvas = document.createElement('canvas');
+  canvas.width = canvas.height = 512;
+  const g = canvas.getContext('2d');
+  g.fillStyle = track.colour; g.fillRect(0, 0, 512, 512);
+  g.fillStyle = '#fff'; g.font = 'bold 280px sans-serif'; g.textAlign = 'center'; g.textBaseline = 'middle';
+  g.fillText(String(number), 256, 270);
+  return new Promise(done => canvas.toBlob(blob => done(URL.createObjectURL(blob)), 'image/png'));
+}
+async function load(i, play) {
+  index = (i + tracks.length) % tracks.length;
+  const track = tracks[index];
+  if (webaudio) return loadWebAudio(track, play);
+  if (audio.src) URL.revokeObjectURL(audio.src);
+  audio.src = wav(track.seconds, tone ? 330 + 110 * index : 0);
+  document.getElementById('now').textContent = (index + 1) + '. ' + track.title + ' / ' + track.artist;
+  document.title = track.title + ' - Media test';
+  if (!plain) {
+    const art = params.get('art') || await cover(track, index + 1);
+    navigator.mediaSession.metadata = new MediaMetadata({
+      title: track.title, artist: track.artist, album: track.album,
+      artwork: [{ src: art, sizes: '512x512', type: 'image/png' }],
+    });
+  }
+  log('track ' + (index + 1));
+  if (play) audio.play().catch(e => log('play refused: ' + e.name));
+}
+function position() {
+  if (plain || !isFinite(audio.duration)) return;
+  navigator.mediaSession.setPositionState({ duration: audio.duration, position: audio.currentTime, playbackRate: audio.playbackRate });
+}
+// Web Audio, as the test dashboard: the track's clock is the page's own.
+let context = null, gain = null, osc = null, playing = false, offset = 0, since = 0;
+const elapsed = () => Math.min(tracks[index].seconds, offset + (playing ? (performance.now() - since) / 1000 : 0));
+function setPlaying(play) {
+  offset = elapsed();
+  since = performance.now();
+  playing = play;
+  gain.gain.value = play && tone ? 0.02 : 0;
+  navigator.mediaSession.playbackState = play ? 'playing' : 'paused';
+  navigator.mediaSession.setPositionState({ duration: tracks[index].seconds, position: offset, playbackRate: 1 });
+  log(play ? 'playing' : 'paused');
+}
+async function loadWebAudio(track, play) {
+  if (!context) {
+    context = new AudioContext();
+    gain = context.createGain();
+    osc = context.createOscillator();
+    osc.connect(gain).connect(context.destination);
+    osc.start();
+    audio.src = wav(2, 0);
+    audio.loop = true;
+    audio.play().catch(e => log('helper refused: ' + e.name));
+  }
+  osc.frequency.value = 330 + 110 * index;
+  document.getElementById('now').textContent = (index + 1) + '. ' + track.title + ' / ' + track.artist;
+  navigator.mediaSession.metadata = new MediaMetadata({
+    title: track.title, artist: track.artist, album: track.album,
+    artwork: [{ src: params.get('art') || await cover(track, index + 1), sizes: '512x512', type: 'image/png' }],
+  });
+  offset = 0;
+  log('track ' + (index + 1));
+  setPlaying(play || playing);
+}
+if (webaudio) {
+  const session = navigator.mediaSession;
+  session.setActionHandler('play', () => { log('action play'); setPlaying(true); });
+  session.setActionHandler('pause', () => { log('action pause'); setPlaying(false); });
+  session.setActionHandler('nexttrack', () => { log('action next'); load(index + 1, true); });
+  session.setActionHandler('previoustrack', () => { log('action previous'); load(index - 1, true); });
+  session.setActionHandler('seekto', d => { log('action seek ' + Math.round(d.seekTime)); offset = d.seekTime; since = performance.now(); setPlaying(playing); });
+} else if (!plain) {
+  const session = navigator.mediaSession;
+  session.setActionHandler('play', () => { log('action play'); audio.play(); });
+  session.setActionHandler('pause', () => { log('action pause'); audio.pause(); });
+  session.setActionHandler('nexttrack', () => { log('action next'); load(index + 1, true); });
+  session.setActionHandler('previoustrack', () => { log('action previous'); load(index - 1, true); });
+  session.setActionHandler('seekto', d => { log('action seek ' + Math.round(d.seekTime)); audio.currentTime = d.seekTime; });
+  audio.addEventListener('play', () => { session.playbackState = 'playing'; position(); });
+  audio.addEventListener('pause', () => { session.playbackState = 'paused'; position(); });
+  ['durationchange', 'seeked', 'ratechange'].forEach(type => audio.addEventListener(type, position));
+}
+audio.addEventListener('ended', () => load(index + 1, true));
+document.getElementById('prev').onclick = () => load(index - 1, true);
+document.getElementById('next').onclick = () => load(index + 1, true);
+document.getElementById('toggle').onclick = () => webaudio ? setPlaying(!playing) : audio.paused ? audio.play() : audio.pause();
+load(0, params.has('autoplay'));
+</script>
+</body>
+</html>

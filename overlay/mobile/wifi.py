@@ -1,11 +1,29 @@
 #!/usr/bin/env python3
-"""Portable NetworkManager status and explicit user-requested Wi-Fi actions."""
+"""Portable NetworkManager status and explicit user-requested Wi-Fi actions.
+
+A device adapter (~/.config/omarchy-mobile/wifi) may own the radio switch
+("on" and "off": the OnePlus 13 powers its parked chip up first) and add
+switches of its own: "device" prints its status, "device-set" sends one of
+its requests ({"args": [...]}, checked by the adapter).
+"""
 import ipaddress
 import json
 import os
+from pathlib import Path
 import re
 import subprocess
 import sys
+import time
+
+DEVICE = Path(os.environ.get('XDG_CONFIG_HOME') or Path.home() / '.config') / 'omarchy-mobile/wifi'
+# In the car, mobile data (the owner, October 23): home Wi-Fi fading as the
+# car drives off kept the phone on a link that passed nothing for up to a
+# minute before NetworkManager let go, and music streamed from home over the
+# VPN stalled; joining it again at the kerb stalled a song change. While a car
+# kit is connected Wi-Fi is off, and once it disconnects it comes back, only
+# if this turned it off. The note (the car's BlueZ path) is kept in the state
+# folder, as NetworkManager keeps the radio off across a restart.
+CAR = Path(os.environ.get('XDG_STATE_HOME') or Path.home() / '.local/state') / 'omarchy-mobile/car-wifi'
 
 
 def nmcli(*args, password=None, wait=3):
@@ -189,15 +207,69 @@ def status():
                 ipv4_method=profile.get('ipv4_method', ''), ipv4_static=profile.get('ipv4_static', {}))
 
 
+def device(*args):
+    """The device adapter's answer: {'supported': False} without one."""
+    if not os.access(DEVICE, os.X_OK):
+        return {'supported': False}
+    result = subprocess.run([str(DEVICE), *args], capture_output=True, text=True, timeout=45)
+    try:
+        answer = json.loads(result.stdout)
+    except ValueError:
+        answer = None
+    if not isinstance(answer, dict):
+        raise OSError('Wi-Fi device adapter failed')
+    if result.returncode and 'error' not in answer:
+        answer['error'] = 'Wi-Fi device request failed'
+    return answer
+
+
+def car(request):
+    """{'state': 'on', 'device': PATH} as a car kit connects, 'off' as it
+    disconnects, 'status' for the note."""
+    state = request.get('state')
+    if state == 'status':
+        try:
+            return {'ok': True, **json.loads(CAR.read_text())}
+        except (OSError, ValueError):
+            return {'ok': True, 'device': ''}
+    if state == 'on':
+        if CAR.exists():
+            return {'ok': True, 'wifi': 'off already, for the car'}
+        if not radio_enabled():
+            return {'ok': True, 'wifi': 'off already'}
+        # Sharing mobile data with the car's passengers: the hotspot is Wi-Fi.
+        if 'omarchy-hotspot' in nmcli('-f', 'NAME', 'connection', 'show', '--active').split('\n'):
+            return {'ok': True, 'wifi': 'hotspot on, left alone'}
+        CAR.parent.mkdir(parents=True, exist_ok=True)
+        CAR.write_text(json.dumps({'device': str(request.get('device', ''))[:200], 'since': time.time()}))
+        return {**action('radio', {'enabled': False}), 'wifi': 'off for the car'}
+    if state == 'off':
+        if not CAR.exists():
+            return {'ok': True, 'wifi': 'not turned off for a car'}
+        CAR.unlink()
+        return {**action('radio', {'enabled': True}), 'wifi': 'back on'}
+    raise ValueError('Car request invalid')
+
+
 def action(name, request):
+    if name == 'car':
+        return car(request)
     if name == 'radio':
-        if request.get('enabled') is True:
-            nmcli('radio', 'wifi', 'on', wait=10)
-        elif request.get('enabled') is False:
-            nmcli('radio', 'wifi', 'off', wait=10)
-        else:
+        if request.get('enabled') not in (True, False):
             raise ValueError('Wi-Fi radio request invalid')
+        if os.access(DEVICE, os.X_OK):
+            answer = device('on' if request['enabled'] else 'off')
+            return {'ok': 'error' not in answer, **({'error': answer['error']} if 'error' in answer else {})}
+        nmcli('radio', 'wifi', 'on' if request['enabled'] else 'off', wait=10)
         return {'ok': True}
+    if name == 'device':
+        return device('status')
+    if name == 'device-set':
+        args = request.get('args')
+        if not isinstance(args, list) or not 1 <= len(args) <= 2 or not all(
+                isinstance(a, str) and re.fullmatch(r'[a-z-]{1,20}', a) for a in args):
+            raise ValueError('Wi-Fi device request invalid')
+        return device(*args)
     if name in ('dns', 'forget', 'ipv4'):
         uuid = request.get('uuid', '')
         if uuid not in wifi_uuids():
@@ -259,13 +331,17 @@ def action(name, request):
 
 if __name__ == '__main__':
     try:
-        result = status() if len(sys.argv) == 1 else action(sys.argv[1], json.load(sys.stdin))
+        result = (status() if len(sys.argv) == 1 else
+                  action(sys.argv[1], {} if sys.argv[1] == 'device' else json.load(sys.stdin)))
     except ValueError as error:
         # Our own checks explain themselves; a failed connect stays generic.
         result = {'available': False} if len(sys.argv) == 1 else {'ok': False, 'error': (
-            str(error) if sys.argv[1] in ('ipv4', 'dns') else
+            str(error) if sys.argv[1] in ('ipv4', 'dns', 'radio', 'device-set', 'car') else
             'Network request failed. Check the password or try scanning again.')}
     except (OSError, subprocess.SubprocessError):
         result = {'available': False} if len(sys.argv) == 1 else {
-            'ok': False, 'error': 'Network request failed. Check the password or try scanning again.'}
+            'ok': False, 'error': 'Wi-Fi did not answer' if sys.argv[1] in ('radio', 'device', 'device-set') else
+            'Network request failed. Check the password or try scanning again.'}
+        if len(sys.argv) > 1 and sys.argv[1] == 'device':
+            result['supported'] = False
     print(json.dumps(result))

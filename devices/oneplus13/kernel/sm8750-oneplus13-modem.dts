@@ -1,0 +1,111 @@
+// SPDX-License-Identifier: BSD-3-Clause
+/* Modem. The stock MPSS, DTB and DSM carveouts match upstream sm8750.dtsi and
+ * are kept by prepare-probe-dtb.py --mpss. Android allocates the remote-storage
+ * buffer dynamically (4 MiB, client 1); here it is a fixed region in what the
+ * stock memory map calls System RAM, clear of every stock carveout (the
+ * address SM8650 uses). The modem node stays disabled at boot: the modem
+ * startup enables it at runtime (kernel/diag/op13-of-enable.c), then starts it
+ * after tqftpserv and rmtfs (EFS partitions read-only) are running.
+ *
+ * IPA (the modem's data path) is v5.5 like SM8550/SM8650 (stock hw-ver 0x18);
+ * this node follows SM8650's with the SM8750 interrupt (stock SPI 655). It is
+ * also disabled at boot and enabled before the modem starts, once the AP-loaded
+ * GSI firmware (ipa_fws from the modem partition) is reachable.
+ *
+ * ramoops keeps the kernel log across a crash reset, in high RAM that the
+ * stock memory map leaves free (stock allocates its ramoops dynamically there).
+ */
+#include <dt-bindings/firmware/qcom,scm.h>
+#include <dt-bindings/interconnect/qcom,icc.h>
+#include "sm8750-oneplus13-speakers.dts"
+
+/ {
+	reserved-memory {
+		rmtfs_mem: rmtfs@d7c00000 {
+			compatible = "qcom,rmtfs-mem";
+			reg = <0x0 0xd7c00000 0x0 0x400000>;
+			no-map;
+
+			qcom,client-id = <1>;
+			qcom,vmid = <QCOM_SCM_VMID_MSS_MSA>;
+		};
+
+		ramoops@bfe000000 {
+			compatible = "ramoops";
+			reg = <0xb 0xfe000000 0x0 0x200000>;
+			no-map;
+			record-size = <0x20000>;
+			console-size = <0x80000>;
+			pmsg-size = <0x0>;
+		};
+	};
+};
+
+&remoteproc_mpss {
+	firmware-name = "qcom/oneplus13-modem/modem.mdt",
+			"qcom/oneplus13-modem/modem_dtb.mdt";
+	status = "disabled";
+};
+
+&soc {
+	ipa: ipa@3f40000 {
+		compatible = "qcom,sm8750-ipa", "qcom,sm8550-ipa";
+
+		iommus = <&apps_smmu 0x4a0 0x0>,
+			 <&apps_smmu 0x4a2 0x0>;
+		reg = <0 0x3f40000 0 0x10000>,
+		      <0 0x3f50000 0 0x5000>,
+		      <0 0x3e04000 0 0xfc000>;
+		reg-names = "ipa-reg",
+			    "ipa-shared",
+			    "gsi";
+
+		interrupts-extended = <&intc GIC_SPI 655 IRQ_TYPE_EDGE_RISING>,
+				      <&intc GIC_SPI 432 IRQ_TYPE_LEVEL_HIGH>,
+				      <&ipa_smp2p_in 0 IRQ_TYPE_EDGE_RISING>,
+				      <&ipa_smp2p_in 1 IRQ_TYPE_EDGE_RISING>;
+		interrupt-names = "ipa",
+				  "gsi",
+				  "ipa-clock-query",
+				  "ipa-setup-ready";
+
+		clocks = <&rpmhcc RPMH_IPA_CLK>;
+		clock-names = "core";
+
+		interconnects = <&aggre2_noc MASTER_IPA QCOM_ICC_TAG_ALWAYS
+				 &mc_virt SLAVE_EBI1 QCOM_ICC_TAG_ALWAYS>,
+				<&gem_noc MASTER_APPSS_PROC QCOM_ICC_TAG_ACTIVE_ONLY
+				 &config_noc SLAVE_IPA_CFG QCOM_ICC_TAG_ACTIVE_ONLY>;
+		interconnect-names = "memory",
+				     "config";
+
+		qcom,qmp = <&aoss_qmp>;
+
+		qcom,smem-states = <&ipa_smp2p_out 0>,
+				   <&ipa_smp2p_out 1>;
+		qcom,smem-state-names = "ipa-clock-enabled-valid",
+					"ipa-clock-enabled";
+
+		qcom,gsi-loader = "self";
+		memory-region = <&ipa_fw_mem>;
+		firmware-name = "qcom/oneplus13-modem/ipa_fws.mdt";
+
+		sram = <&ipa_modem_tables>;
+
+		status = "disabled";
+	};
+
+	sram@14680000 {
+		compatible = "qcom,sm8750-imem", "syscon", "simple-mfd";
+		reg = <0 0x14680000 0 0x2c000>;
+
+		#address-cells = <1>;
+		#size-cells = <1>;
+
+		ranges = <0 0 0x14680000 0x2c000>;
+
+		ipa_modem_tables: modem-tables@3000 {
+			reg = <0x3000 0x2000>;
+		};
+	};
+};

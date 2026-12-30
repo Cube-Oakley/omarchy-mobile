@@ -1,0 +1,8 @@
+// omalauncher's example app from its widgets/README.md (MIT, Copyright (c) 2026 Simon Schubert and contributors).
+app "kitchen timer" {
+  meta { owl: 8 }
+  source now = clock every 1s
+  state endsAt = 0
+  at endsAt { sound("https://actions.google.com/sounds/v1/alarms/beep_short.ogg"); endsAt = 0 }
+  Button { text: endsAt > now ? "${endsAt - now}s" : "3 minutes"; onTap: endsAt = now + 180 }
+}

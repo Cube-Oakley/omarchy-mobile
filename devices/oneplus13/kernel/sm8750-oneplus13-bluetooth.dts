@@ -21,6 +21,18 @@
 		rx { pins = "gpio27"; function = "qup2_se6"; drive-strength = <2>; bias-disable; };
 	};
 
+	/* Suspended port (as upstream sc7280 boards with WCN6750): RTS pulled
+	 * low (asserted) so the controller may always send, RX pulled up so a
+	 * floating line cannot wake us; its IBS wake byte pulls RX low, which
+	 * the wake interrupt below catches, and is repeated until acknowledged.
+	 */
+	op13_bt_uart_sleep: oneplus13-bt-uart-sleep-state {
+		cts { pins = "gpio24"; function = "gpio"; bias-bus-hold; };
+		rts { pins = "gpio25"; function = "gpio"; bias-pull-down; };
+		tx { pins = "gpio26"; function = "gpio"; bias-pull-up; };
+		rx { pins = "gpio27"; function = "gpio"; bias-pull-up; };
+	};
+
 	op13_bt_swctrl: oneplus13-bt-swctrl-state {
 		pins = "gpio18";
 		function = "gpio";
@@ -46,8 +58,12 @@
 };
 
 &uart14 {
-	pinctrl-names = "default";
+	/delete-property/ interrupts;
+	interrupts-extended = <&intc GIC_SPI 461 IRQ_TYPE_LEVEL_HIGH>,
+			      <&tlmm 27 IRQ_TYPE_EDGE_FALLING>;
+	pinctrl-names = "default", "sleep";
 	pinctrl-0 = <&op13_bt_uart>;
+	pinctrl-1 = <&op13_bt_uart_sleep>;
 	status = "okay";
 
 	bluetooth {

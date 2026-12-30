@@ -1,0 +1,79 @@
+Subject: [PATCH] scsi: ufs: drain management commands before quiescing queues
+
+Device-management requests hold clk_scaling_lock for read while waiting
+for blk_execute_rq(). Quiescing the host tagset before taking the write
+side can therefore stop dispatch of a request whose caller holds the
+read lock. The scaling worker waits for that reader forever, while all
+filesystem I/O is held behind the quiesced queues.
+
+This was observed during QTEE startup on SM8750: the supplicant waited
+in ufshcd_issue_dev_cmd(), the devfreq worker waited in down_write(),
+and ordinary I/O and its timeout worker could no longer progress.
+
+Take the write lock before quiescing, and resume dispatch before releasing
+it. Apply the same order to the TX equalizer's command-pause helper. Keep
+the existing scan/write-booster mutex order and pending-command checks.
+
+---
+diff --git a/drivers/ufs/core/ufshcd.c b/drivers/ufs/core/ufshcd.c
+--- a/drivers/ufs/core/ufshcd.c
++++ b/drivers/ufs/core/ufshcd.c
+@@ -1360,13 +1360,14 @@
+ 	int ret = 0;
+ 
+ 	mutex_lock(&hba->host->scan_mutex);
++	/* Drain management commands before stopping their request queue. */
++	down_write(&hba->clk_scaling_lock);
+ 	blk_mq_quiesce_tagset(&hba->host->tag_set);
+-	down_write(&hba->clk_scaling_lock);
+ 
+ 	if (ufshcd_wait_for_pending_cmds(hba, timeout_us)) {
+ 		ret = -EBUSY;
++		blk_mq_unquiesce_tagset(&hba->host->tag_set);
+ 		up_write(&hba->clk_scaling_lock);
+-		blk_mq_unquiesce_tagset(&hba->host->tag_set);
+ 		mutex_unlock(&hba->host->scan_mutex);
+ 	}
+ 
+@@ -1383,8 +1384,8 @@
+ 	__releases(&hba->clk_scaling_lock)
+ 	__releases(&hba->host->scan_mutex)
+ {
++	blk_mq_unquiesce_tagset(&hba->host->tag_set);
+ 	up_write(&hba->clk_scaling_lock);
+-	blk_mq_unquiesce_tagset(&hba->host->tag_set);
+ 	mutex_unlock(&hba->host->scan_mutex);
+ }
+ 
+@@ -1461,16 +1462,17 @@
+ 	 * clock scaling is in progress
+ 	 */
+ 	mutex_lock(&hba->host->scan_mutex);
++	mutex_lock(&hba->wb_mutex);
++	/* A management reader may still be waiting in blk_execute_rq(). */
++	down_write(&hba->clk_scaling_lock);
+ 	blk_mq_quiesce_tagset(&hba->host->tag_set);
+-	mutex_lock(&hba->wb_mutex);
+-	down_write(&hba->clk_scaling_lock);
+ 
+ 	if (!hba->clk_scaling.is_allowed ||
+ 	    ufshcd_wait_for_pending_cmds(hba, timeout_us)) {
+ 		ret = -EBUSY;
++		blk_mq_unquiesce_tagset(&hba->host->tag_set);
+ 		up_write(&hba->clk_scaling_lock);
+ 		mutex_unlock(&hba->wb_mutex);
+-		blk_mq_unquiesce_tagset(&hba->host->tag_set);
+ 		mutex_unlock(&hba->host->scan_mutex);
+ 		goto out;
+ 	}
+@@ -1487,9 +1489,9 @@
+ 	__releases(&hba->wb_mutex)
+ 	__releases(&hba->host->scan_mutex)
+ {
++	blk_mq_unquiesce_tagset(&hba->host->tag_set);
+ 	up_write(&hba->clk_scaling_lock);
+ 	mutex_unlock(&hba->wb_mutex);
+-	blk_mq_unquiesce_tagset(&hba->host->tag_set);
+ 	mutex_unlock(&hba->host->scan_mutex);
+ 
+ 	/* Enable Write Booster if current gear requires it else disable it */

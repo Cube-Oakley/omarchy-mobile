@@ -1,0 +1,383 @@
+Subject: [PATCH] net: ipa: add SM8750 configuration data
+
+SM8750 has IPA v5.5 like SM8550 and SM8650, but the vendor driver and
+device tree for SM8750 ("sun") differ from what the v5.5 data file
+describes:
+
+- IPA-local memory: the filter/route statistics region holds 196
+  counters (0xc40 bytes) instead of 186 (0xba0), so the drop
+  statistics, modem, NAT table and PDN config regions all move up by
+  0xa0, and the PDN config region shrinks from 0x100 to 0x50 bytes
+  (the layout now ends at 0x4fd8).  The SM8550 and SM8650 vendor
+  layouts match the existing v5.5 data; SM8750 alone differs.
+  As in the vendor driver, there are no canaries before the
+  statistics region, and the AP filter table regions (zero size in
+  the vendor layout) are not defined.
+- SMEM: the vendor device tree sets qcom,ipa-q6-smem-size to 0xd800
+  on SM8750 (0xb000 on SM8550/SM8650).
+- IMEM: the modem tables are at 0x14683000 (only used when the DT
+  has no "sram" property).
+- Endpoints: the v5.5 endpoint table is the v5.0 one; the vendor
+  IPA v5.5 map (the same for SM8550, SM8650 and SM8750) inserts the
+  LAN coalescing consumer at endpoint 16 (channel 13), so the default
+  LAN consumer is endpoint 17 (channel 14), the modem WAN consumer is
+  endpoint 22 (channel 7), and the AP WAN consumer is endpoint 24
+  (channel 1); endpoint 23 is the WAN coalescing consumer on channel 4.
+- QSB: the vendor values are 16 reads/12 writes (DDR) and 16 reads/
+  8 writes (PCIe); 16 does not fit the 4-bit read fields and is
+  written as 0 (hardware maximum).
+
+Add a "qcom,sm8750-ipa" match that uses new SM8750 data, leaving the
+SM8550 data untouched.
+
+Vendor sources: dataipa ipa_v3/ipa_utils.c (ipa_5_5_mem_part,
+ipa3_ep_mapping[IPA_5_5], ipa3_qmb_outstanding[IPA_5_5]) and
+data-devicetree/sun-ipa.dtsi from the OnePlus 13 kernel release
+(OnePlusOSS/android_kernel_modules_and_devicetree_oneplus_sm8750,
+branch oneplus/sm8750_b_16.0.0_oneplus_13).
+---
+--- a/drivers/net/ipa/data/ipa_data-v5.5.c
++++ b/drivers/net/ipa/data/ipa_data-v5.5.c
+@@ -485,3 +485,320 @@
+ 	.mem_data		= &ipa_mem_data,
+ 	.power_data		= &ipa_power_data,
+ };
++
++/* SM8750 also has IPA v5.5, but a few things differ from SM8550.
++ *
++ * The SM8750 firmware expects a larger filter/route statistics region
++ * in IPA-local memory (196 rather than 186 16-byte counters), which
++ * moves every region that follows it, and a smaller PDN config region.
++ * The modem also expects a larger SMEM item (0xd800 bytes), and the
++ * modem tables in IMEM are at a different address.  The AP filter
++ * table regions are not used on SM8750 (they have zero size).
++ *
++ * The endpoint IDs follow the vendor IPA v5.5 endpoint map, in which
++ * endpoint 16 (channel 13) and endpoint 23 (channel 4) are coalescing
++ * consumers.  The default LAN and WAN consumers are endpoints 17
++ * (channel 14) and 24 (channel 1), and the modem WAN consumer is
++ * endpoint 22 (channel 7).
++ *
++ * The QSB limits are the vendor values: outstanding reads use the
++ * hardware maximum and outstanding writes are limited to 12 (DDR) and
++ * 8 (PCIe).
++ */
++static const struct ipa_qsb_data ipa_qsb_data_sm8750[] = {
++	[IPA_QSB_MASTER_DDR] = {
++		.max_writes		= 12,
++		.max_reads		= 0,	/* no limit (hardware max) */
++		.max_reads_beats	= 0,
++	},
++	[IPA_QSB_MASTER_PCIE] = {
++		.max_writes		= 8,
++		.max_reads		= 0,	/* no limit (hardware max) */
++		.max_reads_beats	= 0,
++	},
++};
++
++/* Endpoint configuration data for the SM8750 SoC (IPA v5.5) */
++static const struct ipa_gsi_endpoint_data ipa_gsi_endpoint_data_sm8750[] = {
++	[IPA_ENDPOINT_AP_COMMAND_TX] = {
++		.ee_id		= GSI_EE_AP,
++		.channel_id	= 12,
++		.endpoint_id	= 14,
++		.toward_ipa	= true,
++		.channel = {
++			.tre_count	= 256,
++			.event_count	= 256,
++			.tlv_count	= 20,
++		},
++		.endpoint = {
++			.config = {
++				.resource_group	= IPA_RSRC_GROUP_SRC_UL,
++				.dma_mode	= true,
++				.dma_endpoint	= IPA_ENDPOINT_AP_LAN_RX,
++				.tx = {
++					.seq_type = IPA_SEQ_DMA,
++				},
++			},
++		},
++	},
++	[IPA_ENDPOINT_AP_LAN_RX] = {
++		.ee_id		= GSI_EE_AP,
++		.channel_id	= 14,
++		.endpoint_id	= 17,
++		.toward_ipa	= false,
++		.channel = {
++			.tre_count	= 256,
++			.event_count	= 256,
++			.tlv_count	= 9,
++		},
++		.endpoint = {
++			.config = {
++				.resource_group	= IPA_RSRC_GROUP_DST_UL,
++				.aggregation	= true,
++				.status_enable	= true,
++				.rx = {
++					.buffer_size	= 8192,
++					.pad_align	= ilog2(sizeof(u32)),
++					.aggr_time_limit = 500,
++				},
++			},
++		},
++	},
++	[IPA_ENDPOINT_AP_MODEM_TX] = {
++		.ee_id		= GSI_EE_AP,
++		.channel_id	= 11,
++		.endpoint_id	= 2,
++		.toward_ipa	= true,
++		.channel = {
++			.tre_count	= 512,
++			.event_count	= 512,
++			.tlv_count	= 25,
++		},
++		.endpoint = {
++			.filter_support	= true,
++			.config = {
++				.resource_group	= IPA_RSRC_GROUP_SRC_UL,
++				.checksum       = true,
++				.qmap		= true,
++				.status_enable	= true,
++				.tx = {
++					.seq_type = IPA_SEQ_2_PASS_SKIP_LAST_UC,
++					.status_endpoint =
++						IPA_ENDPOINT_MODEM_AP_RX,
++				},
++			},
++		},
++	},
++	[IPA_ENDPOINT_AP_MODEM_RX] = {
++		.ee_id		= GSI_EE_AP,
++		.channel_id	= 1,
++		.endpoint_id	= 24,
++		.toward_ipa	= false,
++		.channel = {
++			.tre_count	= 256,
++			.event_count	= 256,
++			.tlv_count	= 9,
++		},
++		.endpoint = {
++			.config = {
++				.resource_group	= IPA_RSRC_GROUP_DST_DL,
++				.checksum       = true,
++				.qmap		= true,
++				.aggregation	= true,
++				.rx = {
++					.buffer_size	= 8192,
++					.aggr_time_limit = 500,
++					.aggr_close_eof	= true,
++				},
++			},
++		},
++	},
++	[IPA_ENDPOINT_MODEM_AP_TX] = {
++		.ee_id		= GSI_EE_MODEM,
++		.channel_id	= 0,
++		.endpoint_id	= 12,
++		.toward_ipa	= true,
++		.endpoint = {
++			.filter_support	= true,
++		},
++	},
++	[IPA_ENDPOINT_MODEM_AP_RX] = {
++		.ee_id		= GSI_EE_MODEM,
++		.channel_id	= 7,
++		.endpoint_id	= 22,
++		.toward_ipa	= false,
++	},
++	[IPA_ENDPOINT_MODEM_DL_NLO_TX] = {
++		.ee_id		= GSI_EE_MODEM,
++		.channel_id	= 2,
++		.endpoint_id	= 15,
++		.toward_ipa	= true,
++		.endpoint = {
++			.filter_support	= true,
++		},
++	},
++};
++
++/* IPA-resident memory region data for the SM8750 SoC (IPA v5.5) */
++static const struct ipa_mem ipa_mem_local_data_sm8750[] = {
++	{
++		.id		= IPA_MEM_UC_EVENT_RING,
++		.offset		= 0x0000,
++		.size		= 0x1000,
++		.canary_count	= 0,
++	},
++	{
++		.id		= IPA_MEM_UC_SHARED,
++		.offset		= 0x1000,
++		.size		= 0x0080,
++		.canary_count	= 0,
++	},
++	{
++		.id		= IPA_MEM_UC_INFO,
++		.offset		= 0x1080,
++		.size		= 0x0200,
++		.canary_count	= 0,
++	},
++	{
++		.id		= IPA_MEM_V4_FILTER_HASHED,
++		.offset		= 0x1288,
++		.size		= 0x0078,
++		.canary_count	= 2,
++	},
++	{
++		.id		= IPA_MEM_V4_FILTER,
++		.offset		= 0x1308,
++		.size		= 0x0078,
++		.canary_count	= 2,
++	},
++	{
++		.id		= IPA_MEM_V6_FILTER_HASHED,
++		.offset		= 0x1388,
++		.size		= 0x0078,
++		.canary_count	= 2,
++	},
++	{
++		.id		= IPA_MEM_V6_FILTER,
++		.offset		= 0x1408,
++		.size		= 0x0078,
++		.canary_count	= 2,
++	},
++	{
++		.id		= IPA_MEM_V4_ROUTE_HASHED,
++		.offset		= 0x1488,
++		.size		= 0x0098,
++		.canary_count	= 2,
++	},
++	{
++		.id		= IPA_MEM_V4_ROUTE,
++		.offset		= 0x1528,
++		.size		= 0x0098,
++		.canary_count	= 2,
++	},
++	{
++		.id		= IPA_MEM_V6_ROUTE_HASHED,
++		.offset		= 0x15c8,
++		.size		= 0x0098,
++		.canary_count	= 2,
++	},
++	{
++		.id		= IPA_MEM_V6_ROUTE,
++		.offset		= 0x1668,
++		.size		= 0x0098,
++		.canary_count	= 2,
++	},
++	{
++		.id		= IPA_MEM_MODEM_HEADER,
++		.offset		= 0x1708,
++		.size		= 0x0240,
++		.canary_count	= 2,
++	},
++	{
++		.id		= IPA_MEM_AP_HEADER,
++		.offset		= 0x1948,
++		.size		= 0x01e0,
++		.canary_count	= 0,
++	},
++	{
++		.id		= IPA_MEM_MODEM_PROC_CTX,
++		.offset		= 0x1b40,
++		.size		= 0x0b20,
++		.canary_count	= 2,
++	},
++	{
++		.id		= IPA_MEM_AP_PROC_CTX,
++		.offset		= 0x2660,
++		.size		= 0x0200,
++		.canary_count	= 0,
++	},
++	{
++		.id		= IPA_MEM_STATS_QUOTA_MODEM,
++		.offset		= 0x2868,
++		.size		= 0x0060,
++		.canary_count	= 2,
++	},
++	{
++		.id		= IPA_MEM_STATS_QUOTA_AP,
++		.offset		= 0x28c8,
++		.size		= 0x0048,
++		.canary_count	= 0,
++	},
++	{
++		.id		= IPA_MEM_STATS_TETHERING,
++		.offset		= 0x2910,
++		.size		= 0x03c0,
++		.canary_count	= 0,
++	},
++	{
++		.id		= IPA_MEM_STATS_FILTER_ROUTE,
++		.offset		= 0x2cd0,
++		.size		= 0x0c40,
++		.canary_count	= 0,
++	},
++	{
++		.id		= IPA_MEM_STATS_DROP,
++		.offset		= 0x3910,
++		.size		= 0x0020,
++		.canary_count	= 0,
++	},
++	{
++		.id		= IPA_MEM_MODEM,
++		.offset		= 0x3938,
++		.size		= 0x0d48,
++		.canary_count	= 2,
++	},
++	{
++		.id		= IPA_MEM_NAT_TABLE,
++		.offset		= 0x4680,
++		.size		= 0x0900,
++		.canary_count	= 0,
++	},
++	{
++		.id		= IPA_MEM_PDN_CONFIG,
++		.offset		= 0x4f88,
++		.size		= 0x0050,
++		.canary_count	= 2,
++	},
++};
++
++/* Memory configuration data for the SM8750 SoC (IPA v5.5) */
++static const struct ipa_mem_data ipa_mem_data_sm8750 = {
++	.local_count	= ARRAY_SIZE(ipa_mem_local_data_sm8750),
++	.local		= ipa_mem_local_data_sm8750,
++	.imem_addr	= 0x14683000,
++	.imem_size	= 0x00002000,
++	.smem_size	= 0x0000d800,
++};
++
++/* Configuration data for the SM8750 SoC (IPA v5.5) */
++const struct ipa_data ipa_data_v5_5_sm8750 = {
++	.version		= IPA_VERSION_5_5,
++	.qsb_count		= ARRAY_SIZE(ipa_qsb_data_sm8750),
++	.qsb_data		= ipa_qsb_data_sm8750,
++	.modem_route_count	= 11,
++	.endpoint_count		= ARRAY_SIZE(ipa_gsi_endpoint_data_sm8750),
++	.endpoint_data		= ipa_gsi_endpoint_data_sm8750,
++	.resource_data		= &ipa_resource_data,
++	.mem_data		= &ipa_mem_data_sm8750,
++	.power_data		= &ipa_power_data,
++};
+--- a/drivers/net/ipa/ipa_data.h
++++ b/drivers/net/ipa/ipa_data.h
+@@ -255,5 +255,6 @@
+ extern const struct ipa_data ipa_data_v5_0;
+ extern const struct ipa_data ipa_data_v5_2;
+ extern const struct ipa_data ipa_data_v5_5;
++extern const struct ipa_data ipa_data_v5_5_sm8750;
+ 
+ #endif /* _IPA_DATA_H_ */
+--- a/drivers/net/ipa/ipa_main.c
++++ b/drivers/net/ipa/ipa_main.c
+@@ -680,6 +680,10 @@
+ 		.compatible	= "qcom,sm8550-ipa",
+ 		.data		= &ipa_data_v5_5,
+ 	},
++	{
++		.compatible	= "qcom,sm8750-ipa",
++		.data		= &ipa_data_v5_5_sm8750,
++	},
+ 	{ },
+ };
+ MODULE_DEVICE_TABLE(of, ipa_match);

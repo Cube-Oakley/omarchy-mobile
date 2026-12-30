@@ -5,9 +5,18 @@ rendering and a touch-oriented Quickshell interface. One mobile shell and one OS
 brought up handset by handset, with the kernel, firmware and power work for each
 phone kept in its own device directory.
 
-**Status: experimental, October 11, 2026.** Two phones run the shared shell;
-OnePlus 13 native Linux bring-up is underway. These are development
-devices, not general-purpose installation images.
+**OnePlus 13 developer source** · [Start here](devices/oneplus13/README.md)
+· [Camera pipeline](devices/oneplus13/docs/camera.md)
+· [Omamobile patches](devices/oneplus13/omamobile/README.md)
+· [License terms](LICENSE.md)
+
+All three devices have run the shared shell. This repository records
+experimental builds, with hardware results from October 2026. The OnePlus
+13 release includes the camera drivers, the native app, the stock HAL
+bridge and OPLUS APS integration. It ships without flashable images or
+proprietary inputs. Start with the [host checks](devices/oneplus13/docs/camera.md#build-on-a-computer).
+The boot scripts use a different slot layout from Omamobile and can
+erase Android and user data.
 
 **Project plan and status tracker:** [`plans/`](plans/index.html), with a page per
 device, a side-by-side comparison, and the shared software and desktop integration.
@@ -18,7 +27,7 @@ device, a side-by-side comparison, and the shared software and desktop integrati
 |---|---|---|---|
 | OnePlus 7 Pro (`guacamole`) | Snapdragon 855 · Adreno 640 | Boots from internal storage into the full touch shell on the GPU; Wi-Fi, audio, Bluetooth, sensors and the rear cameras work; cellular waits on a SIM | [README](devices/oneplus7pro/README.md) · [status](devices/oneplus7pro/docs/status.md) |
 | Pixel 7 Pro (`cheetah`) | Google Tensor G2 · Mali-G710 | Mainline Linux boots from internal storage into the shared shell at 120 Hz on the GPU; Wi-Fi, Bluetooth, audio, sensors, cellular data, texts and calls, all four cameras, fingerprint unlock, deep sleep and Android apps (Waydroid) work; GPS and power tuning continue | [README](devices/pixel7pro/README.md) · [status](devices/pixel7pro/docs/status.md) |
-| OnePlus 13 (`dodge`) | Snapdragon 8 Elite · Adreno 830 | Native persistent boot, station Wi-Fi and Bluetooth discovery verified; GPU desktop, touch, battery and motion sensors partly working. Bluetooth pairing/audio and hardware parity pending | [README](devices/oneplus13/README.md) · [status](devices/oneplus13/docs/status.md) |
+| OnePlus 13 (`dodge`) | Snapdragon 8 Elite · Adreno 830 | 120 Hz desktop, all four cameras, HDR, Night, AI-assisted zoom, accelerated video, audio, calls, mobile data, Wi-Fi, Bluetooth and fingerprint matching were demonstrated. Deep sleep and sustained capture need further testing. | [README](devices/oneplus13/README.md) · [hardware](devices/oneplus13/docs/hardware-support.md) · [camera](devices/oneplus13/docs/camera.md) |
 
 ## The shared shell
 
@@ -93,7 +102,9 @@ they are not installation instructions for an arbitrary phone.
 Shared shell tests need no phone:
 
 ```sh
-for t in tests/test_*.py; do python3 "$t"; done
+python3 -B -m unittest discover -s tests
+python3 -B -m unittest discover -s devices/oneplus13/tests
+node --test overlay/mobile/owl/test/owl.test.mjs
 tests/run_touch_qml.sh
 ```
 
@@ -104,6 +115,8 @@ tests/run_touch_qml.sh
 - [Omarchy CM5](https://github.com/TensorFleet/omarchy-cm5) — related handheld work.
 - Per-device kernel and bring-up references are listed in each device README.
 
+The [OnePlus 13 license grant](LICENSE.md) covers original userspace and
+documentation under MIT and original kernel work under GPL-2.0-only.
 Upstream licenses and attribution remain with the corresponding source files.
 Proprietary firmware and device-specific calibration/backups are not included.
 Publication rules are in [docs/publishing.md](docs/publishing.md).

@@ -42,6 +42,38 @@ class PolicyTests(unittest.TestCase):
         policy.ready(2000, dark=True, busy=False)
         self.assertTrue(policy.ready(2000 + max(module.HOLD_OTHER, module.GRACE), dark=True, busy=False))
 
+    def test_a_bluetooth_wake_holds_only_a_moment(self):
+        policy = module.Policy()
+        policy.ready(1000, dark=True, busy=False)
+        policy.woke(2000, 'bluetooth')
+        self.assertFalse(policy.ready(2000 + module.HOLD['bluetooth'] - 1, dark=True, busy=False))
+        self.assertTrue(policy.ready(2000 + module.HOLD['bluetooth'], dark=True, busy=False))
+        self.assertLess(module.HOLD['bluetooth'], module.HOLD_OTHER)
+        # Long enough for BlueZ to hand the car's advertisement to the key
+        # after the resume (1 s was not, October 22).
+        self.assertGreaterEqual(module.HOLD['bluetooth'], 3)
+
+    def test_an_unnamed_wake_or_an_event_settles_only(self):
+        for reason in ('unknown', 'event'):
+            policy = module.Policy()
+            policy.ready(1000, dark=True, busy=False)
+            policy.woke(2000, reason)
+            self.assertTrue(policy.ready(2000 + module.SETTLE, dark=True, busy=False), reason)
+
+    def test_the_loop_looks_again_when_the_hold_ends(self):
+        policy = module.Policy()
+        policy.ready(1000, dark=True, busy=False)
+        policy.woke(2000, 'unknown')
+        self.assertAlmostEqual(policy.next_check(2000.2, dark=True, busy=None), module.SETTLE - 0.2)
+        # Nothing timed: the usual step.
+        self.assertEqual(policy.next_check(2100, dark=True, busy=None), module.POLL)
+        # Lit, or held by what it cannot time.
+        self.assertEqual(policy.next_check(2000.2, dark=False, busy=None), module.POLL)
+        self.assertEqual(policy.next_check(2000.2, dark=True, busy='audio:music'), module.POLL)
+        # Held by a program's file: soon after it lets go.
+        self.assertEqual(policy.next_check(2000.2, dark=True, busy='inhibit:test-service'), module.SHORT_POLL)
+        self.assertEqual(policy.next_check(2000.2, dark=True, busy='inhibit:caffeine'), module.POLL)
+
     def test_a_wake_that_leaves_the_screen_dark_skips_the_grace(self):
         policy = module.Policy()
         policy.ready(1000, dark=True, busy=False)
@@ -76,6 +108,15 @@ class PolicyTests(unittest.TestCase):
         policy.online(1012)
         self.assertFalse(policy.ready(1012 + module.ONLINE_HOLD - 1, dark=True, busy=False))
         self.assertTrue(policy.ready(1012 + module.ONLINE_HOLD, dark=True, busy=False))
+
+    def test_caffeine_holds_the_phone_until_turned_off(self):
+        with tempfile.TemporaryDirectory() as tmp, patch.dict(os.environ, {'XDG_RUNTIME_DIR': tmp}):
+            self.assertEqual(module.caffeine('status'), {'ok': True, 'caffeine': False})
+            self.assertEqual(module.caffeine('on'), {'ok': True, 'caffeine': True})
+            # Its file names no process, so it outlives the shell that set it.
+            self.assertEqual(module.inhibitors(), ['caffeine'])
+            self.assertEqual(module.caffeine('off'), {'ok': True, 'caffeine': False})
+            self.assertEqual(module.inhibitors(), [])
 
     def test_the_background_check_is_announced_for_apps(self):
         with tempfile.TemporaryDirectory() as tmp, patch.dict(os.environ, {'XDG_RUNTIME_DIR': tmp}):
@@ -163,6 +204,15 @@ class PolicyTests(unittest.TestCase):
             self.assertEqual((lines[0]['charge'], lines[0]['current'], lines[0]['plugged']), (4100000, -250000, False))
             self.assertEqual(lines[2]['event'], 'wake:touch')
 
+    def test_a_gauge_with_only_a_coulomb_counter(self):
+        # The OnePlus 13's battery manager: charge_counter, no charge_now.
+        with tempfile.TemporaryDirectory() as d:
+            supply = Path(d)
+            (supply / 'charge_counter').write_text('1833000\n')
+            self.assertEqual(module.charge(supply), 1833000)
+            (supply / 'charge_now').write_text('4100000\n')
+            self.assertEqual(module.charge(supply), 4100000)
+
     def test_rail_energy_reads_the_meter_and_skips_its_baseline(self):
         with tempfile.TemporaryDirectory() as d:
             meter = Path(d) / 'energy'
@@ -182,8 +232,8 @@ class PolicyTests(unittest.TestCase):
                 with patch.object(module, 'Path', side_effect=lambda p: Path(str(p).replace('/proc', d))):
                     return module.process_label('42', comm)
             self.assertEqual(named('quickshell', 'quickshell', '-n', '-d', '-p',
-                                   '/home/cube/.config/quickshell/omarchy-mobile-apps/clock/shell.qml'), 'clock app')
-            self.assertEqual(named('quickshell', 'quickshell', '-p', '/home/cube/.config/quickshell/omarchy-mobile/shell.qml'), 'shell')
+                                   '/home/mobile/.config/quickshell/omarchy-mobile-apps/clock/shell.qml'), 'clock app')
+            self.assertEqual(named('quickshell', 'quickshell', '-p', '/home/mobile/.config/quickshell/omarchy-mobile/shell.qml'), 'shell')
             self.assertEqual(named('python3', 'python3', '-u', '/usr/local/lib/omarchy-mobile/modem/manager.py', 'run'), 'manager.py')
             self.assertEqual(module.process_label('7', 'kworker/u16:2'), 'kworker')
             self.assertEqual(module.process_label('7', 'Hyprland'), 'Hyprland')
@@ -389,6 +439,89 @@ class AwakeReasonTests(unittest.TestCase):
             lines = [json.loads(l) for l in (Path(d) / 'history.jsonl').read_text().splitlines()]
             self.assertEqual(lines[0]['awake'], {'audio:QtWebEngineProcess': 150, 'hold:modem': 15})
             self.assertNotIn('awake', lines[1])
+
+
+class TunnelTests(unittest.TestCase):
+    """The always-on VPN's tunnel: up while in use, down before module."""
+    def setUp(self):
+        self.dir = tempfile.TemporaryDirectory()
+        self.addCleanup(self.dir.cleanup)
+        root = Path(self.dir.name)
+        self.state = root / 'state'
+        self.adapter = root / 'config/omarchy-mobile/vpn-tunnel'
+        self.adapter.parent.mkdir(parents=True)
+        self.adapter.write_text('#!/bin/sh\n')
+        self.adapter.chmod(0o755)
+        self.calls = []
+        patches = [patch.object(module, 'TUNNEL_STATE', self.state),
+                   patch.object(module, 'config_home', lambda: root / 'config'),
+                   patch.object(module.subprocess, 'Popen', lambda args, **kw: self.calls.append(args[1:]) or FakeProcess()),
+                   patch.object(module.subprocess, 'run', lambda args, **kw: self.calls.append(args[1:]))]
+        for patcher in patches:
+            patcher.start()
+            self.addCleanup(patcher.stop)
+
+    def set(self, state, pid=None):
+        self.state.write_text(json.dumps({'state': state, **({'pid': pid} if pid else {})}))
+
+    def test_up_while_in_use_unless_on_or_none(self):
+        tunnel = module.Tunnel()
+        self.set('off')
+        tunnel.use()
+        self.assertEqual(self.calls, [['up']])
+        self.calls.clear()
+        self.set('on', os.getpid())
+        tunnel.use()
+        self.set('none')
+        tunnel.use()
+        self.assertEqual(self.calls, [])
+        # Claimed on by a process that has ended: off.
+        self.set('on', 999999999)
+        self.assertEqual(module.Tunnel.state(), 'off')
+
+    def test_waiting_for_networkmanager_asks_again_soon(self):
+        # October 22: the desktop started 12 s before NetworkManager.
+        tunnel = module.Tunnel()
+        self.set('off')
+        with patch.object(module.time, 'monotonic', lambda: 1000.0):
+            tunnel.use()
+        self.set('waiting')
+        with patch.object(module.time, 'monotonic', lambda: 1005.0):
+            tunnel.use()
+        with patch.object(module.time, 'monotonic', lambda: 1000.0 + module.Tunnel.RETRY['waiting']):
+            tunnel.use()
+        self.assertEqual(self.calls, [['up'], ['up']])
+
+    def test_none_is_looked_at_again_now_and_then(self):
+        tunnel = module.Tunnel()
+        self.set('none')
+        with patch.object(module.time, 'monotonic', lambda: 1000.0):
+            tunnel.use()
+            tunnel.use()
+        with patch.object(module.time, 'monotonic', lambda: 1000.0 + module.Tunnel.RETRY['none']):
+            tunnel.use()
+        self.assertEqual(self.calls, [['up'], ['up']])
+
+    def test_failed_waits_before_trying_again(self):
+        tunnel = module.Tunnel()
+        self.set('failed')
+        tunnel.use()
+        tunnel.use()
+        self.assertEqual(self.calls, [['up']])
+
+    def test_down_before_sleep_only_when_up(self):
+        tunnel = module.Tunnel()
+        self.set('off')
+        tunnel.before_sleep()
+        self.assertEqual(self.calls, [])
+        self.set('on', os.getpid())
+        tunnel.before_sleep()
+        self.assertEqual(self.calls, [['down']])
+
+
+class FakeProcess:
+    def poll(self):
+        return 0
 
 
 if __name__ == '__main__':

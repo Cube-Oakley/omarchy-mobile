@@ -113,7 +113,7 @@ ShellRoot {
         if (menuFor || threadMenu) { menuFor = null; threadMenu = null; confirmDelete = false; return; }
         if (composing) { stopComposing(); return; }
         if (view === "thread" || view === "new") { view = "inbox"; keyboard("hide"); refresh(); return; }
-        Qt.quit();
+        AppExit.quit();
     }
     function keyboard(action) {
         keyboardTool.command = [bin("omarchy-mobile-keyboard"), action];
@@ -366,7 +366,7 @@ ShellRoot {
                 for (let i = 0; i < root.requests.length; i++)
                     root.run("grant", [root.bin("omarchy-mobile-app"), "grant", "messages", root.requests[i].id]);
             }
-            onDenied: Qt.quit()
+            onDenied: AppExit.quit()
         }
 
         // Conversations.
@@ -714,6 +714,7 @@ ShellRoot {
                                     visible: !attachment.picture || shot.status !== Image.Ready
                                 }
                                 Image {
+                                    autoTransform: true
                                     id: shot
                                     visible: attachment.picture
                                     anchors.fill: parent
@@ -820,6 +821,7 @@ ShellRoot {
                         width: 72
                         height: 72
                         Image {
+                            autoTransform: true
                             anchors.fill: parent
                             source: "file://" + parent.modelData
                             sourceSize.width: 144
@@ -963,6 +965,7 @@ ShellRoot {
                         width: photoGrid.cellWidth
                         height: photoGrid.cellHeight
                         Image {
+                            autoTransform: true
                             anchors.fill: parent
                             anchors.margins: 3
                             source: "file://" + parent.modelData
@@ -1025,6 +1028,7 @@ ShellRoot {
             z: 50
             color: "black"
             Image {
+                autoTransform: true
                 anchors.fill: parent
                 source: root.viewing ? "file://" + root.viewing.path : ""
                 fillMode: Image.PreserveAspectFit

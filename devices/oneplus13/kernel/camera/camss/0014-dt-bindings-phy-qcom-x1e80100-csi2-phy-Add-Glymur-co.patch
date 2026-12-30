@@ -1,0 +1,36 @@
+From 801b3099880053d187bb225d3588cba1d8f2184e Mon Sep 17 00:00:00 2001
+From: Nihal Kumar Gupta <nihal.gupta@oss.qualcomm.com>
+Date: Fri, 25 Sep 2026 11:18:45 +0530
+Subject: [PATCH 14/38] dt-bindings: phy: qcom,x1e80100-csi2-phy: Add Glymur
+ compatible
+
+Glymur integrates the same CSI2 PHY IP as X1E80100. Add
+qcom,glymur-csi2-phy falling back to qcom,x1e80100-csi2-phy.
+
+Reviewed-by: Krzysztof Kozlowski <krzysztof.kozlowski@oss.qualcomm.com>
+Signed-off-by: Nihal Kumar Gupta <nihal.gupta@oss.qualcomm.com>
+Signed-off-by: Bryan O'Donoghue <bod@kernel.org>
+---
+ .../devicetree/bindings/phy/qcom,x1e80100-csi2-phy.yaml     | 6 +++++-
+ 1 file changed, 5 insertions(+), 1 deletion(-)
+
+diff --git a/Documentation/devicetree/bindings/phy/qcom,x1e80100-csi2-phy.yaml b/Documentation/devicetree/bindings/phy/qcom,x1e80100-csi2-phy.yaml
+index dc64af97d..1f1e2a499 100644
+--- a/Documentation/devicetree/bindings/phy/qcom,x1e80100-csi2-phy.yaml
++++ b/Documentation/devicetree/bindings/phy/qcom,x1e80100-csi2-phy.yaml
+@@ -16,7 +16,11 @@ description:
+ 
+ properties:
+   compatible:
+-    const: qcom,x1e80100-csi2-phy
++    oneOf:
++      - const: qcom,x1e80100-csi2-phy
++      - items:
++          - const: qcom,glymur-csi2-phy
++          - const: qcom,x1e80100-csi2-phy
+ 
+   reg:
+     maxItems: 1
+-- 
+2.55.0
+

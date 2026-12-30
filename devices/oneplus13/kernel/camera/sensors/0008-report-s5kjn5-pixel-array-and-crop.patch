@@ -1,0 +1,45 @@
+--- a/drivers/media/i2c/s5kjn5.c
++++ b/drivers/media/i2c/s5kjn5.c
+@@ -2769,9 +2769,42 @@
+ 	.s_stream	= v4l2_subdev_s_stream_helper,
+ };
+ 
++static int s5kjn5_get_selection(struct v4l2_subdev *sd,
++				struct v4l2_subdev_state *state,
++				struct v4l2_subdev_selection *sel)
++{
++	struct s5kjn5 *s5kjn5 = sd_to_s5kjn5(sd);
++
++	if (sel->pad || sel->stream)
++		return -EINVAL;
++
++	switch (sel->target) {
++	case V4L2_SEL_TGT_NATIVE_SIZE:
++		sel->r = (struct v4l2_rect) { 0, 0, 8224, 6176 };
++		return 0;
++	case V4L2_SEL_TGT_CROP_BOUNDS:
++	case V4L2_SEL_TGT_CROP_DEFAULT:
++		sel->r = (struct v4l2_rect) { 16, 16, 8192, 6144 };
++		return 0;
++	case V4L2_SEL_TGT_CROP:
++		/* Both supported modes bin 2x2 and discard eight output
++		 * pixels on each edge (0x0350/0x0352). Report the effective
++		 * readout in native pixel coordinates, including that offset.
++		 * C-PHY mode 12's window starts at (960, 720).
++		 */
++		sel->r = s5kjn5->cphy ?
++			(struct v4l2_rect) { 976, 736, 6272, 4704 } :
++			(struct v4l2_rect) { 16, 16, 8192, 6144 };
++		return 0;
++	default:
++		return -EINVAL;
++	}
++}
++
+ static const struct v4l2_subdev_pad_ops s5kjn5_pad_ops = {
+ 	.enum_mbus_code		= s5kjn5_enum_mbus_code,
+ 	.enum_frame_size	= s5kjn5_enum_frame_size,
++	.get_selection		= s5kjn5_get_selection,
+ 	.get_fmt		= v4l2_subdev_get_fmt,
+ 	.set_fmt		= s5kjn5_set_fmt,
+ 	.enable_streams		= s5kjn5_enable_streams,

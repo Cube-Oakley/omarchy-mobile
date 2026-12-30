@@ -101,7 +101,8 @@ bool Config::load(QString *error)
         name = QJsonDocument::fromJson(readFile(config + "/omarchy-mobile/device.json")).object().value("name").toString();
         const QString board = QString::fromUtf8(readFile("/proc/device-tree/compatible")).toLower();
         static const QList<QPair<QString, QString>> boards{
-            {"cheetah", "Pixel 7 Pro"}, {"panther", "Pixel 7"}, {"guacamole", "OnePlus 7 Pro"}};
+            {"cheetah", "Pixel 7 Pro"}, {"panther", "Pixel 7"}, {"guacamole", "OnePlus 7 Pro"},
+            {"cph2655", "OnePlus 13"}};
         for (const auto &[codename, model] : boards)
             if (name.isEmpty() && board.contains(codename))
                 name = model;

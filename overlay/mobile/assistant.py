@@ -66,17 +66,19 @@ NAME = 'Wisp'
 # The models Wisp can run, from their makers' own GGUF repositories. Each
 # takes pictures too (its mmproj). Measured on the Pixel 7 Pro (October 7):
 # the 2B writes 12.5 tokens a second and reads 83, in 3.5 GB; the 4B 5.6 and
-# 31, in 5.5 GB. A picture takes the 2B about 25 s.
+# 31, in 5.5 GB. A picture takes the 2B about 25 s. On the OnePlus 13
+# (October 15, two prime cores) the 2B writes 41 and the 4B 18. The 4B
+# writes at about 40% of the 2B's speed on both.
 CATALOG = {
     'qwen3-vl-2b': {
-        'name': 'Qwen3-VL 2B', 'detail': 'Quicker: about 12 tokens a second', 'repo': 'Qwen/Qwen3-VL-2B-Instruct-GGUF',
+        'name': 'Qwen3-VL 2B', 'detail': 'Quicker, and lighter on memory', 'repo': 'Qwen/Qwen3-VL-2B-Instruct-GGUF',
         'file': 'Qwen3VL-2B-Instruct-Q4_K_M.gguf', 'size': 1107409952,
         'sha256': '089d75c52f4b7ffc56ba998ffc50aae89fcafc755f9e7208aacca281dca6c2ae',
         'mmproj': 'mmproj-Qwen3VL-2B-Instruct-Q8_0.gguf', 'mmproj_size': 445053216,
         'mmproj_sha256': 'f9a68fabba69c3b81e153367b2c7521030b0fa8bb0de400c9599c8e6725f9c82',
     },
     'qwen3-vl-4b': {
-        'name': 'Qwen3-VL 4B', 'detail': 'Smarter, slower: about 5 tokens a second', 'repo': 'Qwen/Qwen3-VL-4B-Instruct-GGUF',
+        'name': 'Qwen3-VL 4B', 'detail': 'Smarter, at under half the speed', 'repo': 'Qwen/Qwen3-VL-4B-Instruct-GGUF',
         'file': 'Qwen3VL-4B-Instruct-Q4_K_M.gguf', 'size': 2497281664,
         'sha256': '66358cb18bb6b3b1b6675aa412c7a88ef01d228f481184d13668e5201c730a0a',
         'mmproj': 'mmproj-Qwen3VL-4B-Instruct-Q8_0.gguf', 'mmproj_size': 453974304,

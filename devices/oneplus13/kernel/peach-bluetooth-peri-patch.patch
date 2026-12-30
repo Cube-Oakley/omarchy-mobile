@@ -1,0 +1,264 @@
+--- a/drivers/bluetooth/hci_qca.c
++++ b/drivers/bluetooth/hci_qca.c
+@@ -32,6 +32,7 @@
+ #include <linux/serdev.h>
+ #include <linux/string_choices.h>
+ #include <linux/mutex.h>
++#include <linux/firmware.h>
+ #include <linux/unaligned.h>
+ 
+ #include <net/bluetooth/bluetooth.h>
+@@ -70,6 +71,9 @@
+ static bool peach_firmware_probe;
+ static bool peach_radio_probe;
+ static bool peach_highspeed_probe;
++static bool peach_peri_patch;
++module_param(peach_peri_patch, bool, 0444);
++MODULE_PARM_DESC(peach_peri_patch, "CPH2655 stock peripheral (UART side) patch and NVM download, RAM only; enables its in-band sleep");
+ module_param(peach_highspeed_probe, bool, 0444);
+ MODULE_PARM_DESC(peach_highspeed_probe, "CPH2655 experimental peripheral and HCI 3M baud setup");
+ module_param(peach_radio_probe, bool, 0444);
+@@ -176,6 +180,9 @@
+ 	struct qca_memdump_info *qca_memdump;
+ 	unsigned long flags;
+ 	struct completion drop_ev_comp;
++	struct completion peri_done;
++	u8 peri_rsp[64];
++	u8 peri_rsp_len;
+ 	wait_queue_head_t suspend_wait_q;
+ 	enum qca_memdump_states memdump_state;
+ 	struct mutex hci_memdump_lock;
+@@ -623,6 +630,7 @@
+ 
+ 	qca->hu = hu;
+ 	init_completion(&qca->drop_ev_comp);
++	init_completion(&qca->peri_done);
+ 
+ 	/* Assume we start with both sides asleep -- extra wakes OK */
+ 	qca->tx_ibs_state = HCI_IBS_TX_ASLEEP;
+@@ -1281,6 +1289,31 @@
+ 	.lsize = 0, \
+ 	.maxlen = HCI_MAX_IBS_SIZE
+ 
++/* Ganges peripheral (UART side) events: 0x34, host id, event, length. */
++#define QCA_PERI_CMD_PKT	0x31
++#define QCA_PERI_EVT_PKT	0x34
++
++#define QCA_PERI_EVENT \
++	.type = QCA_PERI_EVT_PKT, \
++	.hlen = 3, \
++	.loff = 2, \
++	.lsize = 1, \
++	.maxlen = 3 + 255
++
++static int qca_recv_peri_event(struct hci_dev *hdev, struct sk_buff *skb)
++{
++	struct hci_uart *hu = hci_get_drvdata(hdev);
++	struct qca_data *qca = hu->priv;
++
++	bt_dev_dbg(hdev, "CPH2655 peri event %*ph", (int)min_t(unsigned int, skb->len, 48),
++		   skb->data);
++	qca->peri_rsp_len = min_t(unsigned int, skb->len, sizeof(qca->peri_rsp));
++	memcpy(qca->peri_rsp, skb->data, qca->peri_rsp_len);
++	complete(&qca->peri_done);
++	kfree_skb(skb);
++	return 0;
++}
++
+ static const struct h4_recv_pkt qca_recv_pkts[] = {
+ 	{ H4_RECV_ACL,             .recv = qca_recv_acl_data },
+ 	{ H4_RECV_SCO,             .recv = hci_recv_frame    },
+@@ -1289,6 +1322,7 @@
+ 	{ QCA_IBS_WAKE_IND_EVENT,  .recv = qca_ibs_wake_ind  },
+ 	{ QCA_IBS_WAKE_ACK_EVENT,  .recv = qca_ibs_wake_ack  },
+ 	{ QCA_IBS_SLEEP_IND_EVENT, .recv = qca_ibs_sleep_ind },
++	{ QCA_PERI_EVENT,          .recv = qca_recv_peri_event },
+ };
+ 
+ static int qca_recv(struct hci_uart *hu, const void *data, int count)
+@@ -1465,6 +1499,173 @@
+ 	return 0;
+ }
+ 
++/* Ganges peripheral command: 0x31, host id 0, opcode 0xff<op>, length,
++ * payload (the stock HAL's FramePeriHciPkt). Opcode 0xfff0 carries EDL
++ * requests (payload: subcommand, flag 0, data), 0xfff1 management requests
++ * (subcommand, data). With @ack, wait for one peripheral event and return
++ * its length; without, wait until the bytes are on the wire.
++ */
++static int peach_peri_send(struct hci_uart *hu, u8 op, const u8 *payload, u8 len,
++			   bool ack, unsigned int timeout_ms)
++{
++	struct qca_data *qca = hu->priv;
++	struct sk_buff *skb;
++	unsigned long deadline;
++
++	skb = bt_skb_alloc(5 + len, GFP_KERNEL);
++	if (!skb)
++		return -ENOMEM;
++	skb_put_u8(skb, QCA_PERI_CMD_PKT);
++	skb_put_u8(skb, 0x00);
++	skb_put_u8(skb, op);
++	skb_put_u8(skb, 0xff);
++	skb_put_u8(skb, len);
++	skb_put_data(skb, payload, len);
++	reinit_completion(&qca->peri_done);
++	qca->peri_rsp_len = 0;
++	skb_queue_tail(&qca->txq, skb);
++	hci_uart_tx_wakeup(hu);
++	if (!ack) {
++		deadline = jiffies + msecs_to_jiffies(timeout_ms);
++		while (!skb_queue_empty(&qca->txq)) {
++			if (time_after(jiffies, deadline))
++				return -ETIMEDOUT;
++			usleep_range(100, 200);
++		}
++		serdev_device_wait_until_sent(hu->serdev, CMD_TRANS_TIMEOUT);
++		return 0;
++	}
++	if (!wait_for_completion_timeout(&qca->peri_done, msecs_to_jiffies(timeout_ms)))
++		return -ETIMEDOUT;
++	/* Command status event: 00 ff len f0 .. .. <opcode> status subcmd */
++	if (qca->peri_rsp_len >= 9 && qca->peri_rsp[1] == 0xff &&
++	    qca->peri_rsp[6] == op && qca->peri_rsp[7] == 0xff && qca->peri_rsp[8])
++		return -EIO;
++	return qca->peri_rsp_len;
++}
++
++/* Log further peripheral events (notifications) for up to @ms. */
++static void peach_peri_drain(struct hci_uart *hu, unsigned int ms)
++{
++	struct qca_data *qca = hu->priv;
++
++	reinit_completion(&qca->peri_done);
++	while (wait_for_completion_timeout(&qca->peri_done, msecs_to_jiffies(ms)))
++		;
++}
++
++/* Download a stock patch (ELF) or NVM (TLV) file in 243-byte EDL segments
++ * (subcommand 6); the peripheral answers every segment with a status (0 is
++ * success). For the NVM, only tag 17's baud byte is changed, to 3 Mbaud, as
++ * the stock HAL does for the running rate.
++ */
++static int peach_peri_tlv(struct hci_uart *hu, const char *name, bool nvm)
++{
++	struct qca_data *qca = hu->priv;
++	const struct firmware *fw;
++	size_t size, off = 0, i;
++	u8 *buf;
++	int ret;
++
++	ret = request_firmware(&fw, name, &hu->serdev->dev);
++	if (ret)
++		return ret;
++	buf = kmemdup(fw->data, fw->size, GFP_KERNEL);
++	size = fw->size;
++	release_firmware(fw);
++	if (!buf)
++		return -ENOMEM;
++	if (nvm && size >= 4 && buf[0] == 2) {
++		for (i = 4; i + 12 <= size;) {
++			u16 tag = get_unaligned_le16(buf + i);
++			u16 tlen = get_unaligned_le16(buf + i + 2);
++
++			if (tag == 17 && tlen >= 2 && i + 14 <= size)
++				buf[i + 13] = QCA_BAUDRATE_3000000;
++			i += 12 + tlen;
++		}
++	}
++	while (off < size) {
++		u8 seg = min_t(size_t, 243, size - off);
++		u8 cmd[3 + 243];
++
++		cmd[0] = 0x06;
++		cmd[1] = 0x00;
++		cmd[2] = seg;
++		memcpy(cmd + 3, buf + off, seg);
++		ret = peach_peri_send(hu, 0xf0, cmd, seg + 3, true, 1000);
++		if (ret < 0) {
++			bt_dev_err(hu->hdev, "CPH2655 peri %s segment at %zu failed: %d (status %02x)",
++				   name, off, ret, qca->peri_rsp_len >= 9 ? qca->peri_rsp[8] : 0);
++			break;
++		}
++		off += seg;
++	}
++	kfree(buf);
++	return ret < 0 ? ret : 0;
++}
++
++/* Patch version from a version reply: 00 ff len f0 01 01 f0 ff status 05 00
++ * product(4) patch(2) rom(2) soc(4) ...
++ */
++static int peach_peri_version(struct hci_uart *hu)
++{
++	static const u8 getver[] = { 0x05, 0x00 };
++	struct qca_data *qca = hu->priv;
++	int ret;
++
++	ret = peach_peri_send(hu, 0xf0, getver, sizeof(getver), true, 500);
++	if (ret < 0)
++		return ret;
++	if (qca->peri_rsp_len < 17)
++		return -EPROTO;
++	return get_unaligned_le16(qca->peri_rsp + 15);
++}
++
++/* The stock HAL's peripheral bring-up (PeriSocInit/ConfigurePeriSoC):
++ * deactivate BT, win patch arbitration, patch config, ELF patch, NVM,
++ * peripheral reset, wake, activate BT. The ROM peripheral answers IBS
++ * wakes but never sleeps on its own; patched, it does.
++ */
++static int peach_peri_patch_seq(struct hci_uart *hu)
++{
++	static const u8 bt_off[] = { 0x00, 0x01, 0x00 };
++	static const u8 bt_on[] = { 0x00, 0x01, 0x01 };
++	static const u8 arbitrate[] = { 0x08, 0x00, 0x00 };
++	static const u8 patch_config[] = { 0x07, 0x00, 0x00, 0x00, 0x00, 0x00 };
++	static const u8 reset[] = { 0x03 };
++	int before, after = -1, ret, act;
++
++	before = peach_peri_version(hu);
++	ret = peach_peri_send(hu, 0xf1, bt_off, sizeof(bt_off), true, 500);
++	peach_peri_drain(hu, 100);
++	if (ret >= 0)
++		ret = peach_peri_send(hu, 0xf0, arbitrate, sizeof(arbitrate), true, 500);
++	peach_peri_drain(hu, 100);
++	if (ret >= 0)
++		ret = peach_peri_send(hu, 0xf0, patch_config, sizeof(patch_config), true, 500);
++	if (ret >= 0)
++		ret = peach_peri_tlv(hu, "qca/gngperifw20.mbn", false);
++	if (!ret)
++		ret = peach_peri_tlv(hu, "qca/gngperinv20.bin", true);
++	if (!ret)
++		ret = peach_peri_send(hu, 0xf1, reset, sizeof(reset), true, 500);
++	if (ret >= 0) {
++		/* Reset reply, then its notification; the peripheral then sleeps. */
++		peach_peri_drain(hu, 1000);
++		send_hci_ibs_cmd(HCI_IBS_WAKE_IND, hu);
++		hci_uart_tx_wakeup(hu);
++		msleep(20);
++		after = peach_peri_version(hu);
++		ret = after < 0 ? after : 0;
++	}
++	act = peach_peri_send(hu, 0xf1, bt_on, sizeof(bt_on), true, 500);
++	peach_peri_drain(hu, 200);
++	bt_dev_info(hu->hdev, "CPH2655 peripheral patch %04x -> %04x: %d, BT activate %d",
++		    before, after, ret, act);
++	return ret ?: (act < 0 ? act : 0);
++}
++
+ static int qca_send_power_pulse(struct hci_uart *hu, bool on)
+ {
+ 	int timeout = CMD_TRANS_TIMEOUT;
+@@ -2021,6 +2222,11 @@
+ 				if (!ret)
+ 					ret = qca_read_soc_version(hdev, &ver, soc_type);
+ 			}
++			/* A failed peripheral patch leaves the ROM peripheral,
++			 * which works without in-band sleep; carry on.
++			 */
++			if (!ret && peach_highspeed_probe && peach_peri_patch)
++				peach_peri_patch_seq(hu);
+ 			if (!ret)
+ 				ret = qca_uart_setup(hdev, peach_highspeed_probe ?
+ 					QCA_BAUDRATE_3000000 : QCA_BAUDRATE_115200,

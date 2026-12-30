@@ -75,9 +75,22 @@ Phone::Phone(Daemon *daemon)
     connect(&m_texts, &QFileSystemWatcher::directoryChanged, &m_textsSettle, qOverload<>(&QTimer::start));
     connect(&m_texts, &QFileSystemWatcher::fileChanged, &m_textsSettle, qOverload<>(&QTimer::start));
     connect(&m_textsSettle, &QTimer::timeout, this, [this, texts]() {
-        for (const QString &file : {texts + "/messages.db", texts + "/messages.db-wal"})
-            if (QFileInfo::exists(file) && !m_texts.files().contains(file))
+        QString stamp;
+        for (const QString &file : {texts + "/messages.db", texts + "/messages.db-wal"}) {
+            const QFileInfo info(file);
+            if (info.exists() && !m_texts.files().contains(file))
                 m_texts.addPath(file);
+            stamp += QString::number(info.size()) + '@' +
+                     QString::number(info.lastModified().toMSecsSinceEpoch()) + ' ';
+        }
+        // Only a write is news. Reading the database as root has SQLite
+        // chown its log to the database's owner, an attribute change the
+        // watch reports too: looking at the threads after each look read
+        // them twice a second, for good (October 16, the OnePlus 13's root
+        // desktop).
+        if (stamp == m_textsStamp)
+            return;
+        m_textsStamp = stamp;
         textsChanged();
     });
     textsChanged();

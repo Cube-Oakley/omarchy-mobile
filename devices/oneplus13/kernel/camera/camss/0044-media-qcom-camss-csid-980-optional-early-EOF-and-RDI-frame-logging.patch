@@ -1,0 +1,108 @@
+[omarchy] Bring-up, two module parameters for CSID 980 RDI paths:
+
+- early_eof=1: crop vertically to the frame height and end each frame at
+  its last line (RDI_CFG1 bits 8 and 14, VCROP last line in [31:16]), as
+  Qualcomm's driver does whenever it crops. Off by default: the OnePlus 13
+  main camera's frames have fewer lines than configured, so none would end.
+- rdi_measure=1: unmask the RDI frame boundary interrupts (CAMIF and input
+  SOF/EOF, frame drop) and log each with its time, the format measurement
+  and the CAMIF debug registers. It showed the main camera's frame end
+  packet arriving 31.6 ms after its frame start, with the next start.
+
+Register offsets and bits from Qualcomm's cam_ife_csid980.h.
+
+--- a/drivers/media/platform/qcom/camss/camss-csid-980.c
++++ b/drivers/media/platform/qcom/camss/camss-csid-980.c
+@@ -111,8 +111,13 @@
+ #define		RDI_CFG1_DROP_V_EN			BIT(6)
+ #define		RDI_CFG1_CROP_H_EN			BIT(7)
+ #define		RDI_CFG1_CROP_V_EN			BIT(8)
++#define		RDI_CFG1_EARLY_EOF_EN			BIT(14)
+ #define		RDI_CFG1_PACKING_FORMAT_MIPI		BIT(15)
+ 
++/* RDI vertical crop: last line [31:16], first line [15:0] */
++#define CSID_RDI_VCROP(rdi)			(0xE5C + 0x200 * (rdi))
++#define		RDI_VCROP_LAST_LINE			16
++
+ /* RDI Pixel Store Configuration */
+ #define CSID_RDI_PIX_STORE_CFG0(rdi)		(0xE14 + 0x200 * (rdi))
+ #define		RDI_PIX_STORE_CFG0_EN			BIT(0)
+@@ -249,6 +254,39 @@
+ 	writel(val, csid->base + CSID_RDI_PIX_STORE_CFG0(rdi));
+ }
+ 
++static bool early_eof;
++module_param(early_eof, bool, 0644);
++MODULE_PARM_DESC(early_eof, "End RDI frames at their last line (vertical crop) instead of the frame end packet");
++
++/*
++ * Bring-up: unmask the RDI frame boundary interrupts and log each one with
++ * its time and the CSID's frame measurement (width, height).
++ */
++static bool rdi_measure;
++module_param(rdi_measure, bool, 0644);
++MODULE_PARM_DESC(rdi_measure, "Log RDI frame boundaries and sizes (bring-up)");
++
++#define CSID_RDI_REG(rdi, off)			(0xE00 + 0x200 * (rdi) + (off))
++#define CSID_CSI2_RDIN_IRQ_MASK(rdi)		(0x118 + 0x10 * (rdi))
++/* CAMIF_EOF, CAMIF_SOF, INPUT_EOF, INPUT_SOF, CAMIF_FRAME_DROP */
++#define RDI_MEASURE_IRQS	(BIT(3) | BIT(4) | BIT(9) | BIT(12) | BIT(18))
++#define TOP_IRQ_RDI(rdi)	BIT(16 + (rdi))
++
++static void __csid_log_rdi_measure(struct csid_device *csid, u8 port, u32 status)
++{
++	static DEFINE_RATELIMIT_STATE(rs, 5 * HZ, 80);
++	u32 fm0 = readl(csid->base + CSID_RDI_REG(port, 0x94));
++
++	if (!__ratelimit(&rs))
++		return;
++	dev_info(csid->camss->dev,
++		 "csid%u rdi%u %lld us status %08x frame %ux%u camif %08x %08x\n",
++		 csid->id, port, ktime_to_us(ktime_get()), status,
++		 fm0 & 0xffff, fm0 >> 16,
++		 readl(csid->base + CSID_RDI_REG(port, 0x44)),
++		 readl(csid->base + CSID_RDI_REG(port, 0x40)));
++}
++
+ static void __csid_configure_rdi_stream(struct csid_device *csid, u8 enable, u8 port, u8 vc)
+ {
+ 	u8 lane_cnt = csid->phy.lane_cnt;
+@@ -294,6 +332,28 @@
+ 	writel(val, csid->base + rdi_cfg0_offset);
+ 
+ 	val = RDI_CFG1_PACKING_FORMAT_MIPI;
++	if (rdi_measure && !csid_is_lite(csid)) {
++		/* Pixel and line counts plus HBI/VBI counts (Qualcomm's mask 0xf) */
++		writel(0xf, csid->base + CSID_RDI_REG(port, 0x88));
++		val |= BIT(4);
++		writel(RDI_MEASURE_IRQS, csid->base + CSID_CSI2_RDIN_IRQ_MASK(port));
++		writel(readl(csid->base + CSID_TOP_IRQ_MASK) | TOP_IRQ_RDI(port),
++		       csid->base + CSID_TOP_IRQ_MASK);
++	}
++	/*
++	 * Optionally end the frame at its last line instead of at the frame
++	 * end packet, as Qualcomm's driver does whenever it crops. Some
++	 * sensor modes (the OnePlus 13 main camera's MediaTek-derived
++	 * 2048x1536 mode) send the frame end packet only just before the
++	 * next frame start, too late for the next buffer's address update,
++	 * and the path drops every frame after the first. The frame must
++	 * really have that many lines, or no frame ever ends.
++	 */
++	if (early_eof && !csid_is_lite(csid) && input_format->height) {
++		writel((input_format->height - 1) << RDI_VCROP_LAST_LINE,
++		       csid->base + CSID_RDI_VCROP(port));
++		val |= RDI_CFG1_CROP_V_EN | RDI_CFG1_EARLY_EOF_EN;
++	}
+ 	writel(val, csid->base + rdi_cfg1_offset);
+ 
+ 	/* Configure pixel store using dedicated register in 980 */
+@@ -389,6 +449,9 @@
+ 			val = readl(csid->base + CSID_CSI2_RDIN_IRQ_STATUS(i));
+ 			writel(val, csid->base + CSID_CSI2_RDIN_IRQ_CLEAR(i));
+ 
++			if (rdi_measure && (val & RDI_MEASURE_IRQS))
++				__csid_log_rdi_measure(csid, i, val);
++
+ 			if (val & INFO_RUP_DONE)
+ 				csid_subdev_reg_update(csid, i, true);
+ 

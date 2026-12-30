@@ -1,0 +1,160 @@
+Subject: [PATCH] drm/msm/dpu: DSC native 4:2:2 initial lines and full ICH precision
+
+[omarchy] Two encoder settings Qualcomm's driver programs for native 4:2:2
+that msm left at its 4:4:4 values, found against the OnePlus 13
+bootloader's working configuration (DSC 1.2, 4:2:2, 10 bpc, two 720x22
+slices merged on one DSI):
+
+- Initial lines from the encoder core's latency model
+  (_dce_dsc_initial_line_calc downstream): half-width containers of four
+  components and the multiplexed output budget give 4 lines where msm's
+  4:4:4 estimate gave 1, with which the encoder never completed a frame
+  (pingpong done timeouts, CTL reset failures).
+- Full ICH error precision above 8 bpc (ENC_DF_CTRL bit 12), which
+  downstream enables on DPU 10.0 and later; a DSC feature flag set for
+  SM8750 here.
+
+---
+--- a/drivers/gpu/drm/msm/disp/dpu1/dpu_hw_catalog.h
++++ b/drivers/gpu/drm/msm/disp/dpu1/dpu_hw_catalog.h
+@@ -145,10 +145,12 @@
+ /**
+  * DSC sub-blocks/features
+  * @DPU_DSC_NATIVE_42x_EN     Supports NATIVE_422_EN and NATIVE_420_EN encoding
++ * @DPU_DSC_FULL_ICH_PREC     Uses full ICH error precision above 8 bpc
+  * @DPU_DSC_MAX
+  */
+ enum {
+ 	DPU_DSC_NATIVE_42x_EN = 0x1,
++	DPU_DSC_FULL_ICH_PREC,
+ 	DPU_DSC_MAX
+ };
+ 
+--- a/drivers/gpu/drm/msm/disp/dpu1/catalog/dpu_12_0_sm8750.h
++++ b/drivers/gpu/drm/msm/disp/dpu1/catalog/dpu_12_0_sm8750.h
+@@ -316,42 +316,42 @@
+ 	{
+ 		.name = "dce_0_0", .id = DSC_0,
+ 		.base = 0x80000, .len = 0x8,
+-		.features = BIT(DPU_DSC_NATIVE_42x_EN),
++		.features = BIT(DPU_DSC_NATIVE_42x_EN) | BIT(DPU_DSC_FULL_ICH_PREC),
+ 		.sblk = &sm8750_dsc_sblk_0,
+ 	}, {
+ 		.name = "dce_0_1", .id = DSC_1,
+ 		.base = 0x80000, .len = 0x8,
+-		.features = BIT(DPU_DSC_NATIVE_42x_EN),
++		.features = BIT(DPU_DSC_NATIVE_42x_EN) | BIT(DPU_DSC_FULL_ICH_PREC),
+ 		.sblk = &sm8750_dsc_sblk_1,
+ 	}, {
+ 		.name = "dce_1_0", .id = DSC_2,
+ 		.base = 0x81000, .len = 0x8,
+-		.features = BIT(DPU_DSC_NATIVE_42x_EN),
++		.features = BIT(DPU_DSC_NATIVE_42x_EN) | BIT(DPU_DSC_FULL_ICH_PREC),
+ 		.sblk = &sm8750_dsc_sblk_0,
+ 	}, {
+ 		.name = "dce_1_1", .id = DSC_3,
+ 		.base = 0x81000, .len = 0x8,
+-		.features = BIT(DPU_DSC_NATIVE_42x_EN),
++		.features = BIT(DPU_DSC_NATIVE_42x_EN) | BIT(DPU_DSC_FULL_ICH_PREC),
+ 		.sblk = &sm8750_dsc_sblk_1,
+ 	}, {
+ 		.name = "dce_2_0", .id = DSC_4,
+ 		.base = 0x82000, .len = 0x8,
+-		.features = BIT(DPU_DSC_NATIVE_42x_EN),
++		.features = BIT(DPU_DSC_NATIVE_42x_EN) | BIT(DPU_DSC_FULL_ICH_PREC),
+ 		.sblk = &sm8750_dsc_sblk_0,
+ 	}, {
+ 		.name = "dce_2_1", .id = DSC_5,
+ 		.base = 0x82000, .len = 0x8,
+-		.features = BIT(DPU_DSC_NATIVE_42x_EN),
++		.features = BIT(DPU_DSC_NATIVE_42x_EN) | BIT(DPU_DSC_FULL_ICH_PREC),
+ 		.sblk = &sm8750_dsc_sblk_1,
+ 	}, {
+ 		.name = "dce_3_0", .id = DSC_6,
+ 		.base = 0x83000, .len = 0x8,
+-		.features = BIT(DPU_DSC_NATIVE_42x_EN),
++		.features = BIT(DPU_DSC_NATIVE_42x_EN) | BIT(DPU_DSC_FULL_ICH_PREC),
+ 		.sblk = &sm8750_dsc_sblk_0,
+ 	}, {
+ 		.name = "dce_3_1", .id = DSC_7,
+ 		.base = 0x83000, .len = 0x8,
+-		.features = BIT(DPU_DSC_NATIVE_42x_EN),
++		.features = BIT(DPU_DSC_NATIVE_42x_EN) | BIT(DPU_DSC_FULL_ICH_PREC),
+ 		.sblk = &sm8750_dsc_sblk_1,
+ 	},
+ };
+--- a/drivers/gpu/drm/msm/disp/dpu1/dpu_hw_dsc_1_2.c
++++ b/drivers/gpu/drm/msm/disp/dpu1/dpu_hw_dsc_1_2.c
+@@ -124,6 +124,11 @@
+ 
+ 	data |= (_dsc_calc_output_buf_max_addr(hw_dsc, num_active_slice_per_enc) << 18);
+ 
++	/* Full ICH error precision above 8 bpc (DPU 10.0 and later, as downstream) */
++	if (test_bit(DPU_DSC_FULL_ICH_PREC, &hw_dsc->caps->features) &&
++	    dsc->bits_per_component > 8)
++		data |= BIT(12);
++
+ 	DPU_REG_WRITE(hw, sblk->enc.base + ENC_DF_CTRL, data);
+ 
+ 	data = (dsc->dsc_version_minor & 0xf) << 28;
+--- a/drivers/gpu/drm/msm/disp/dpu1/dpu_encoder.c
++++ b/drivers/gpu/drm/msm/disp/dpu1/dpu_encoder.c
+@@ -1962,6 +1962,46 @@
+ 	return 0;
+ }
+ 
++/*
++ * Initial lines for native 4:2:2 and 4:2:0, from the encoder core's latency
++ * model as Qualcomm's driver computes it (_dce_dsc_initial_line_calc): the
++ * rate buffer works on half-width containers of four components, and its
++ * output budget grows with the multiplexed slices. The 4:4:4 estimate below
++ * leaves too few lines here and the encoder never completes a frame.
++ */
++static u32 dpu_encoder_dsc_initial_line_calc_42x(struct drm_dsc_config *dsc,
++						 int common_mode)
++{
++	const int rtl_max_bpc = 10, rtl_output_data_width = 64;
++	const int pipeline_latency = 28;
++	int bpp = dsc->bits_per_pixel >> 4;
++	int split = !!(common_mode & DSC_MODE_SPLIT_PANEL);
++	int multiplex = !!(common_mode & DSC_MODE_MULTIPLEX);
++	int ss_per_enc = multiplex ? dsc->slice_count / 2 : dsc->slice_count;
++	int container_width = dsc->native_422 ? dsc->slice_width / 2 :
++						dsc->slice_width;
++	int max_muxword_size = rtl_max_bpc >= 12 ? 64 : 48;
++	int max_ssm_delay = 4 * (rtl_max_bpc + 1) + max_muxword_size - 1;
++	int mux_word_size = dsc->bits_per_component >= 12 ? 64 : 48;
++	int bpp_group = dsc->native_422 ? 2 * bpp : bpp;
++	int ob_data_width, obuf_latency, base_latency, chunk_bits, extra_bits;
++
++	ob_data_width = rtl_output_data_width >= 2 * max_muxword_size ?
++			rtl_output_data_width : 2 * rtl_output_data_width;
++	obuf_latency = DIV_ROUND_UP(9 * ob_data_width + mux_word_size, bpp_group) + 1;
++	base_latency = dsc->initial_xmit_delay + pipeline_latency +
++		       3 * (max_ssm_delay + 2) * ss_per_enc + obuf_latency;
++	chunk_bits = 8 * dsc->slice_chunk_size;
++	if ((split && multiplex) || (ss_per_enc > 1 && ob_data_width > bpp_group))
++		extra_bits = chunk_bits;
++	else
++		extra_bits = ((ob_data_width - bpp_group) * chunk_bits) >>
++			     (ob_data_width == 128 ? 7 : 6);
++
++	return DIV_ROUND_UP(base_latency + DIV_ROUND_UP(extra_bits, bpp_group),
++			    container_width);
++}
++
+ static u32
+ dpu_encoder_dsc_initial_line_calc(struct drm_dsc_config *dsc,
+ 				  u32 enc_ip_width)
+@@ -2052,7 +2092,10 @@
+ 	intf_ip_w = this_frame_slices * dsc->slice_width;
+ 
+ 	enc_ip_w = intf_ip_w / num_dsc;
+-	initial_lines = dpu_encoder_dsc_initial_line_calc(dsc, enc_ip_w);
++	if (dsc->native_422 || dsc->native_420)
++		initial_lines = dpu_encoder_dsc_initial_line_calc_42x(dsc, dsc_common_mode);
++	else
++		initial_lines = dpu_encoder_dsc_initial_line_calc(dsc, enc_ip_w);
+ 
+ 	for (i = 0; i < num_dsc; i++)
+ 		dpu_encoder_dsc_pipe_cfg(ctl, hw_dsc[i], hw_pp[i],

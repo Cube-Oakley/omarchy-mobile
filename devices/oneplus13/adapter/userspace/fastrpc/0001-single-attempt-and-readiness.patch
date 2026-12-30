@@ -1,0 +1,56 @@
+Subject: [PATCH] report DSP listener readiness and leave restart to supervisor
+
+---
+--- a/src/dsprpcd.c
++++ b/src/dsprpcd.c
+@@ -173,9 +173,13 @@
+     }
+   }
+ 
++#ifdef USE_SYSLOG
++  /* Preserve diagnostics inside the read-only service namespace. */
++  openlog("adsprpcd", LOG_PID | LOG_PERROR, LOG_USER);
++#endif
+   VERIFY_EPRINTF("%s daemon starting", dsp_name);
+   
+-  while (1) {
++  do {
+         dlres = try_dlopen(lib_versioned, lib_unversioned);
+         if (NULL != dlres.handle) {
+             if (NULL != (listener_start = (dsp_default_listener_start_t)dlsym(
+@@ -190,22 +194,7 @@
+             VERIFY_EPRINTF("%s daemon error %s", dsp_name, dlerror());
+         }
+ 
+-        if (nErr == AEE_ECONNREFUSED) {
+-            VERIFY_EPRINTF("fastRPC device is not accessible, daemon exiting...");
+-            break;
+-        }
+-        if (nErr == AEE_ENOMEMORY) {
+-            VERIFY_EPRINTF("out of memory, daemon exiting without restart...");
+-            break;
+-        }
+-        if (nErr == AEE_EITEMBUSY) {
+-            VERIFY_EPRINTF("device or resource busy, daemon exiting without restart...");
+-            break;
+-        }
+-
+-        VERIFY_EPRINTF("%s daemon will restart after 100ms...", dsp_name);
+-        usleep(100000);
+-  }
++  } while (0);
+ 
+   VERIFY_EPRINTF("daemon exiting %x", nErr);
+   return nErr;
+--- a/src/adsp_default_listener.c
++++ b/src/adsp_default_listener.c
+@@ -339,6 +339,9 @@
+     free(adsp_default_listener1_URI_domain);
+     adsp_default_listener1_URI_domain = NULL;
+   }
++  /* Registration and the listener event FD are both ready. */
++  fprintf(stderr, "DSP default listener ready: %s\n", argc > 1 ? argv[1] : "rootpd");
++  fflush(stderr);
+   // Poll on listener thread
+   pfd.events = POLLIN;
+   pfd.revents = 0;

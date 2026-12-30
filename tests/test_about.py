@@ -1,4 +1,5 @@
 import importlib.util
+import json
 from pathlib import Path
 import tempfile
 import unittest
@@ -42,6 +43,26 @@ class AboutTests(unittest.TestCase):
             self.assertIn('Slot: b', text)
             self.assertNotIn('SECRET', text)
             self.assertNotIn('serialno', text)
+
+    def test_imei_from_the_phone_only_file_and_never_in_the_report(self):
+        m = module()
+        # Deliberately synthetic numbers with valid check digits.
+        first, second = '0' * 15, '0' * 13 + '18'
+        invalid = first[:-1] + '1'
+        self.assertTrue(m.imei_valid(first))
+        self.assertFalse(m.imei_valid(invalid))
+        self.assertFalse(m.imei_valid(first[:-1]))
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / 'identity.json'
+            self.assertEqual(m.identity(path, modem=lambda: second),
+                             {'imei': [second], 'serial': ''})
+            self.assertEqual(m.identity(path, modem=lambda: ''), {'imei': [], 'serial': ''})
+            path.write_text(json.dumps({'imei': [first, invalid, second], 'serial': 'ab12cd34'}))
+            data = m.identity(path, modem=lambda: '')
+            self.assertEqual(data, {'imei': [first, second], 'serial': 'ab12cd34'})
+            self.assertNotIn(first, m.report(dict(data, hostname='phone')))
+            path.write_text(json.dumps({'imei': first, 'serial': '../x'}))
+            self.assertEqual(m.identity(path, modem=lambda: ''), {'imei': [], 'serial': ''})
 
     def test_missing_slot_and_backups(self):
         m = module()

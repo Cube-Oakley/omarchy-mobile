@@ -43,11 +43,11 @@ DEVICES = [
     short: "OnePlus 13",
     codename: "dodge",
     soc: "Snapdragon 8 Elite (SM8750) · Adreno 830",
-    stage: "Native hardware bring-up",
-    summary: "Boots the installed Arch/Adreno desktop at 120 Hz with native touch, battery telemetry and motion sensors. "
-           + "Station Wi-Fi reconnects after normal boot. Cameras, audio, Bluetooth, cellular and suspend remain unfinished.",
-    meta: ["native Linux 7.3-rc2 · boot_a", "updated 2026-10-12"],
+    stage: "Experimental developer source",
+    summary: "The CPH2655 ran a 120 Hz Arch desktop, four cameras, stock HDR, Night and AI-assisted zoom, "
+           + "mobile data, voice calls and fingerprint unlock. Deeper sleep and sustained capture need work.",
+    meta: ["Linux 7.3-rc2 · CPH2655", "tested October 2026"],
     readme: "devices/oneplus13/README.md",
-    status: "devices/oneplus13/docs/status.md"
+    status: "devices/oneplus13/docs/hardware-support.md"
   }
 ];

@@ -1,0 +1,7 @@
+{
+  "id": "owl",
+  "name": "OWL apps",
+  "comment": "omalauncher's apps: one window for each app file",
+  "icon": "applications-other",
+  "permissions": []
+}

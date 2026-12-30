@@ -1,0 +1,159 @@
+#!/bin/bash
+# /usr/local/sbin/oneplus13-root COMMAND [ARGS...]: what the OnePlus 13's
+# desktop account does as root, one command at a time (pkexec, allowed for the
+# session's account only by session/50-omarchy-mobile.rules). The desktop runs
+# as that account (/etc/omarchy-mobile/session, devices/oneplus13/docs/user-session.md);
+# root keeps the system services and these entry points. Each command takes a
+# fixed program and checks its arguments; pkexec clears the environment, so
+# what a command may read from the caller comes as flags, checked here.
+set -euo pipefail
+export PATH=/usr/local/sbin:/usr/local/bin:/usr/bin
+base=/usr/local/lib/omarchy-mobile/oneplus13
+die() { echo "oneplus13-root: $*" >&2; exit 2; }
+
+# The session's account, from the session file only (never the caller).
+user=root
+if [[ -f /etc/omarchy-mobile/session ]]; then
+    user=$(sed -n 's/^user=\([a-z_][a-z0-9_-]*\)$/\1/p' /etc/omarchy-mobile/session | head -1)
+fi
+id "${user:-root}" >/dev/null 2>&1 || user=root
+uid=$(id -u "$user") home=$(getent passwd "$user" | cut -d: -f6)
+runtime=/run/user/$uid
+# Only that account (or root) may ask: pkexec says who did.
+caller=${PKEXEC_UID:-$(id -u)}
+[[ $caller == 0 || $caller == "$uid" ]] || die "not the session's account"
+export HOME=/root XDG_RUNTIME_DIR=$runtime OMARCHY_MOBILE_SESSION_HOME=$home
+[[ -S $runtime/bus ]] && export DBUS_SESSION_BUS_ADDRESS=unix:path=$runtime/bus
+
+number() { [[ $1 =~ ^[0-9]{1,7}$ ]]; }
+command=${1:-}
+shift || true
+case $command in
+    suspend)
+        # suspend.py --check | --keep-dark [--wake-after N] | --wifi-back, and
+        # the sleep policy's choices as flags: --minute-tick (the clock's tick
+        # file, a fixed path in the session's runtime), --purpose WORD and
+        # --network wifi|data.
+        args=() env=()
+        while (( $# )); do
+            case $1 in
+                --check|--keep-dark|--wifi-back) args+=("$1") ;;
+                --wake-after) number "${2:-}" || die "bad --wake-after"; args+=("$1" "$2"); shift ;;
+                --minute-tick) env+=(OMARCHY_MOBILE_MINUTE_TICK="$runtime/omarchy-mobile-minute-tick") ;;
+                --purpose) [[ ${2:-} =~ ^[a-z-]{1,20}$ ]] || die "bad --purpose"; env+=(OMARCHY_MOBILE_WAKE_PURPOSE="$2"); shift ;;
+                --network) [[ ${2:-} == wifi || ${2:-} == data ]] || die "bad --network"; env+=(OMARCHY_MOBILE_CHECK_NETWORK="$2"); shift ;;
+                *) die "suspend: unknown argument $1" ;;
+            esac
+            shift
+        done
+        exec env "${env[@]}" python3 "$base/suspend.py" "${args[@]}"
+        ;;
+    reboot)
+        [[ $# == 1 && ( $1 == --check || $1 == restart || $1 == bootloader ) ]] || die "reboot: --check|restart|bootloader"
+        exec "$base/reboot.sh" "$1"
+        ;;
+    display-hook)
+        [[ $# == 1 && $1 =~ ^(on|off|ambient|ambient-exit)$ ]] || die "display-hook: on|off|ambient|ambient-exit"
+        exec "$base/display-hook.sh" "$1"
+        ;;
+    call-audio)
+        case "$*" in
+            start|stop|"mute on"|"mute off"|"speaker on"|"speaker off") ;;
+            *) die "call-audio: start|stop|mute on|off|speaker on|off" ;;
+        esac
+        exec python3 "$base/call-audio.py" "$@"
+        ;;
+    nfc)
+        [[ $# == 1 && $1 =~ ^(status|on|off)$ ]] || die "nfc: status|on|off"
+        exec python3 "$base/nfc.py" "$1"
+        ;;
+    wifi)
+        # The radio (on boots a parked chip first) and Settings' Wi-Fi
+        # switches: known places only, scan privacy (wifi.py).
+        case "$*" in
+            status|on|off|forget-places|"known-places on"|"known-places off"|"scan-privacy on"|"scan-privacy off") ;;
+            *) die "wifi: status|on|off|forget-places|known-places on|off|scan-privacy on|off" ;;
+        esac
+        exec python3 "$base/wifi.py" "$@"
+        ;;
+    vpn-tunnel)
+        # The phone's own OpenVPN (vpn.py tunnel, root's copy): up [NAME],
+        # down, status, run by the sleep policy and Settings.
+        case $# in
+            1) [[ $1 =~ ^(up|down|status)$ ]] || die "vpn-tunnel: up [NAME]|down|status" ;;
+            2) [[ $1 == up && $2 =~ ^[[:alnum:]][[:alnum:][:space:]._-]{0,63}$ ]] || die "vpn-tunnel: up [NAME]|down|status" ;;
+            *) die "vpn-tunnel: up [NAME]|down|status" ;;
+        esac
+        exec /usr/local/lib/omarchy-mobile/omarchy-mobile-vpn tunnel "$@"
+        ;;
+    camera-supervisor)
+        # The stock camera's photo supervisor (root: it enters the camera
+        # lab), on the app's stdin and stdout. Its settings come as
+        # --env APS_NAME=VALUE: switches and counts only, the app's preview
+        # socket and size; a path the lab reads (the ART classpath) only from
+        # the root-owned ready file (aps-ready.sh).
+        read -r supervisor classpath < <(python3 -c 'import json
+r = json.load(open("/run/omarchy-aps/ready"))
+print(r["supervisor"], r["environment"]["APS_CLASSPATH_FILE"])')
+        [[ $supervisor == /* && -f $supervisor && $(stat -c %u "$supervisor") == 0 ]] || die "no camera supervisor"
+        env=(APS_CLASSPATH_FILE="$classpath") args=()
+        while (( $# )); do
+            if [[ $1 == --env ]]; then
+                [[ ${2:-} =~ ^(APS_[A-Z0-9_]{1,40})=(.{0,120})$ ]] || die "bad --env"
+                name=${BASH_REMATCH[1]} value=${BASH_REMATCH[2]}
+                case $name in
+                    APS_CLASSPATH_FILE) shift 2; continue ;;
+                    APS_PREVIEW_SOCKET) [[ $value =~ ^/data/local/omarchy-aps/sockets/app_photo_[0-9a-f]{32}\.preview\.sock$ ]] ;;
+                    APS_PREVIEW_SIZE) [[ $value =~ ^[0-9]{3,4}x[0-9]{3,4}$ ]] ;;
+                    *) [[ $value =~ ^-?[0-9]{1,6}$ ]] ;;
+                esac || die "bad --env $name"
+                env+=("$name=$value"); shift 2
+            else
+                [[ $1 =~ ^[A-Za-z0-9_.,:/=+-]{0,200}$ ]] || die "bad supervisor argument"
+                args+=("$1"); shift
+            fi
+        done
+        exec env "${env[@]}" OMARCHY_CAMERA_SESSION_UID="$uid" python3 "$supervisor" "${args[@]}"
+        ;;
+    waydroid)
+        [[ $# == 1 && $1 =~ ^(start|stop|status)$ ]] || die "waydroid: start|stop|status"
+        exec "$base/waydroid-container.sh" "$1"
+        ;;
+    ble-wake)
+        # ble-wake on|connected|off ADDRESS public|random: a Bluetooth LE device (a
+        # phone-key accessory, such as a car) that may wake the phone from
+        # sleep by advertising. "on" puts it in the controller's accept list
+        # for the kernel's background scan with the remote-wakeup flag, and
+        # makes that scan listen often enough to hear a device within a few
+        # seconds (30 ms every 300 ms; costs nothing measurable asleep,
+        # docs/bluetooth.md). "connected" keeps an established wake-enabled
+        # LE link through suspend without scanning for its advertisements;
+        # "off" takes it out again.
+        [[ $# == 3 && $1 =~ ^(on|connected|off)$ && $2 =~ ^[0-9A-F]{2}(:[0-9A-F]{2}){5}$ && $3 =~ ^(public|random)$ ]] ||
+            die "ble-wake: on|connected|off ADDRESS public|random"
+        type=1
+        [[ $3 == random ]] && type=2
+        # btmgmt waits at its prompt for a command it does not know: input
+        # from /dev/null and a time limit.
+        mgmt() { timeout 10 btmgmt --index 0 "$@" </dev/null >/dev/null; }
+        if [[ $1 != off ]]; then
+            action=0
+            if [[ $1 == connected ]]; then
+                [[ $(cat /sys/module/bluetooth/parameters/suspend_keep_wake_le 2>/dev/null) == Y ]] ||
+                    die "this kernel cannot keep wake-enabled LE links in suspend"
+                # Direct connect policy removes the pending advertisement
+                # reports when already connected, preserving the wake flag.
+                action=1
+            fi
+            mgmt add-device -a "$action" -t "$type" "$2"
+            mgmt set-flags -f 1 -t "$type" "$2"
+            mgmt set-sysconfig -v 000f:2:e001 0010:2:3000
+        else
+            mgmt del-device -t "$type" "$2"
+        fi
+        echo "ble-wake $1 $2"
+        ;;
+    *)
+        die "unknown command ${command:-(none)}"
+        ;;
+esac

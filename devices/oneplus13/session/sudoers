@@ -1,0 +1,5 @@
+# Omarchy Mobile on the OnePlus 13: administration from a terminal, with the
+# lock screen's PIN or password (pam-sudo). The desktop's own entry points to
+# the hardware go through pkexec oneplus13-root, not sudo.
+%wheel ALL=(ALL:ALL) ALL
+Defaults:%wheel !lecture, passprompt="[sudo] PIN or password for %p: "

@@ -1,0 +1,1545 @@
+Subject: [PATCH] phy: qcom-mipi-csi2: C-PHY on SM8750
+
+[omarchy] An endpoint with bus-type C-PHY (up to three trios) runs
+Qualcomm's 3-phase sequence for CSIPHY v2.3.0 (camera-kernel,
+cam_csiphy_2_3_0_hwreg.h: csiphy_3ph_v2_3_0_reg and its 29 per-rate
+tables, 80 Msps to 6 Gsps), in Qualcomm's order: in reset, the trios'
+power-up bits (odd bits of COMMON_CTRL5), the common block in 3-phase
+mode (0x108c = 0x0e), the table for the symbol rate (the configured link
+frequency), the lane sequence, then COMMON_CTRL0 = 0x0e and 3 ms. Settle
+is Qualcomm's (T3-PREPARE + T3-PREAMBLE / 3) / timer period - 10 with
+cphy_settle_ns (58, MediaTek's value for these sensors) standing in for
+the sensor's timings. The core clock falls back to the top level when the
+link is faster than every level.
+
+---
+--- a/drivers/phy/qualcomm/phy-qcom-mipi-csi2.h
++++ b/drivers/phy/qualcomm/phy-qcom-mipi-csi2.h
+@@ -24,8 +24,10 @@
+ };
+ 
+ struct mipi_csi2phy_stream_cfg {
++	/* D-PHY: the link frequency; C-PHY: the symbol rate of a trio */
+ 	s64 link_freq;
+ 	u8 num_data_lanes;
++	bool cphy;
+ 	struct mipi_csi2phy_lanes_cfg lane_cfg;
+ };
+ 
+@@ -47,6 +49,12 @@
+ 	const u32 param_type;
+ };
+ 
++struct mipi_csi2phy_rate_regs {
++	u64 max_rate;	/* symbols a second */
++	const struct mipi_csi2phy_lane_regs *regs;
++	int size;
++};
++
+ struct mipi_csi2phy_device_regs {
+ 	const struct mipi_csi2phy_lane_regs *init_seq;
+ 	const int lane_array_size;
+@@ -63,6 +71,16 @@
+ 	 */
+ 	const bool release_last;
+ 	const u32 refgen_status_offset;
++	/*
++	 * C-PHY: COMMON_CTRL0 out of reset, the time the PHY needs after it,
++	 * the 3-phase lane sequence and its per-rate tables.
++	 */
++	const u32 cphy_ctrl0;
++	const u32 cphy_release_us;
++	const struct mipi_csi2phy_lane_regs *cphy_seq;
++	const int cphy_seq_size;
++	const struct mipi_csi2phy_rate_regs *cphy_rates;
++	const int num_cphy_rates;
+ };
+ 
+ struct mipi_csi2_genpd {
+--- a/drivers/phy/qualcomm/phy-qcom-mipi-csi2-3ph-dphy.c
++++ b/drivers/phy/qualcomm/phy-qcom-mipi-csi2-3ph-dphy.c
+@@ -46,6 +46,7 @@
+ 
+ #define CSIPHY_DEFAULT_PARAMS				0
+ #define CSIPHY_SETTLE_CNT_LOWER_BYTE			2
++#define CSIPHY_SETTLE_CNT_HIGHER_BYTE			3
+ #define CSIPHY_SKEW_CAL					7
+ 
+ /* 4nm 2PH v 2.1.2 2p5Gbps 4 lane DPHY mode */
+@@ -277,6 +278,1308 @@
+ 	{.reg_addr = 0x0c64, .reg_data = 0x7f, .param_type = CSIPHY_SKEW_CAL},
+ };
+ 
++/* C-PHY (3-phase), Qualcomm csiphy_3ph_v2_3_0_reg */
++
++static const struct
++mipi_csi2phy_lane_regs cphy_regs_sm8750[] = {
++	{.reg_addr = 0x0294, .reg_data = 0x0d, .param_type = CSIPHY_DEFAULT_PARAMS},
++	{.reg_addr = 0x02f4, .reg_data = 0x00, .param_type = CSIPHY_DEFAULT_PARAMS},
++	{.reg_addr = 0x02f8, .reg_data = 0x00, .param_type = CSIPHY_DEFAULT_PARAMS},
++	{.reg_addr = 0x02fc, .reg_data = 0x00, .param_type = CSIPHY_DEFAULT_PARAMS},
++	{.reg_addr = 0x02f0, .reg_data = 0xef, .delay_us = 211, .param_type = CSIPHY_DEFAULT_PARAMS},
++	{.reg_addr = 0x0694, .reg_data = 0x0d, .param_type = CSIPHY_DEFAULT_PARAMS},
++	{.reg_addr = 0x06f4, .reg_data = 0x00, .param_type = CSIPHY_DEFAULT_PARAMS},
++	{.reg_addr = 0x06f8, .reg_data = 0x00, .param_type = CSIPHY_DEFAULT_PARAMS},
++	{.reg_addr = 0x06fc, .reg_data = 0x00, .param_type = CSIPHY_DEFAULT_PARAMS},
++	{.reg_addr = 0x06f0, .reg_data = 0xef, .delay_us = 211, .param_type = CSIPHY_DEFAULT_PARAMS},
++	{.reg_addr = 0x0a94, .reg_data = 0x0d, .param_type = CSIPHY_DEFAULT_PARAMS},
++	{.reg_addr = 0x0af4, .reg_data = 0x00, .param_type = CSIPHY_DEFAULT_PARAMS},
++	{.reg_addr = 0x0af8, .reg_data = 0x00, .param_type = CSIPHY_DEFAULT_PARAMS},
++	{.reg_addr = 0x0afc, .reg_data = 0x00, .param_type = CSIPHY_DEFAULT_PARAMS},
++	{.reg_addr = 0x0af0, .reg_data = 0xef, .delay_us = 211, .param_type = CSIPHY_DEFAULT_PARAMS},
++	{.reg_addr = 0x0204, .reg_data = 0x00, .param_type = CSIPHY_DEFAULT_PARAMS},
++	{.reg_addr = 0x02e4, .reg_data = 0x00, .param_type = CSIPHY_DEFAULT_PARAMS},
++	{.reg_addr = 0x02e8, .reg_data = 0x7f, .param_type = CSIPHY_DEFAULT_PARAMS},
++	{.reg_addr = 0x02ec, .reg_data = 0x7f, .param_type = CSIPHY_DEFAULT_PARAMS},
++	{.reg_addr = 0x0218, .reg_data = 0x3e, .param_type = CSIPHY_DEFAULT_PARAMS},
++	{.reg_addr = 0x021c, .reg_data = 0x41, .param_type = CSIPHY_DEFAULT_PARAMS},
++	{.reg_addr = 0x0220, .reg_data = 0x41, .param_type = CSIPHY_DEFAULT_PARAMS},
++	{.reg_addr = 0x0224, .reg_data = 0x7f, .param_type = CSIPHY_DEFAULT_PARAMS},
++	{.reg_addr = 0x0228, .reg_data = 0x00, .param_type = CSIPHY_DEFAULT_PARAMS},
++	{.reg_addr = 0x022c, .reg_data = 0x00, .param_type = CSIPHY_DEFAULT_PARAMS},
++	{.reg_addr = 0x0264, .reg_data = 0x01, .param_type = CSIPHY_DEFAULT_PARAMS},
++	{.reg_addr = 0x0244, .reg_data = 0xb2, .param_type = CSIPHY_DEFAULT_PARAMS},
++	{.reg_addr = 0x0310, .reg_data = 0x35, .param_type = CSIPHY_DEFAULT_PARAMS},
++	{.reg_addr = 0x02bc, .reg_data = 0xd0, .param_type = CSIPHY_DEFAULT_PARAMS},
++	{.reg_addr = 0x0254, .reg_data = 0x00, .param_type = CSIPHY_DEFAULT_PARAMS},
++	{.reg_addr = 0x0240, .reg_data = 0x00, .param_type = CSIPHY_DEFAULT_PARAMS},
++	{.reg_addr = 0x0260, .reg_data = 0xa8, .param_type = CSIPHY_DEFAULT_PARAMS},
++	{.reg_addr = 0x0284, .reg_data = 0x00, .param_type = CSIPHY_DEFAULT_PARAMS},
++	{.reg_addr = 0x0290, .reg_data = 0x02, .param_type = CSIPHY_DEFAULT_PARAMS},
++	{.reg_addr = 0x0604, .reg_data = 0x00, .param_type = CSIPHY_DEFAULT_PARAMS},
++	{.reg_addr = 0x06e4, .reg_data = 0x00, .param_type = CSIPHY_DEFAULT_PARAMS},
++	{.reg_addr = 0x06e8, .reg_data = 0x7f, .param_type = CSIPHY_DEFAULT_PARAMS},
++	{.reg_addr = 0x06ec, .reg_data = 0x7f, .param_type = CSIPHY_DEFAULT_PARAMS},
++	{.reg_addr = 0x0618, .reg_data = 0x3e, .param_type = CSIPHY_DEFAULT_PARAMS},
++	{.reg_addr = 0x061c, .reg_data = 0x41, .param_type = CSIPHY_DEFAULT_PARAMS},
++	{.reg_addr = 0x0620, .reg_data = 0x41, .param_type = CSIPHY_DEFAULT_PARAMS},
++	{.reg_addr = 0x0624, .reg_data = 0x7f, .param_type = CSIPHY_DEFAULT_PARAMS},
++	{.reg_addr = 0x0628, .reg_data = 0x00, .param_type = CSIPHY_DEFAULT_PARAMS},
++	{.reg_addr = 0x062c, .reg_data = 0x00, .param_type = CSIPHY_DEFAULT_PARAMS},
++	{.reg_addr = 0x0664, .reg_data = 0x01, .param_type = CSIPHY_DEFAULT_PARAMS},
++	{.reg_addr = 0x0644, .reg_data = 0xb2, .param_type = CSIPHY_DEFAULT_PARAMS},
++	{.reg_addr = 0x0710, .reg_data = 0x35, .param_type = CSIPHY_DEFAULT_PARAMS},
++	{.reg_addr = 0x06bc, .reg_data = 0xd0, .param_type = CSIPHY_DEFAULT_PARAMS},
++	{.reg_addr = 0x0654, .reg_data = 0x00, .param_type = CSIPHY_DEFAULT_PARAMS},
++	{.reg_addr = 0x0640, .reg_data = 0x00, .param_type = CSIPHY_DEFAULT_PARAMS},
++	{.reg_addr = 0x0660, .reg_data = 0xa8, .param_type = CSIPHY_DEFAULT_PARAMS},
++	{.reg_addr = 0x0684, .reg_data = 0x00, .param_type = CSIPHY_DEFAULT_PARAMS},
++	{.reg_addr = 0x0690, .reg_data = 0x02, .param_type = CSIPHY_DEFAULT_PARAMS},
++	{.reg_addr = 0x0a04, .reg_data = 0x00, .param_type = CSIPHY_DEFAULT_PARAMS},
++	{.reg_addr = 0x0ae4, .reg_data = 0x00, .param_type = CSIPHY_DEFAULT_PARAMS},
++	{.reg_addr = 0x0ae8, .reg_data = 0x7f, .param_type = CSIPHY_DEFAULT_PARAMS},
++	{.reg_addr = 0x0aec, .reg_data = 0x7f, .param_type = CSIPHY_DEFAULT_PARAMS},
++	{.reg_addr = 0x0a18, .reg_data = 0x3e, .param_type = CSIPHY_DEFAULT_PARAMS},
++	{.reg_addr = 0x0a1c, .reg_data = 0x41, .param_type = CSIPHY_DEFAULT_PARAMS},
++	{.reg_addr = 0x0a20, .reg_data = 0x41, .param_type = CSIPHY_DEFAULT_PARAMS},
++	{.reg_addr = 0x0a24, .reg_data = 0x7f, .param_type = CSIPHY_DEFAULT_PARAMS},
++	{.reg_addr = 0x0a28, .reg_data = 0x00, .param_type = CSIPHY_DEFAULT_PARAMS},
++	{.reg_addr = 0x0a2c, .reg_data = 0x00, .param_type = CSIPHY_DEFAULT_PARAMS},
++	{.reg_addr = 0x0a64, .reg_data = 0x01, .param_type = CSIPHY_DEFAULT_PARAMS},
++	{.reg_addr = 0x0a44, .reg_data = 0xb2, .param_type = CSIPHY_DEFAULT_PARAMS},
++	{.reg_addr = 0x0b10, .reg_data = 0x35, .param_type = CSIPHY_DEFAULT_PARAMS},
++	{.reg_addr = 0x0abc, .reg_data = 0xd0, .param_type = CSIPHY_DEFAULT_PARAMS},
++	{.reg_addr = 0x0a54, .reg_data = 0x00, .param_type = CSIPHY_DEFAULT_PARAMS},
++	{.reg_addr = 0x0a40, .reg_data = 0x00, .param_type = CSIPHY_DEFAULT_PARAMS},
++	{.reg_addr = 0x0a60, .reg_data = 0xa8, .param_type = CSIPHY_DEFAULT_PARAMS},
++	{.reg_addr = 0x0a84, .reg_data = 0x00, .param_type = CSIPHY_DEFAULT_PARAMS},
++	{.reg_addr = 0x0a90, .reg_data = 0x02, .param_type = CSIPHY_DEFAULT_PARAMS},
++};
++
++static const struct
++mipi_csi2phy_lane_regs cphy_rate_80msps_sm8750[] = {
++	{.reg_addr = 0x0268, .reg_data = 0xf1, .param_type = CSIPHY_DEFAULT_PARAMS},
++	{.reg_addr = 0x026c, .reg_data = 0x3f, .param_type = CSIPHY_DEFAULT_PARAMS},
++	{.reg_addr = 0x0270, .reg_data = 0x00, .param_type = CSIPHY_DEFAULT_PARAMS},
++	{.reg_addr = 0x0274, .reg_data = 0x00, .param_type = CSIPHY_DEFAULT_PARAMS},
++	{.reg_addr = 0x0278, .reg_data = 0x5f, .param_type = CSIPHY_DEFAULT_PARAMS},
++	{.reg_addr = 0x0288, .reg_data = 0x00, .param_type = CSIPHY_DEFAULT_PARAMS},
++	{.reg_addr = 0x028c, .reg_data = 0x77, .param_type = CSIPHY_DEFAULT_PARAMS},
++	{.reg_addr = 0x0290, .reg_data = 0x02, .param_type = CSIPHY_DEFAULT_PARAMS},
++	{.reg_addr = 0x0668, .reg_data = 0xf1, .param_type = CSIPHY_DEFAULT_PARAMS},
++	{.reg_addr = 0x066c, .reg_data = 0x3f, .param_type = CSIPHY_DEFAULT_PARAMS},
++	{.reg_addr = 0x0670, .reg_data = 0x00, .param_type = CSIPHY_DEFAULT_PARAMS},
++	{.reg_addr = 0x0674, .reg_data = 0x00, .param_type = CSIPHY_DEFAULT_PARAMS},
++	{.reg_addr = 0x0678, .reg_data = 0x5f, .param_type = CSIPHY_DEFAULT_PARAMS},
++	{.reg_addr = 0x0688, .reg_data = 0x00, .param_type = CSIPHY_DEFAULT_PARAMS},
++	{.reg_addr = 0x068c, .reg_data = 0x77, .param_type = CSIPHY_DEFAULT_PARAMS},
++	{.reg_addr = 0x0690, .reg_data = 0x02, .param_type = CSIPHY_DEFAULT_PARAMS},
++	{.reg_addr = 0x0a68, .reg_data = 0xf1, .param_type = CSIPHY_DEFAULT_PARAMS},
++	{.reg_addr = 0x0a6c, .reg_data = 0x3f, .param_type = CSIPHY_DEFAULT_PARAMS},
++	{.reg_addr = 0x0a70, .reg_data = 0x00, .param_type = CSIPHY_DEFAULT_PARAMS},
++	{.reg_addr = 0x0a74, .reg_data = 0x00, .delay_us = 10, .param_type = CSIPHY_DEFAULT_PARAMS},
++	{.reg_addr = 0x0a78, .reg_data = 0x5f, .param_type = CSIPHY_DEFAULT_PARAMS},
++	{.reg_addr = 0x0a88, .reg_data = 0x00, .param_type = CSIPHY_DEFAULT_PARAMS},
++	{.reg_addr = 0x0a8c, .reg_data = 0x77, .param_type = CSIPHY_DEFAULT_PARAMS},
++	{.reg_addr = 0x0a90, .reg_data = 0x02, .param_type = CSIPHY_DEFAULT_PARAMS},
++	{.reg_addr = 0x020c, .reg_data = 0x1f, .param_type = CSIPHY_SETTLE_CNT_LOWER_BYTE},
++	{.reg_addr = 0x0208, .reg_data = 0x02, .param_type = CSIPHY_SETTLE_CNT_HIGHER_BYTE},
++	{.reg_addr = 0x0210, .reg_data = 0x00, .param_type = CSIPHY_DEFAULT_PARAMS},
++	{.reg_addr = 0x0214, .reg_data = 0x6b, .param_type = CSIPHY_DEFAULT_PARAMS},
++	{.reg_addr = 0x060c, .reg_data = 0x1f, .param_type = CSIPHY_SETTLE_CNT_LOWER_BYTE},
++	{.reg_addr = 0x0608, .reg_data = 0x02, .param_type = CSIPHY_SETTLE_CNT_HIGHER_BYTE},
++	{.reg_addr = 0x0610, .reg_data = 0x00, .param_type = CSIPHY_DEFAULT_PARAMS},
++	{.reg_addr = 0x0614, .reg_data = 0x6b, .param_type = CSIPHY_DEFAULT_PARAMS},
++	{.reg_addr = 0x0a0c, .reg_data = 0x1f, .param_type = CSIPHY_SETTLE_CNT_LOWER_BYTE},
++	{.reg_addr = 0x0a08, .reg_data = 0x02, .param_type = CSIPHY_SETTLE_CNT_HIGHER_BYTE},
++	{.reg_addr = 0x0a10, .reg_data = 0x00, .param_type = CSIPHY_DEFAULT_PARAMS},
++	{.reg_addr = 0x0a14, .reg_data = 0x6b, .param_type = CSIPHY_DEFAULT_PARAMS},
++};
++
++static const struct
++mipi_csi2phy_lane_regs cphy_rate_100msps_sm8750[] = {
++	{.reg_addr = 0x0268, .reg_data = 0xf1, .param_type = CSIPHY_DEFAULT_PARAMS},
++	{.reg_addr = 0x026c, .reg_data = 0x3f, .param_type = CSIPHY_DEFAULT_PARAMS},
++	{.reg_addr = 0x0270, .reg_data = 0x00, .param_type = CSIPHY_DEFAULT_PARAMS},
++	{.reg_addr = 0x0274, .reg_data = 0x00, .param_type = CSIPHY_DEFAULT_PARAMS},
++	{.reg_addr = 0x0278, .reg_data = 0x5f, .param_type = CSIPHY_DEFAULT_PARAMS},
++	{.reg_addr = 0x0288, .reg_data = 0x00, .param_type = CSIPHY_DEFAULT_PARAMS},
++	{.reg_addr = 0x028c, .reg_data = 0x77, .param_type = CSIPHY_DEFAULT_PARAMS},
++	{.reg_addr = 0x0290, .reg_data = 0x02, .param_type = CSIPHY_DEFAULT_PARAMS},
++	{.reg_addr = 0x0668, .reg_data = 0xf1, .param_type = CSIPHY_DEFAULT_PARAMS},
++	{.reg_addr = 0x066c, .reg_data = 0x3f, .param_type = CSIPHY_DEFAULT_PARAMS},
++	{.reg_addr = 0x0670, .reg_data = 0x00, .param_type = CSIPHY_DEFAULT_PARAMS},
++	{.reg_addr = 0x0674, .reg_data = 0x00, .param_type = CSIPHY_DEFAULT_PARAMS},
++	{.reg_addr = 0x0678, .reg_data = 0x5f, .param_type = CSIPHY_DEFAULT_PARAMS},
++	{.reg_addr = 0x0688, .reg_data = 0x00, .param_type = CSIPHY_DEFAULT_PARAMS},
++	{.reg_addr = 0x068c, .reg_data = 0x77, .param_type = CSIPHY_DEFAULT_PARAMS},
++	{.reg_addr = 0x0690, .reg_data = 0x02, .param_type = CSIPHY_DEFAULT_PARAMS},
++	{.reg_addr = 0x0a68, .reg_data = 0xf1, .param_type = CSIPHY_DEFAULT_PARAMS},
++	{.reg_addr = 0x0a6c, .reg_data = 0x3f, .param_type = CSIPHY_DEFAULT_PARAMS},
++	{.reg_addr = 0x0a70, .reg_data = 0x00, .param_type = CSIPHY_DEFAULT_PARAMS},
++	{.reg_addr = 0x0a74, .reg_data = 0x00, .delay_us = 10, .param_type = CSIPHY_DEFAULT_PARAMS},
++	{.reg_addr = 0x0a78, .reg_data = 0x5f, .param_type = CSIPHY_DEFAULT_PARAMS},
++	{.reg_addr = 0x0a88, .reg_data = 0x00, .param_type = CSIPHY_DEFAULT_PARAMS},
++	{.reg_addr = 0x0a8c, .reg_data = 0x77, .param_type = CSIPHY_DEFAULT_PARAMS},
++	{.reg_addr = 0x0a90, .reg_data = 0x02, .param_type = CSIPHY_DEFAULT_PARAMS},
++	{.reg_addr = 0x020c, .reg_data = 0xb6, .param_type = CSIPHY_SETTLE_CNT_LOWER_BYTE},
++	{.reg_addr = 0x0208, .reg_data = 0x01, .param_type = CSIPHY_SETTLE_CNT_HIGHER_BYTE},
++	{.reg_addr = 0x0210, .reg_data = 0x00, .param_type = CSIPHY_DEFAULT_PARAMS},
++	{.reg_addr = 0x0214, .reg_data = 0x6b, .param_type = CSIPHY_DEFAULT_PARAMS},
++	{.reg_addr = 0x060c, .reg_data = 0xb6, .param_type = CSIPHY_SETTLE_CNT_LOWER_BYTE},
++	{.reg_addr = 0x0608, .reg_data = 0x01, .param_type = CSIPHY_SETTLE_CNT_HIGHER_BYTE},
++	{.reg_addr = 0x0610, .reg_data = 0x00, .param_type = CSIPHY_DEFAULT_PARAMS},
++	{.reg_addr = 0x0614, .reg_data = 0x6b, .param_type = CSIPHY_DEFAULT_PARAMS},
++	{.reg_addr = 0x0a0c, .reg_data = 0xb6, .param_type = CSIPHY_SETTLE_CNT_LOWER_BYTE},
++	{.reg_addr = 0x0a08, .reg_data = 0x01, .param_type = CSIPHY_SETTLE_CNT_HIGHER_BYTE},
++	{.reg_addr = 0x0a10, .reg_data = 0x00, .param_type = CSIPHY_DEFAULT_PARAMS},
++	{.reg_addr = 0x0a14, .reg_data = 0x6b, .param_type = CSIPHY_DEFAULT_PARAMS},
++};
++
++static const struct
++mipi_csi2phy_lane_regs cphy_rate_200msps_sm8750[] = {
++	{.reg_addr = 0x0268, .reg_data = 0xf1, .param_type = CSIPHY_DEFAULT_PARAMS},
++	{.reg_addr = 0x026c, .reg_data = 0x3f, .param_type = CSIPHY_DEFAULT_PARAMS},
++	{.reg_addr = 0x0270, .reg_data = 0x00, .param_type = CSIPHY_DEFAULT_PARAMS},
++	{.reg_addr = 0x0274, .reg_data = 0x00, .param_type = CSIPHY_DEFAULT_PARAMS},
++	{.reg_addr = 0x0278, .reg_data = 0x5f, .param_type = CSIPHY_DEFAULT_PARAMS},
++	{.reg_addr = 0x0288, .reg_data = 0x00, .param_type = CSIPHY_DEFAULT_PARAMS},
++	{.reg_addr = 0x028c, .reg_data = 0x77, .param_type = CSIPHY_DEFAULT_PARAMS},
++	{.reg_addr = 0x0290, .reg_data = 0x02, .param_type = CSIPHY_DEFAULT_PARAMS},
++	{.reg_addr = 0x0668, .reg_data = 0xf1, .param_type = CSIPHY_DEFAULT_PARAMS},
++	{.reg_addr = 0x066c, .reg_data = 0x3f, .param_type = CSIPHY_DEFAULT_PARAMS},
++	{.reg_addr = 0x0670, .reg_data = 0x00, .param_type = CSIPHY_DEFAULT_PARAMS},
++	{.reg_addr = 0x0674, .reg_data = 0x00, .param_type = CSIPHY_DEFAULT_PARAMS},
++	{.reg_addr = 0x0678, .reg_data = 0x5f, .param_type = CSIPHY_DEFAULT_PARAMS},
++	{.reg_addr = 0x0688, .reg_data = 0x00, .param_type = CSIPHY_DEFAULT_PARAMS},
++	{.reg_addr = 0x068c, .reg_data = 0x77, .param_type = CSIPHY_DEFAULT_PARAMS},
++	{.reg_addr = 0x0690, .reg_data = 0x02, .param_type = CSIPHY_DEFAULT_PARAMS},
++	{.reg_addr = 0x0a68, .reg_data = 0xf1, .param_type = CSIPHY_DEFAULT_PARAMS},
++	{.reg_addr = 0x0a6c, .reg_data = 0x3f, .param_type = CSIPHY_DEFAULT_PARAMS},
++	{.reg_addr = 0x0a70, .reg_data = 0x00, .param_type = CSIPHY_DEFAULT_PARAMS},
++	{.reg_addr = 0x0a74, .reg_data = 0x00, .delay_us = 10, .param_type = CSIPHY_DEFAULT_PARAMS},
++	{.reg_addr = 0x0a78, .reg_data = 0x5f, .param_type = CSIPHY_DEFAULT_PARAMS},
++	{.reg_addr = 0x0a88, .reg_data = 0x00, .param_type = CSIPHY_DEFAULT_PARAMS},
++	{.reg_addr = 0x0a8c, .reg_data = 0x77, .param_type = CSIPHY_DEFAULT_PARAMS},
++	{.reg_addr = 0x0a90, .reg_data = 0x02, .param_type = CSIPHY_DEFAULT_PARAMS},
++	{.reg_addr = 0x020c, .reg_data = 0xe4, .param_type = CSIPHY_SETTLE_CNT_LOWER_BYTE},
++	{.reg_addr = 0x0208, .reg_data = 0x00, .param_type = CSIPHY_SETTLE_CNT_HIGHER_BYTE},
++	{.reg_addr = 0x0210, .reg_data = 0x00, .param_type = CSIPHY_DEFAULT_PARAMS},
++	{.reg_addr = 0x0214, .reg_data = 0x33, .param_type = CSIPHY_DEFAULT_PARAMS},
++	{.reg_addr = 0x060c, .reg_data = 0xe4, .param_type = CSIPHY_SETTLE_CNT_LOWER_BYTE},
++	{.reg_addr = 0x0608, .reg_data = 0x00, .param_type = CSIPHY_SETTLE_CNT_HIGHER_BYTE},
++	{.reg_addr = 0x0610, .reg_data = 0x00, .param_type = CSIPHY_DEFAULT_PARAMS},
++	{.reg_addr = 0x0614, .reg_data = 0x33, .param_type = CSIPHY_DEFAULT_PARAMS},
++	{.reg_addr = 0x0a0c, .reg_data = 0xe4, .param_type = CSIPHY_SETTLE_CNT_LOWER_BYTE},
++	{.reg_addr = 0x0a08, .reg_data = 0x00, .param_type = CSIPHY_SETTLE_CNT_HIGHER_BYTE},
++	{.reg_addr = 0x0a10, .reg_data = 0x00, .param_type = CSIPHY_DEFAULT_PARAMS},
++	{.reg_addr = 0x0a14, .reg_data = 0x33, .param_type = CSIPHY_DEFAULT_PARAMS},
++};
++
++static const struct
++mipi_csi2phy_lane_regs cphy_rate_300msps_sm8750[] = {
++	{.reg_addr = 0x0268, .reg_data = 0xf1, .param_type = CSIPHY_DEFAULT_PARAMS},
++	{.reg_addr = 0x026c, .reg_data = 0x3f, .param_type = CSIPHY_DEFAULT_PARAMS},
++	{.reg_addr = 0x0270, .reg_data = 0x00, .param_type = CSIPHY_DEFAULT_PARAMS},
++	{.reg_addr = 0x0274, .reg_data = 0x00, .param_type = CSIPHY_DEFAULT_PARAMS},
++	{.reg_addr = 0x0278, .reg_data = 0x5f, .param_type = CSIPHY_DEFAULT_PARAMS},
++	{.reg_addr = 0x0288, .reg_data = 0x00, .param_type = CSIPHY_DEFAULT_PARAMS},
++	{.reg_addr = 0x028c, .reg_data = 0x77, .param_type = CSIPHY_DEFAULT_PARAMS},
++	{.reg_addr = 0x0290, .reg_data = 0x02, .param_type = CSIPHY_DEFAULT_PARAMS},
++	{.reg_addr = 0x0668, .reg_data = 0xf1, .param_type = CSIPHY_DEFAULT_PARAMS},
++	{.reg_addr = 0x066c, .reg_data = 0x3f, .param_type = CSIPHY_DEFAULT_PARAMS},
++	{.reg_addr = 0x0670, .reg_data = 0x00, .param_type = CSIPHY_DEFAULT_PARAMS},
++	{.reg_addr = 0x0674, .reg_data = 0x00, .param_type = CSIPHY_DEFAULT_PARAMS},
++	{.reg_addr = 0x0678, .reg_data = 0x5f, .param_type = CSIPHY_DEFAULT_PARAMS},
++	{.reg_addr = 0x0688, .reg_data = 0x00, .param_type = CSIPHY_DEFAULT_PARAMS},
++	{.reg_addr = 0x068c, .reg_data = 0x77, .param_type = CSIPHY_DEFAULT_PARAMS},
++	{.reg_addr = 0x0690, .reg_data = 0x02, .param_type = CSIPHY_DEFAULT_PARAMS},
++	{.reg_addr = 0x0a68, .reg_data = 0xf1, .param_type = CSIPHY_DEFAULT_PARAMS},
++	{.reg_addr = 0x0a6c, .reg_data = 0x3f, .param_type = CSIPHY_DEFAULT_PARAMS},
++	{.reg_addr = 0x0a70, .reg_data = 0x00, .param_type = CSIPHY_DEFAULT_PARAMS},
++	{.reg_addr = 0x0a74, .reg_data = 0x00, .delay_us = 10, .param_type = CSIPHY_DEFAULT_PARAMS},
++	{.reg_addr = 0x0a78, .reg_data = 0x5f, .param_type = CSIPHY_DEFAULT_PARAMS},
++	{.reg_addr = 0x0a88, .reg_data = 0x00, .param_type = CSIPHY_DEFAULT_PARAMS},
++	{.reg_addr = 0x0a8c, .reg_data = 0x77, .param_type = CSIPHY_DEFAULT_PARAMS},
++	{.reg_addr = 0x0a90, .reg_data = 0x02, .param_type = CSIPHY_DEFAULT_PARAMS},
++	{.reg_addr = 0x020c, .reg_data = 0x9e, .param_type = CSIPHY_SETTLE_CNT_LOWER_BYTE},
++	{.reg_addr = 0x0208, .reg_data = 0x00, .param_type = CSIPHY_SETTLE_CNT_HIGHER_BYTE},
++	{.reg_addr = 0x0210, .reg_data = 0x00, .param_type = CSIPHY_DEFAULT_PARAMS},
++	{.reg_addr = 0x0214, .reg_data = 0x20, .param_type = CSIPHY_DEFAULT_PARAMS},
++	{.reg_addr = 0x060c, .reg_data = 0x9e, .param_type = CSIPHY_SETTLE_CNT_LOWER_BYTE},
++	{.reg_addr = 0x0608, .reg_data = 0x00, .param_type = CSIPHY_SETTLE_CNT_HIGHER_BYTE},
++	{.reg_addr = 0x0610, .reg_data = 0x00, .param_type = CSIPHY_DEFAULT_PARAMS},
++	{.reg_addr = 0x0614, .reg_data = 0x20, .param_type = CSIPHY_DEFAULT_PARAMS},
++	{.reg_addr = 0x0a0c, .reg_data = 0x9e, .param_type = CSIPHY_SETTLE_CNT_LOWER_BYTE},
++	{.reg_addr = 0x0a08, .reg_data = 0x00, .param_type = CSIPHY_SETTLE_CNT_HIGHER_BYTE},
++	{.reg_addr = 0x0a10, .reg_data = 0x00, .param_type = CSIPHY_DEFAULT_PARAMS},
++	{.reg_addr = 0x0a14, .reg_data = 0x20, .param_type = CSIPHY_DEFAULT_PARAMS},
++};
++
++static const struct
++mipi_csi2phy_lane_regs cphy_rate_350msps_sm8750[] = {
++	{.reg_addr = 0x0268, .reg_data = 0xf1, .param_type = CSIPHY_DEFAULT_PARAMS},
++	{.reg_addr = 0x026c, .reg_data = 0x3f, .param_type = CSIPHY_DEFAULT_PARAMS},
++	{.reg_addr = 0x0270, .reg_data = 0x00, .param_type = CSIPHY_DEFAULT_PARAMS},
++	{.reg_addr = 0x0274, .reg_data = 0x00, .param_type = CSIPHY_DEFAULT_PARAMS},
++	{.reg_addr = 0x0278, .reg_data = 0x5f, .param_type = CSIPHY_DEFAULT_PARAMS},
++	{.reg_addr = 0x0288, .reg_data = 0x00, .param_type = CSIPHY_DEFAULT_PARAMS},
++	{.reg_addr = 0x028c, .reg_data = 0x77, .param_type = CSIPHY_DEFAULT_PARAMS},
++	{.reg_addr = 0x0290, .reg_data = 0x02, .param_type = CSIPHY_DEFAULT_PARAMS},
++	{.reg_addr = 0x0668, .reg_data = 0xf1, .param_type = CSIPHY_DEFAULT_PARAMS},
++	{.reg_addr = 0x066c, .reg_data = 0x3f, .param_type = CSIPHY_DEFAULT_PARAMS},
++	{.reg_addr = 0x0670, .reg_data = 0x00, .param_type = CSIPHY_DEFAULT_PARAMS},
++	{.reg_addr = 0x0674, .reg_data = 0x00, .param_type = CSIPHY_DEFAULT_PARAMS},
++	{.reg_addr = 0x0678, .reg_data = 0x5f, .param_type = CSIPHY_DEFAULT_PARAMS},
++	{.reg_addr = 0x0688, .reg_data = 0x00, .param_type = CSIPHY_DEFAULT_PARAMS},
++	{.reg_addr = 0x068c, .reg_data = 0x77, .param_type = CSIPHY_DEFAULT_PARAMS},
++	{.reg_addr = 0x0690, .reg_data = 0x02, .param_type = CSIPHY_DEFAULT_PARAMS},
++	{.reg_addr = 0x0a68, .reg_data = 0xf1, .param_type = CSIPHY_DEFAULT_PARAMS},
++	{.reg_addr = 0x0a6c, .reg_data = 0x3f, .param_type = CSIPHY_DEFAULT_PARAMS},
++	{.reg_addr = 0x0a70, .reg_data = 0x00, .param_type = CSIPHY_DEFAULT_PARAMS},
++	{.reg_addr = 0x0a74, .reg_data = 0x00, .delay_us = 10, .param_type = CSIPHY_DEFAULT_PARAMS},
++	{.reg_addr = 0x0a78, .reg_data = 0x5f, .param_type = CSIPHY_DEFAULT_PARAMS},
++	{.reg_addr = 0x0a88, .reg_data = 0x00, .param_type = CSIPHY_DEFAULT_PARAMS},
++	{.reg_addr = 0x0a8c, .reg_data = 0x77, .param_type = CSIPHY_DEFAULT_PARAMS},
++	{.reg_addr = 0x0a90, .reg_data = 0x02, .param_type = CSIPHY_DEFAULT_PARAMS},
++	{.reg_addr = 0x020c, .reg_data = 0x8a, .param_type = CSIPHY_SETTLE_CNT_LOWER_BYTE},
++	{.reg_addr = 0x0208, .reg_data = 0x00, .param_type = CSIPHY_SETTLE_CNT_HIGHER_BYTE},
++	{.reg_addr = 0x0210, .reg_data = 0x00, .param_type = CSIPHY_DEFAULT_PARAMS},
++	{.reg_addr = 0x0214, .reg_data = 0x20, .param_type = CSIPHY_DEFAULT_PARAMS},
++	{.reg_addr = 0x060c, .reg_data = 0x8a, .param_type = CSIPHY_SETTLE_CNT_LOWER_BYTE},
++	{.reg_addr = 0x0608, .reg_data = 0x00, .param_type = CSIPHY_SETTLE_CNT_HIGHER_BYTE},
++	{.reg_addr = 0x0610, .reg_data = 0x00, .param_type = CSIPHY_DEFAULT_PARAMS},
++	{.reg_addr = 0x0614, .reg_data = 0x20, .param_type = CSIPHY_DEFAULT_PARAMS},
++	{.reg_addr = 0x0a0c, .reg_data = 0x8a, .param_type = CSIPHY_SETTLE_CNT_LOWER_BYTE},
++	{.reg_addr = 0x0a08, .reg_data = 0x00, .param_type = CSIPHY_SETTLE_CNT_HIGHER_BYTE},
++	{.reg_addr = 0x0a10, .reg_data = 0x00, .param_type = CSIPHY_DEFAULT_PARAMS},
++	{.reg_addr = 0x0a14, .reg_data = 0x20, .param_type = CSIPHY_DEFAULT_PARAMS},
++};
++
++static const struct
++mipi_csi2phy_lane_regs cphy_rate_400msps_sm8750[] = {
++	{.reg_addr = 0x0268, .reg_data = 0xf1, .param_type = CSIPHY_DEFAULT_PARAMS},
++	{.reg_addr = 0x026c, .reg_data = 0x3f, .param_type = CSIPHY_DEFAULT_PARAMS},
++	{.reg_addr = 0x0270, .reg_data = 0x00, .param_type = CSIPHY_DEFAULT_PARAMS},
++	{.reg_addr = 0x0274, .reg_data = 0x00, .param_type = CSIPHY_DEFAULT_PARAMS},
++	{.reg_addr = 0x0278, .reg_data = 0x5f, .param_type = CSIPHY_DEFAULT_PARAMS},
++	{.reg_addr = 0x0288, .reg_data = 0x00, .param_type = CSIPHY_DEFAULT_PARAMS},
++	{.reg_addr = 0x028c, .reg_data = 0x77, .param_type = CSIPHY_DEFAULT_PARAMS},
++	{.reg_addr = 0x0290, .reg_data = 0x02, .param_type = CSIPHY_DEFAULT_PARAMS},
++	{.reg_addr = 0x0668, .reg_data = 0xf1, .param_type = CSIPHY_DEFAULT_PARAMS},
++	{.reg_addr = 0x066c, .reg_data = 0x3f, .param_type = CSIPHY_DEFAULT_PARAMS},
++	{.reg_addr = 0x0670, .reg_data = 0x00, .param_type = CSIPHY_DEFAULT_PARAMS},
++	{.reg_addr = 0x0674, .reg_data = 0x00, .param_type = CSIPHY_DEFAULT_PARAMS},
++	{.reg_addr = 0x0678, .reg_data = 0x5f, .param_type = CSIPHY_DEFAULT_PARAMS},
++	{.reg_addr = 0x0688, .reg_data = 0x00, .param_type = CSIPHY_DEFAULT_PARAMS},
++	{.reg_addr = 0x068c, .reg_data = 0x77, .param_type = CSIPHY_DEFAULT_PARAMS},
++	{.reg_addr = 0x0690, .reg_data = 0x02, .param_type = CSIPHY_DEFAULT_PARAMS},
++	{.reg_addr = 0x0a68, .reg_data = 0xf1, .param_type = CSIPHY_DEFAULT_PARAMS},
++	{.reg_addr = 0x0a6c, .reg_data = 0x3f, .param_type = CSIPHY_DEFAULT_PARAMS},
++	{.reg_addr = 0x0a70, .reg_data = 0x00, .param_type = CSIPHY_DEFAULT_PARAMS},
++	{.reg_addr = 0x0a74, .reg_data = 0x00, .delay_us = 10, .param_type = CSIPHY_DEFAULT_PARAMS},
++	{.reg_addr = 0x0a78, .reg_data = 0x5f, .param_type = CSIPHY_DEFAULT_PARAMS},
++	{.reg_addr = 0x0a88, .reg_data = 0x00, .param_type = CSIPHY_DEFAULT_PARAMS},
++	{.reg_addr = 0x0a8c, .reg_data = 0x77, .param_type = CSIPHY_DEFAULT_PARAMS},
++	{.reg_addr = 0x0a90, .reg_data = 0x02, .param_type = CSIPHY_DEFAULT_PARAMS},
++	{.reg_addr = 0x020c, .reg_data = 0x7b, .param_type = CSIPHY_SETTLE_CNT_LOWER_BYTE},
++	{.reg_addr = 0x0208, .reg_data = 0x00, .param_type = CSIPHY_SETTLE_CNT_HIGHER_BYTE},
++	{.reg_addr = 0x0210, .reg_data = 0x00, .param_type = CSIPHY_DEFAULT_PARAMS},
++	{.reg_addr = 0x0214, .reg_data = 0x20, .param_type = CSIPHY_DEFAULT_PARAMS},
++	{.reg_addr = 0x060c, .reg_data = 0x7b, .param_type = CSIPHY_SETTLE_CNT_LOWER_BYTE},
++	{.reg_addr = 0x0608, .reg_data = 0x00, .param_type = CSIPHY_SETTLE_CNT_HIGHER_BYTE},
++	{.reg_addr = 0x0610, .reg_data = 0x00, .param_type = CSIPHY_DEFAULT_PARAMS},
++	{.reg_addr = 0x0614, .reg_data = 0x20, .param_type = CSIPHY_DEFAULT_PARAMS},
++	{.reg_addr = 0x0a0c, .reg_data = 0x7b, .param_type = CSIPHY_SETTLE_CNT_LOWER_BYTE},
++	{.reg_addr = 0x0a08, .reg_data = 0x00, .param_type = CSIPHY_SETTLE_CNT_HIGHER_BYTE},
++	{.reg_addr = 0x0a10, .reg_data = 0x00, .param_type = CSIPHY_DEFAULT_PARAMS},
++	{.reg_addr = 0x0a14, .reg_data = 0x20, .param_type = CSIPHY_DEFAULT_PARAMS},
++};
++
++static const struct
++mipi_csi2phy_lane_regs cphy_rate_500msps_sm8750[] = {
++	{.reg_addr = 0x0268, .reg_data = 0xf1, .param_type = CSIPHY_DEFAULT_PARAMS},
++	{.reg_addr = 0x026c, .reg_data = 0x3f, .param_type = CSIPHY_DEFAULT_PARAMS},
++	{.reg_addr = 0x0270, .reg_data = 0x00, .param_type = CSIPHY_DEFAULT_PARAMS},
++	{.reg_addr = 0x0274, .reg_data = 0x00, .param_type = CSIPHY_DEFAULT_PARAMS},
++	{.reg_addr = 0x0278, .reg_data = 0x5f, .param_type = CSIPHY_DEFAULT_PARAMS},
++	{.reg_addr = 0x0288, .reg_data = 0x00, .param_type = CSIPHY_DEFAULT_PARAMS},
++	{.reg_addr = 0x028c, .reg_data = 0x77, .param_type = CSIPHY_DEFAULT_PARAMS},
++	{.reg_addr = 0x0290, .reg_data = 0x02, .param_type = CSIPHY_DEFAULT_PARAMS},
++	{.reg_addr = 0x0668, .reg_data = 0xf1, .param_type = CSIPHY_DEFAULT_PARAMS},
++	{.reg_addr = 0x066c, .reg_data = 0x3f, .param_type = CSIPHY_DEFAULT_PARAMS},
++	{.reg_addr = 0x0670, .reg_data = 0x00, .param_type = CSIPHY_DEFAULT_PARAMS},
++	{.reg_addr = 0x0674, .reg_data = 0x00, .param_type = CSIPHY_DEFAULT_PARAMS},
++	{.reg_addr = 0x0678, .reg_data = 0x5f, .param_type = CSIPHY_DEFAULT_PARAMS},
++	{.reg_addr = 0x0688, .reg_data = 0x00, .param_type = CSIPHY_DEFAULT_PARAMS},
++	{.reg_addr = 0x068c, .reg_data = 0x77, .param_type = CSIPHY_DEFAULT_PARAMS},
++	{.reg_addr = 0x0690, .reg_data = 0x02, .param_type = CSIPHY_DEFAULT_PARAMS},
++	{.reg_addr = 0x0a68, .reg_data = 0xf1, .param_type = CSIPHY_DEFAULT_PARAMS},
++	{.reg_addr = 0x0a6c, .reg_data = 0x3f, .param_type = CSIPHY_DEFAULT_PARAMS},
++	{.reg_addr = 0x0a70, .reg_data = 0x00, .param_type = CSIPHY_DEFAULT_PARAMS},
++	{.reg_addr = 0x0a74, .reg_data = 0x00, .delay_us = 10, .param_type = CSIPHY_DEFAULT_PARAMS},
++	{.reg_addr = 0x0a78, .reg_data = 0x5f, .param_type = CSIPHY_DEFAULT_PARAMS},
++	{.reg_addr = 0x0a88, .reg_data = 0x00, .param_type = CSIPHY_DEFAULT_PARAMS},
++	{.reg_addr = 0x0a8c, .reg_data = 0x77, .param_type = CSIPHY_DEFAULT_PARAMS},
++	{.reg_addr = 0x0a90, .reg_data = 0x02, .param_type = CSIPHY_DEFAULT_PARAMS},
++	{.reg_addr = 0x020c, .reg_data = 0x66, .param_type = CSIPHY_SETTLE_CNT_LOWER_BYTE},
++	{.reg_addr = 0x0208, .reg_data = 0x00, .param_type = CSIPHY_SETTLE_CNT_HIGHER_BYTE},
++	{.reg_addr = 0x0210, .reg_data = 0x00, .param_type = CSIPHY_DEFAULT_PARAMS},
++	{.reg_addr = 0x0214, .reg_data = 0x20, .param_type = CSIPHY_DEFAULT_PARAMS},
++	{.reg_addr = 0x060c, .reg_data = 0x66, .param_type = CSIPHY_SETTLE_CNT_LOWER_BYTE},
++	{.reg_addr = 0x0608, .reg_data = 0x00, .param_type = CSIPHY_SETTLE_CNT_HIGHER_BYTE},
++	{.reg_addr = 0x0610, .reg_data = 0x00, .param_type = CSIPHY_DEFAULT_PARAMS},
++	{.reg_addr = 0x0614, .reg_data = 0x20, .param_type = CSIPHY_DEFAULT_PARAMS},
++	{.reg_addr = 0x0a0c, .reg_data = 0x66, .param_type = CSIPHY_SETTLE_CNT_LOWER_BYTE},
++	{.reg_addr = 0x0a08, .reg_data = 0x00, .param_type = CSIPHY_SETTLE_CNT_HIGHER_BYTE},
++	{.reg_addr = 0x0a10, .reg_data = 0x00, .param_type = CSIPHY_DEFAULT_PARAMS},
++	{.reg_addr = 0x0a14, .reg_data = 0x20, .param_type = CSIPHY_DEFAULT_PARAMS},
++};
++
++static const struct
++mipi_csi2phy_lane_regs cphy_rate_600msps_sm8750[] = {
++	{.reg_addr = 0x0268, .reg_data = 0xf1, .param_type = CSIPHY_DEFAULT_PARAMS},
++	{.reg_addr = 0x026c, .reg_data = 0x3f, .param_type = CSIPHY_DEFAULT_PARAMS},
++	{.reg_addr = 0x0270, .reg_data = 0x00, .param_type = CSIPHY_DEFAULT_PARAMS},
++	{.reg_addr = 0x0274, .reg_data = 0x00, .param_type = CSIPHY_DEFAULT_PARAMS},
++	{.reg_addr = 0x0278, .reg_data = 0x5f, .param_type = CSIPHY_DEFAULT_PARAMS},
++	{.reg_addr = 0x0288, .reg_data = 0x00, .param_type = CSIPHY_DEFAULT_PARAMS},
++	{.reg_addr = 0x028c, .reg_data = 0x77, .param_type = CSIPHY_DEFAULT_PARAMS},
++	{.reg_addr = 0x0290, .reg_data = 0x02, .param_type = CSIPHY_DEFAULT_PARAMS},
++	{.reg_addr = 0x0668, .reg_data = 0xf1, .param_type = CSIPHY_DEFAULT_PARAMS},
++	{.reg_addr = 0x066c, .reg_data = 0x3f, .param_type = CSIPHY_DEFAULT_PARAMS},
++	{.reg_addr = 0x0670, .reg_data = 0x00, .param_type = CSIPHY_DEFAULT_PARAMS},
++	{.reg_addr = 0x0674, .reg_data = 0x00, .param_type = CSIPHY_DEFAULT_PARAMS},
++	{.reg_addr = 0x0678, .reg_data = 0x5f, .param_type = CSIPHY_DEFAULT_PARAMS},
++	{.reg_addr = 0x0688, .reg_data = 0x00, .param_type = CSIPHY_DEFAULT_PARAMS},
++	{.reg_addr = 0x068c, .reg_data = 0x77, .param_type = CSIPHY_DEFAULT_PARAMS},
++	{.reg_addr = 0x0690, .reg_data = 0x02, .param_type = CSIPHY_DEFAULT_PARAMS},
++	{.reg_addr = 0x0a68, .reg_data = 0xf1, .param_type = CSIPHY_DEFAULT_PARAMS},
++	{.reg_addr = 0x0a6c, .reg_data = 0x3f, .param_type = CSIPHY_DEFAULT_PARAMS},
++	{.reg_addr = 0x0a70, .reg_data = 0x00, .param_type = CSIPHY_DEFAULT_PARAMS},
++	{.reg_addr = 0x0a74, .reg_data = 0x00, .delay_us = 10, .param_type = CSIPHY_DEFAULT_PARAMS},
++	{.reg_addr = 0x0a78, .reg_data = 0x5f, .param_type = CSIPHY_DEFAULT_PARAMS},
++	{.reg_addr = 0x0a88, .reg_data = 0x00, .param_type = CSIPHY_DEFAULT_PARAMS},
++	{.reg_addr = 0x0a8c, .reg_data = 0x77, .param_type = CSIPHY_DEFAULT_PARAMS},
++	{.reg_addr = 0x0a90, .reg_data = 0x02, .param_type = CSIPHY_DEFAULT_PARAMS},
++	{.reg_addr = 0x020c, .reg_data = 0x58, .param_type = CSIPHY_SETTLE_CNT_LOWER_BYTE},
++	{.reg_addr = 0x0208, .reg_data = 0x00, .param_type = CSIPHY_SETTLE_CNT_HIGHER_BYTE},
++	{.reg_addr = 0x0210, .reg_data = 0x00, .param_type = CSIPHY_DEFAULT_PARAMS},
++	{.reg_addr = 0x0214, .reg_data = 0x20, .param_type = CSIPHY_DEFAULT_PARAMS},
++	{.reg_addr = 0x060c, .reg_data = 0x58, .param_type = CSIPHY_SETTLE_CNT_LOWER_BYTE},
++	{.reg_addr = 0x0608, .reg_data = 0x00, .param_type = CSIPHY_SETTLE_CNT_HIGHER_BYTE},
++	{.reg_addr = 0x0610, .reg_data = 0x00, .param_type = CSIPHY_DEFAULT_PARAMS},
++	{.reg_addr = 0x0614, .reg_data = 0x20, .param_type = CSIPHY_DEFAULT_PARAMS},
++	{.reg_addr = 0x0a0c, .reg_data = 0x58, .param_type = CSIPHY_SETTLE_CNT_LOWER_BYTE},
++	{.reg_addr = 0x0a08, .reg_data = 0x00, .param_type = CSIPHY_SETTLE_CNT_HIGHER_BYTE},
++	{.reg_addr = 0x0a10, .reg_data = 0x00, .param_type = CSIPHY_DEFAULT_PARAMS},
++	{.reg_addr = 0x0a14, .reg_data = 0x20, .param_type = CSIPHY_DEFAULT_PARAMS},
++};
++
++static const struct
++mipi_csi2phy_lane_regs cphy_rate_700msps_sm8750[] = {
++	{.reg_addr = 0x0268, .reg_data = 0xf1, .param_type = CSIPHY_DEFAULT_PARAMS},
++	{.reg_addr = 0x026c, .reg_data = 0x3f, .param_type = CSIPHY_DEFAULT_PARAMS},
++	{.reg_addr = 0x0270, .reg_data = 0x00, .param_type = CSIPHY_DEFAULT_PARAMS},
++	{.reg_addr = 0x0274, .reg_data = 0x00, .param_type = CSIPHY_DEFAULT_PARAMS},
++	{.reg_addr = 0x0278, .reg_data = 0x5f, .param_type = CSIPHY_DEFAULT_PARAMS},
++	{.reg_addr = 0x0288, .reg_data = 0x00, .param_type = CSIPHY_DEFAULT_PARAMS},
++	{.reg_addr = 0x028c, .reg_data = 0x77, .param_type = CSIPHY_DEFAULT_PARAMS},
++	{.reg_addr = 0x0290, .reg_data = 0x02, .param_type = CSIPHY_DEFAULT_PARAMS},
++	{.reg_addr = 0x0668, .reg_data = 0xf1, .param_type = CSIPHY_DEFAULT_PARAMS},
++	{.reg_addr = 0x066c, .reg_data = 0x3f, .param_type = CSIPHY_DEFAULT_PARAMS},
++	{.reg_addr = 0x0670, .reg_data = 0x00, .param_type = CSIPHY_DEFAULT_PARAMS},
++	{.reg_addr = 0x0674, .reg_data = 0x00, .param_type = CSIPHY_DEFAULT_PARAMS},
++	{.reg_addr = 0x0678, .reg_data = 0x5f, .param_type = CSIPHY_DEFAULT_PARAMS},
++	{.reg_addr = 0x0688, .reg_data = 0x00, .param_type = CSIPHY_DEFAULT_PARAMS},
++	{.reg_addr = 0x068c, .reg_data = 0x77, .param_type = CSIPHY_DEFAULT_PARAMS},
++	{.reg_addr = 0x0690, .reg_data = 0x02, .param_type = CSIPHY_DEFAULT_PARAMS},
++	{.reg_addr = 0x0a68, .reg_data = 0xf1, .param_type = CSIPHY_DEFAULT_PARAMS},
++	{.reg_addr = 0x0a6c, .reg_data = 0x3f, .param_type = CSIPHY_DEFAULT_PARAMS},
++	{.reg_addr = 0x0a70, .reg_data = 0x00, .param_type = CSIPHY_DEFAULT_PARAMS},
++	{.reg_addr = 0x0a74, .reg_data = 0x00, .delay_us = 10, .param_type = CSIPHY_DEFAULT_PARAMS},
++	{.reg_addr = 0x0a78, .reg_data = 0x5f, .param_type = CSIPHY_DEFAULT_PARAMS},
++	{.reg_addr = 0x0a88, .reg_data = 0x00, .param_type = CSIPHY_DEFAULT_PARAMS},
++	{.reg_addr = 0x0a8c, .reg_data = 0x77, .param_type = CSIPHY_DEFAULT_PARAMS},
++	{.reg_addr = 0x0a90, .reg_data = 0x02, .param_type = CSIPHY_DEFAULT_PARAMS},
++	{.reg_addr = 0x020c, .reg_data = 0x4e, .param_type = CSIPHY_SETTLE_CNT_LOWER_BYTE},
++	{.reg_addr = 0x0208, .reg_data = 0x00, .param_type = CSIPHY_SETTLE_CNT_HIGHER_BYTE},
++	{.reg_addr = 0x0210, .reg_data = 0x00, .param_type = CSIPHY_DEFAULT_PARAMS},
++	{.reg_addr = 0x0214, .reg_data = 0x20, .param_type = CSIPHY_DEFAULT_PARAMS},
++	{.reg_addr = 0x060c, .reg_data = 0x4e, .param_type = CSIPHY_SETTLE_CNT_LOWER_BYTE},
++	{.reg_addr = 0x0608, .reg_data = 0x00, .param_type = CSIPHY_SETTLE_CNT_HIGHER_BYTE},
++	{.reg_addr = 0x0610, .reg_data = 0x00, .param_type = CSIPHY_DEFAULT_PARAMS},
++	{.reg_addr = 0x0614, .reg_data = 0x20, .param_type = CSIPHY_DEFAULT_PARAMS},
++	{.reg_addr = 0x0a0c, .reg_data = 0x4e, .param_type = CSIPHY_SETTLE_CNT_LOWER_BYTE},
++	{.reg_addr = 0x0a08, .reg_data = 0x00, .param_type = CSIPHY_SETTLE_CNT_HIGHER_BYTE},
++	{.reg_addr = 0x0a10, .reg_data = 0x00, .param_type = CSIPHY_DEFAULT_PARAMS},
++	{.reg_addr = 0x0a14, .reg_data = 0x20, .param_type = CSIPHY_DEFAULT_PARAMS},
++};
++
++static const struct
++mipi_csi2phy_lane_regs cphy_rate_800msps_sm8750[] = {
++	{.reg_addr = 0x0268, .reg_data = 0xf1, .param_type = CSIPHY_DEFAULT_PARAMS},
++	{.reg_addr = 0x026c, .reg_data = 0x3f, .param_type = CSIPHY_DEFAULT_PARAMS},
++	{.reg_addr = 0x0270, .reg_data = 0x00, .param_type = CSIPHY_DEFAULT_PARAMS},
++	{.reg_addr = 0x0274, .reg_data = 0x00, .param_type = CSIPHY_DEFAULT_PARAMS},
++	{.reg_addr = 0x0278, .reg_data = 0x5f, .param_type = CSIPHY_DEFAULT_PARAMS},
++	{.reg_addr = 0x0288, .reg_data = 0x00, .param_type = CSIPHY_DEFAULT_PARAMS},
++	{.reg_addr = 0x028c, .reg_data = 0x77, .param_type = CSIPHY_DEFAULT_PARAMS},
++	{.reg_addr = 0x0290, .reg_data = 0x02, .param_type = CSIPHY_DEFAULT_PARAMS},
++	{.reg_addr = 0x0668, .reg_data = 0xf1, .param_type = CSIPHY_DEFAULT_PARAMS},
++	{.reg_addr = 0x066c, .reg_data = 0x3f, .param_type = CSIPHY_DEFAULT_PARAMS},
++	{.reg_addr = 0x0670, .reg_data = 0x00, .param_type = CSIPHY_DEFAULT_PARAMS},
++	{.reg_addr = 0x0674, .reg_data = 0x00, .param_type = CSIPHY_DEFAULT_PARAMS},
++	{.reg_addr = 0x0678, .reg_data = 0x5f, .param_type = CSIPHY_DEFAULT_PARAMS},
++	{.reg_addr = 0x0688, .reg_data = 0x00, .param_type = CSIPHY_DEFAULT_PARAMS},
++	{.reg_addr = 0x068c, .reg_data = 0x77, .param_type = CSIPHY_DEFAULT_PARAMS},
++	{.reg_addr = 0x0690, .reg_data = 0x02, .param_type = CSIPHY_DEFAULT_PARAMS},
++	{.reg_addr = 0x0a68, .reg_data = 0xf1, .param_type = CSIPHY_DEFAULT_PARAMS},
++	{.reg_addr = 0x0a6c, .reg_data = 0x3f, .param_type = CSIPHY_DEFAULT_PARAMS},
++	{.reg_addr = 0x0a70, .reg_data = 0x00, .param_type = CSIPHY_DEFAULT_PARAMS},
++	{.reg_addr = 0x0a74, .reg_data = 0x00, .delay_us = 10, .param_type = CSIPHY_DEFAULT_PARAMS},
++	{.reg_addr = 0x0a78, .reg_data = 0x5f, .param_type = CSIPHY_DEFAULT_PARAMS},
++	{.reg_addr = 0x0a88, .reg_data = 0x00, .param_type = CSIPHY_DEFAULT_PARAMS},
++	{.reg_addr = 0x0a8c, .reg_data = 0x77, .param_type = CSIPHY_DEFAULT_PARAMS},
++	{.reg_addr = 0x0a90, .reg_data = 0x02, .param_type = CSIPHY_DEFAULT_PARAMS},
++	{.reg_addr = 0x020c, .reg_data = 0x46, .param_type = CSIPHY_SETTLE_CNT_LOWER_BYTE},
++	{.reg_addr = 0x0208, .reg_data = 0x00, .param_type = CSIPHY_SETTLE_CNT_HIGHER_BYTE},
++	{.reg_addr = 0x0210, .reg_data = 0x00, .param_type = CSIPHY_DEFAULT_PARAMS},
++	{.reg_addr = 0x0214, .reg_data = 0x09, .param_type = CSIPHY_DEFAULT_PARAMS},
++	{.reg_addr = 0x060c, .reg_data = 0x46, .param_type = CSIPHY_SETTLE_CNT_LOWER_BYTE},
++	{.reg_addr = 0x0608, .reg_data = 0x00, .param_type = CSIPHY_SETTLE_CNT_HIGHER_BYTE},
++	{.reg_addr = 0x0610, .reg_data = 0x00, .param_type = CSIPHY_DEFAULT_PARAMS},
++	{.reg_addr = 0x0614, .reg_data = 0x09, .param_type = CSIPHY_DEFAULT_PARAMS},
++	{.reg_addr = 0x0a0c, .reg_data = 0x46, .param_type = CSIPHY_SETTLE_CNT_LOWER_BYTE},
++	{.reg_addr = 0x0a08, .reg_data = 0x00, .param_type = CSIPHY_SETTLE_CNT_HIGHER_BYTE},
++	{.reg_addr = 0x0a10, .reg_data = 0x00, .param_type = CSIPHY_DEFAULT_PARAMS},
++	{.reg_addr = 0x0a14, .reg_data = 0x09, .param_type = CSIPHY_DEFAULT_PARAMS},
++};
++
++static const struct
++mipi_csi2phy_lane_regs cphy_rate_900msps_sm8750[] = {
++	{.reg_addr = 0x0268, .reg_data = 0xf1, .param_type = CSIPHY_DEFAULT_PARAMS},
++	{.reg_addr = 0x026c, .reg_data = 0x3f, .param_type = CSIPHY_DEFAULT_PARAMS},
++	{.reg_addr = 0x0270, .reg_data = 0x00, .param_type = CSIPHY_DEFAULT_PARAMS},
++	{.reg_addr = 0x0274, .reg_data = 0x00, .param_type = CSIPHY_DEFAULT_PARAMS},
++	{.reg_addr = 0x0278, .reg_data = 0x5f, .param_type = CSIPHY_DEFAULT_PARAMS},
++	{.reg_addr = 0x0288, .reg_data = 0x00, .param_type = CSIPHY_DEFAULT_PARAMS},
++	{.reg_addr = 0x028c, .reg_data = 0x77, .param_type = CSIPHY_DEFAULT_PARAMS},
++	{.reg_addr = 0x0290, .reg_data = 0x02, .param_type = CSIPHY_DEFAULT_PARAMS},
++	{.reg_addr = 0x0668, .reg_data = 0xf1, .param_type = CSIPHY_DEFAULT_PARAMS},
++	{.reg_addr = 0x066c, .reg_data = 0x3f, .param_type = CSIPHY_DEFAULT_PARAMS},
++	{.reg_addr = 0x0670, .reg_data = 0x00, .param_type = CSIPHY_DEFAULT_PARAMS},
++	{.reg_addr = 0x0674, .reg_data = 0x00, .param_type = CSIPHY_DEFAULT_PARAMS},
++	{.reg_addr = 0x0678, .reg_data = 0x5f, .param_type = CSIPHY_DEFAULT_PARAMS},
++	{.reg_addr = 0x0688, .reg_data = 0x00, .param_type = CSIPHY_DEFAULT_PARAMS},
++	{.reg_addr = 0x068c, .reg_data = 0x77, .param_type = CSIPHY_DEFAULT_PARAMS},
++	{.reg_addr = 0x0690, .reg_data = 0x02, .param_type = CSIPHY_DEFAULT_PARAMS},
++	{.reg_addr = 0x0a68, .reg_data = 0xf1, .param_type = CSIPHY_DEFAULT_PARAMS},
++	{.reg_addr = 0x0a6c, .reg_data = 0x3f, .param_type = CSIPHY_DEFAULT_PARAMS},
++	{.reg_addr = 0x0a70, .reg_data = 0x00, .param_type = CSIPHY_DEFAULT_PARAMS},
++	{.reg_addr = 0x0a74, .reg_data = 0x00, .delay_us = 10, .param_type = CSIPHY_DEFAULT_PARAMS},
++	{.reg_addr = 0x0a78, .reg_data = 0x5f, .param_type = CSIPHY_DEFAULT_PARAMS},
++	{.reg_addr = 0x0a88, .reg_data = 0x00, .param_type = CSIPHY_DEFAULT_PARAMS},
++	{.reg_addr = 0x0a8c, .reg_data = 0x77, .param_type = CSIPHY_DEFAULT_PARAMS},
++	{.reg_addr = 0x0a90, .reg_data = 0x02, .param_type = CSIPHY_DEFAULT_PARAMS},
++	{.reg_addr = 0x020c, .reg_data = 0x40, .param_type = CSIPHY_SETTLE_CNT_LOWER_BYTE},
++	{.reg_addr = 0x0208, .reg_data = 0x00, .param_type = CSIPHY_SETTLE_CNT_HIGHER_BYTE},
++	{.reg_addr = 0x0210, .reg_data = 0x00, .param_type = CSIPHY_DEFAULT_PARAMS},
++	{.reg_addr = 0x0214, .reg_data = 0x09, .param_type = CSIPHY_DEFAULT_PARAMS},
++	{.reg_addr = 0x060c, .reg_data = 0x40, .param_type = CSIPHY_SETTLE_CNT_LOWER_BYTE},
++	{.reg_addr = 0x0608, .reg_data = 0x00, .param_type = CSIPHY_SETTLE_CNT_HIGHER_BYTE},
++	{.reg_addr = 0x0610, .reg_data = 0x00, .param_type = CSIPHY_DEFAULT_PARAMS},
++	{.reg_addr = 0x0614, .reg_data = 0x09, .param_type = CSIPHY_DEFAULT_PARAMS},
++	{.reg_addr = 0x0a0c, .reg_data = 0x40, .param_type = CSIPHY_SETTLE_CNT_LOWER_BYTE},
++	{.reg_addr = 0x0a08, .reg_data = 0x00, .param_type = CSIPHY_SETTLE_CNT_HIGHER_BYTE},
++	{.reg_addr = 0x0a10, .reg_data = 0x00, .param_type = CSIPHY_DEFAULT_PARAMS},
++	{.reg_addr = 0x0a14, .reg_data = 0x09, .param_type = CSIPHY_DEFAULT_PARAMS},
++};
++
++static const struct
++mipi_csi2phy_lane_regs cphy_rate_1p0gsps_sm8750[] = {
++	{.reg_addr = 0x0268, .reg_data = 0xf1, .param_type = CSIPHY_DEFAULT_PARAMS},
++	{.reg_addr = 0x026c, .reg_data = 0x3f, .param_type = CSIPHY_DEFAULT_PARAMS},
++	{.reg_addr = 0x0270, .reg_data = 0x00, .param_type = CSIPHY_DEFAULT_PARAMS},
++	{.reg_addr = 0x0274, .reg_data = 0x00, .param_type = CSIPHY_DEFAULT_PARAMS},
++	{.reg_addr = 0x0278, .reg_data = 0x5f, .param_type = CSIPHY_DEFAULT_PARAMS},
++	{.reg_addr = 0x0288, .reg_data = 0x00, .param_type = CSIPHY_DEFAULT_PARAMS},
++	{.reg_addr = 0x028c, .reg_data = 0x77, .param_type = CSIPHY_DEFAULT_PARAMS},
++	{.reg_addr = 0x0290, .reg_data = 0x02, .param_type = CSIPHY_DEFAULT_PARAMS},
++	{.reg_addr = 0x0668, .reg_data = 0xf1, .param_type = CSIPHY_DEFAULT_PARAMS},
++	{.reg_addr = 0x066c, .reg_data = 0x3f, .param_type = CSIPHY_DEFAULT_PARAMS},
++	{.reg_addr = 0x0670, .reg_data = 0x00, .param_type = CSIPHY_DEFAULT_PARAMS},
++	{.reg_addr = 0x0674, .reg_data = 0x00, .param_type = CSIPHY_DEFAULT_PARAMS},
++	{.reg_addr = 0x0678, .reg_data = 0x5f, .param_type = CSIPHY_DEFAULT_PARAMS},
++	{.reg_addr = 0x0688, .reg_data = 0x00, .param_type = CSIPHY_DEFAULT_PARAMS},
++	{.reg_addr = 0x068c, .reg_data = 0x77, .param_type = CSIPHY_DEFAULT_PARAMS},
++	{.reg_addr = 0x0690, .reg_data = 0x02, .param_type = CSIPHY_DEFAULT_PARAMS},
++	{.reg_addr = 0x0a68, .reg_data = 0xf1, .param_type = CSIPHY_DEFAULT_PARAMS},
++	{.reg_addr = 0x0a6c, .reg_data = 0x3f, .param_type = CSIPHY_DEFAULT_PARAMS},
++	{.reg_addr = 0x0a70, .reg_data = 0x00, .param_type = CSIPHY_DEFAULT_PARAMS},
++	{.reg_addr = 0x0a74, .reg_data = 0x00, .delay_us = 10, .param_type = CSIPHY_DEFAULT_PARAMS},
++	{.reg_addr = 0x0a78, .reg_data = 0x5f, .param_type = CSIPHY_DEFAULT_PARAMS},
++	{.reg_addr = 0x0a88, .reg_data = 0x00, .param_type = CSIPHY_DEFAULT_PARAMS},
++	{.reg_addr = 0x0a8c, .reg_data = 0x77, .param_type = CSIPHY_DEFAULT_PARAMS},
++	{.reg_addr = 0x0a90, .reg_data = 0x02, .param_type = CSIPHY_DEFAULT_PARAMS},
++	{.reg_addr = 0x020c, .reg_data = 0x3c, .param_type = CSIPHY_SETTLE_CNT_LOWER_BYTE},
++	{.reg_addr = 0x0208, .reg_data = 0x00, .param_type = CSIPHY_SETTLE_CNT_HIGHER_BYTE},
++	{.reg_addr = 0x0210, .reg_data = 0x00, .param_type = CSIPHY_DEFAULT_PARAMS},
++	{.reg_addr = 0x0214, .reg_data = 0x09, .param_type = CSIPHY_DEFAULT_PARAMS},
++	{.reg_addr = 0x060c, .reg_data = 0x3c, .param_type = CSIPHY_SETTLE_CNT_LOWER_BYTE},
++	{.reg_addr = 0x0608, .reg_data = 0x00, .param_type = CSIPHY_SETTLE_CNT_HIGHER_BYTE},
++	{.reg_addr = 0x0610, .reg_data = 0x00, .param_type = CSIPHY_DEFAULT_PARAMS},
++	{.reg_addr = 0x0614, .reg_data = 0x09, .param_type = CSIPHY_DEFAULT_PARAMS},
++	{.reg_addr = 0x0a0c, .reg_data = 0x3c, .param_type = CSIPHY_SETTLE_CNT_LOWER_BYTE},
++	{.reg_addr = 0x0a08, .reg_data = 0x00, .param_type = CSIPHY_SETTLE_CNT_HIGHER_BYTE},
++	{.reg_addr = 0x0a10, .reg_data = 0x00, .param_type = CSIPHY_DEFAULT_PARAMS},
++	{.reg_addr = 0x0a14, .reg_data = 0x09, .param_type = CSIPHY_DEFAULT_PARAMS},
++};
++
++static const struct
++mipi_csi2phy_lane_regs cphy_rate_1p2gsps_sm8750[] = {
++	{.reg_addr = 0x0268, .reg_data = 0xf1, .param_type = CSIPHY_DEFAULT_PARAMS},
++	{.reg_addr = 0x026c, .reg_data = 0x1d, .param_type = CSIPHY_DEFAULT_PARAMS},
++	{.reg_addr = 0x0270, .reg_data = 0x01, .param_type = CSIPHY_DEFAULT_PARAMS},
++	{.reg_addr = 0x0274, .reg_data = 0x00, .param_type = CSIPHY_DEFAULT_PARAMS},
++	{.reg_addr = 0x0278, .reg_data = 0x3f, .param_type = CSIPHY_DEFAULT_PARAMS},
++	{.reg_addr = 0x0288, .reg_data = 0x00, .param_type = CSIPHY_DEFAULT_PARAMS},
++	{.reg_addr = 0x028c, .reg_data = 0x75, .param_type = CSIPHY_DEFAULT_PARAMS},
++	{.reg_addr = 0x0290, .reg_data = 0x02, .param_type = CSIPHY_DEFAULT_PARAMS},
++	{.reg_addr = 0x0668, .reg_data = 0xf1, .param_type = CSIPHY_DEFAULT_PARAMS},
++	{.reg_addr = 0x066c, .reg_data = 0x1d, .param_type = CSIPHY_DEFAULT_PARAMS},
++	{.reg_addr = 0x0670, .reg_data = 0x01, .param_type = CSIPHY_DEFAULT_PARAMS},
++	{.reg_addr = 0x0674, .reg_data = 0x00, .param_type = CSIPHY_DEFAULT_PARAMS},
++	{.reg_addr = 0x0678, .reg_data = 0x3f, .param_type = CSIPHY_DEFAULT_PARAMS},
++	{.reg_addr = 0x0688, .reg_data = 0x00, .param_type = CSIPHY_DEFAULT_PARAMS},
++	{.reg_addr = 0x068c, .reg_data = 0x75, .param_type = CSIPHY_DEFAULT_PARAMS},
++	{.reg_addr = 0x0690, .reg_data = 0x02, .param_type = CSIPHY_DEFAULT_PARAMS},
++	{.reg_addr = 0x0a68, .reg_data = 0xf1, .param_type = CSIPHY_DEFAULT_PARAMS},
++	{.reg_addr = 0x0a6c, .reg_data = 0x1d, .param_type = CSIPHY_DEFAULT_PARAMS},
++	{.reg_addr = 0x0a70, .reg_data = 0x01, .param_type = CSIPHY_DEFAULT_PARAMS},
++	{.reg_addr = 0x0a74, .reg_data = 0x00, .delay_us = 10, .param_type = CSIPHY_DEFAULT_PARAMS},
++	{.reg_addr = 0x0a78, .reg_data = 0x3f, .param_type = CSIPHY_DEFAULT_PARAMS},
++	{.reg_addr = 0x0a88, .reg_data = 0x00, .param_type = CSIPHY_DEFAULT_PARAMS},
++	{.reg_addr = 0x0a8c, .reg_data = 0x75, .param_type = CSIPHY_DEFAULT_PARAMS},
++	{.reg_addr = 0x0a90, .reg_data = 0x02, .param_type = CSIPHY_DEFAULT_PARAMS},
++	{.reg_addr = 0x020c, .reg_data = 0x35, .param_type = CSIPHY_SETTLE_CNT_LOWER_BYTE},
++	{.reg_addr = 0x0208, .reg_data = 0x00, .param_type = CSIPHY_SETTLE_CNT_HIGHER_BYTE},
++	{.reg_addr = 0x0210, .reg_data = 0x00, .param_type = CSIPHY_DEFAULT_PARAMS},
++	{.reg_addr = 0x0214, .reg_data = 0x09, .param_type = CSIPHY_DEFAULT_PARAMS},
++	{.reg_addr = 0x060c, .reg_data = 0x35, .param_type = CSIPHY_SETTLE_CNT_LOWER_BYTE},
++	{.reg_addr = 0x0608, .reg_data = 0x00, .param_type = CSIPHY_SETTLE_CNT_HIGHER_BYTE},
++	{.reg_addr = 0x0610, .reg_data = 0x00, .param_type = CSIPHY_DEFAULT_PARAMS},
++	{.reg_addr = 0x0614, .reg_data = 0x09, .param_type = CSIPHY_DEFAULT_PARAMS},
++	{.reg_addr = 0x0a0c, .reg_data = 0x35, .param_type = CSIPHY_SETTLE_CNT_LOWER_BYTE},
++	{.reg_addr = 0x0a08, .reg_data = 0x00, .param_type = CSIPHY_SETTLE_CNT_HIGHER_BYTE},
++	{.reg_addr = 0x0a10, .reg_data = 0x00, .param_type = CSIPHY_DEFAULT_PARAMS},
++	{.reg_addr = 0x0a14, .reg_data = 0x09, .param_type = CSIPHY_DEFAULT_PARAMS},
++};
++
++static const struct
++mipi_csi2phy_lane_regs cphy_rate_1p5gsps_sm8750[] = {
++	{.reg_addr = 0x0268, .reg_data = 0xf1, .param_type = CSIPHY_DEFAULT_PARAMS},
++	{.reg_addr = 0x026c, .reg_data = 0x1d, .param_type = CSIPHY_DEFAULT_PARAMS},
++	{.reg_addr = 0x0270, .reg_data = 0x01, .param_type = CSIPHY_DEFAULT_PARAMS},
++	{.reg_addr = 0x0274, .reg_data = 0x00, .param_type = CSIPHY_DEFAULT_PARAMS},
++	{.reg_addr = 0x0278, .reg_data = 0x3f, .param_type = CSIPHY_DEFAULT_PARAMS},
++	{.reg_addr = 0x0288, .reg_data = 0x00, .param_type = CSIPHY_DEFAULT_PARAMS},
++	{.reg_addr = 0x028c, .reg_data = 0x75, .param_type = CSIPHY_DEFAULT_PARAMS},
++	{.reg_addr = 0x0290, .reg_data = 0x02, .param_type = CSIPHY_DEFAULT_PARAMS},
++	{.reg_addr = 0x0668, .reg_data = 0xf1, .param_type = CSIPHY_DEFAULT_PARAMS},
++	{.reg_addr = 0x066c, .reg_data = 0x1d, .param_type = CSIPHY_DEFAULT_PARAMS},
++	{.reg_addr = 0x0670, .reg_data = 0x01, .param_type = CSIPHY_DEFAULT_PARAMS},
++	{.reg_addr = 0x0674, .reg_data = 0x00, .param_type = CSIPHY_DEFAULT_PARAMS},
++	{.reg_addr = 0x0678, .reg_data = 0x3f, .param_type = CSIPHY_DEFAULT_PARAMS},
++	{.reg_addr = 0x0688, .reg_data = 0x00, .param_type = CSIPHY_DEFAULT_PARAMS},
++	{.reg_addr = 0x068c, .reg_data = 0x75, .param_type = CSIPHY_DEFAULT_PARAMS},
++	{.reg_addr = 0x0690, .reg_data = 0x02, .param_type = CSIPHY_DEFAULT_PARAMS},
++	{.reg_addr = 0x0a68, .reg_data = 0xf1, .param_type = CSIPHY_DEFAULT_PARAMS},
++	{.reg_addr = 0x0a6c, .reg_data = 0x1d, .param_type = CSIPHY_DEFAULT_PARAMS},
++	{.reg_addr = 0x0a70, .reg_data = 0x01, .param_type = CSIPHY_DEFAULT_PARAMS},
++	{.reg_addr = 0x0a74, .reg_data = 0x00, .delay_us = 10, .param_type = CSIPHY_DEFAULT_PARAMS},
++	{.reg_addr = 0x0a78, .reg_data = 0x3f, .param_type = CSIPHY_DEFAULT_PARAMS},
++	{.reg_addr = 0x0a88, .reg_data = 0x00, .param_type = CSIPHY_DEFAULT_PARAMS},
++	{.reg_addr = 0x0a8c, .reg_data = 0x75, .param_type = CSIPHY_DEFAULT_PARAMS},
++	{.reg_addr = 0x0a90, .reg_data = 0x02, .param_type = CSIPHY_DEFAULT_PARAMS},
++	{.reg_addr = 0x020c, .reg_data = 0x2e, .param_type = CSIPHY_SETTLE_CNT_LOWER_BYTE},
++	{.reg_addr = 0x0208, .reg_data = 0x00, .param_type = CSIPHY_SETTLE_CNT_HIGHER_BYTE},
++	{.reg_addr = 0x0210, .reg_data = 0x00, .param_type = CSIPHY_DEFAULT_PARAMS},
++	{.reg_addr = 0x0214, .reg_data = 0x09, .param_type = CSIPHY_DEFAULT_PARAMS},
++	{.reg_addr = 0x060c, .reg_data = 0x2e, .param_type = CSIPHY_SETTLE_CNT_LOWER_BYTE},
++	{.reg_addr = 0x0608, .reg_data = 0x00, .param_type = CSIPHY_SETTLE_CNT_HIGHER_BYTE},
++	{.reg_addr = 0x0610, .reg_data = 0x00, .param_type = CSIPHY_DEFAULT_PARAMS},
++	{.reg_addr = 0x0614, .reg_data = 0x09, .param_type = CSIPHY_DEFAULT_PARAMS},
++	{.reg_addr = 0x0a0c, .reg_data = 0x2e, .param_type = CSIPHY_SETTLE_CNT_LOWER_BYTE},
++	{.reg_addr = 0x0a08, .reg_data = 0x00, .param_type = CSIPHY_SETTLE_CNT_HIGHER_BYTE},
++	{.reg_addr = 0x0a10, .reg_data = 0x00, .param_type = CSIPHY_DEFAULT_PARAMS},
++	{.reg_addr = 0x0a14, .reg_data = 0x09, .param_type = CSIPHY_DEFAULT_PARAMS},
++};
++
++static const struct
++mipi_csi2phy_lane_regs cphy_rate_1p7gsps_sm8750[] = {
++	{.reg_addr = 0x0268, .reg_data = 0xf1, .param_type = CSIPHY_DEFAULT_PARAMS},
++	{.reg_addr = 0x026c, .reg_data = 0x1d, .param_type = CSIPHY_DEFAULT_PARAMS},
++	{.reg_addr = 0x0270, .reg_data = 0x00, .param_type = CSIPHY_DEFAULT_PARAMS},
++	{.reg_addr = 0x0274, .reg_data = 0x00, .param_type = CSIPHY_DEFAULT_PARAMS},
++	{.reg_addr = 0x0278, .reg_data = 0x26, .param_type = CSIPHY_DEFAULT_PARAMS},
++	{.reg_addr = 0x0288, .reg_data = 0x00, .param_type = CSIPHY_DEFAULT_PARAMS},
++	{.reg_addr = 0x028c, .reg_data = 0x75, .param_type = CSIPHY_DEFAULT_PARAMS},
++	{.reg_addr = 0x0290, .reg_data = 0x02, .param_type = CSIPHY_DEFAULT_PARAMS},
++	{.reg_addr = 0x0668, .reg_data = 0xf1, .param_type = CSIPHY_DEFAULT_PARAMS},
++	{.reg_addr = 0x066c, .reg_data = 0x1d, .param_type = CSIPHY_DEFAULT_PARAMS},
++	{.reg_addr = 0x0670, .reg_data = 0x00, .param_type = CSIPHY_DEFAULT_PARAMS},
++	{.reg_addr = 0x0674, .reg_data = 0x00, .param_type = CSIPHY_DEFAULT_PARAMS},
++	{.reg_addr = 0x0678, .reg_data = 0x26, .param_type = CSIPHY_DEFAULT_PARAMS},
++	{.reg_addr = 0x0688, .reg_data = 0x00, .param_type = CSIPHY_DEFAULT_PARAMS},
++	{.reg_addr = 0x068c, .reg_data = 0x75, .param_type = CSIPHY_DEFAULT_PARAMS},
++	{.reg_addr = 0x0690, .reg_data = 0x02, .param_type = CSIPHY_DEFAULT_PARAMS},
++	{.reg_addr = 0x0a68, .reg_data = 0xf1, .param_type = CSIPHY_DEFAULT_PARAMS},
++	{.reg_addr = 0x0a6c, .reg_data = 0x1d, .param_type = CSIPHY_DEFAULT_PARAMS},
++	{.reg_addr = 0x0a70, .reg_data = 0x00, .param_type = CSIPHY_DEFAULT_PARAMS},
++	{.reg_addr = 0x0a74, .reg_data = 0x00, .delay_us = 10, .param_type = CSIPHY_DEFAULT_PARAMS},
++	{.reg_addr = 0x0a78, .reg_data = 0x26, .param_type = CSIPHY_DEFAULT_PARAMS},
++	{.reg_addr = 0x0a88, .reg_data = 0x00, .param_type = CSIPHY_DEFAULT_PARAMS},
++	{.reg_addr = 0x0a8c, .reg_data = 0x75, .param_type = CSIPHY_DEFAULT_PARAMS},
++	{.reg_addr = 0x0a90, .reg_data = 0x02, .param_type = CSIPHY_DEFAULT_PARAMS},
++	{.reg_addr = 0x020c, .reg_data = 0x2a, .param_type = CSIPHY_SETTLE_CNT_LOWER_BYTE},
++	{.reg_addr = 0x0208, .reg_data = 0x00, .param_type = CSIPHY_SETTLE_CNT_HIGHER_BYTE},
++	{.reg_addr = 0x0210, .reg_data = 0x00, .param_type = CSIPHY_DEFAULT_PARAMS},
++	{.reg_addr = 0x0214, .reg_data = 0x09, .param_type = CSIPHY_DEFAULT_PARAMS},
++	{.reg_addr = 0x060c, .reg_data = 0x2a, .param_type = CSIPHY_SETTLE_CNT_LOWER_BYTE},
++	{.reg_addr = 0x0608, .reg_data = 0x00, .param_type = CSIPHY_SETTLE_CNT_HIGHER_BYTE},
++	{.reg_addr = 0x0610, .reg_data = 0x00, .param_type = CSIPHY_DEFAULT_PARAMS},
++	{.reg_addr = 0x0614, .reg_data = 0x09, .param_type = CSIPHY_DEFAULT_PARAMS},
++	{.reg_addr = 0x0a0c, .reg_data = 0x2a, .param_type = CSIPHY_SETTLE_CNT_LOWER_BYTE},
++	{.reg_addr = 0x0a08, .reg_data = 0x00, .param_type = CSIPHY_SETTLE_CNT_HIGHER_BYTE},
++	{.reg_addr = 0x0a10, .reg_data = 0x00, .param_type = CSIPHY_DEFAULT_PARAMS},
++	{.reg_addr = 0x0a14, .reg_data = 0x09, .param_type = CSIPHY_DEFAULT_PARAMS},
++};
++
++static const struct
++mipi_csi2phy_lane_regs cphy_rate_2p0gsps_sm8750[] = {
++	{.reg_addr = 0x0268, .reg_data = 0xf1, .param_type = CSIPHY_DEFAULT_PARAMS},
++	{.reg_addr = 0x026c, .reg_data = 0x1d, .param_type = CSIPHY_DEFAULT_PARAMS},
++	{.reg_addr = 0x0270, .reg_data = 0x00, .param_type = CSIPHY_DEFAULT_PARAMS},
++	{.reg_addr = 0x0274, .reg_data = 0x00, .param_type = CSIPHY_DEFAULT_PARAMS},
++	{.reg_addr = 0x0278, .reg_data = 0x26, .param_type = CSIPHY_DEFAULT_PARAMS},
++	{.reg_addr = 0x0288, .reg_data = 0x00, .param_type = CSIPHY_DEFAULT_PARAMS},
++	{.reg_addr = 0x028c, .reg_data = 0x75, .param_type = CSIPHY_DEFAULT_PARAMS},
++	{.reg_addr = 0x0290, .reg_data = 0x02, .param_type = CSIPHY_DEFAULT_PARAMS},
++	{.reg_addr = 0x0668, .reg_data = 0xf1, .param_type = CSIPHY_DEFAULT_PARAMS},
++	{.reg_addr = 0x066c, .reg_data = 0x1d, .param_type = CSIPHY_DEFAULT_PARAMS},
++	{.reg_addr = 0x0670, .reg_data = 0x00, .param_type = CSIPHY_DEFAULT_PARAMS},
++	{.reg_addr = 0x0674, .reg_data = 0x00, .param_type = CSIPHY_DEFAULT_PARAMS},
++	{.reg_addr = 0x0678, .reg_data = 0x26, .param_type = CSIPHY_DEFAULT_PARAMS},
++	{.reg_addr = 0x0688, .reg_data = 0x00, .param_type = CSIPHY_DEFAULT_PARAMS},
++	{.reg_addr = 0x068c, .reg_data = 0x75, .param_type = CSIPHY_DEFAULT_PARAMS},
++	{.reg_addr = 0x0690, .reg_data = 0x02, .param_type = CSIPHY_DEFAULT_PARAMS},
++	{.reg_addr = 0x0a68, .reg_data = 0xf1, .param_type = CSIPHY_DEFAULT_PARAMS},
++	{.reg_addr = 0x0a6c, .reg_data = 0x1d, .param_type = CSIPHY_DEFAULT_PARAMS},
++	{.reg_addr = 0x0a70, .reg_data = 0x00, .param_type = CSIPHY_DEFAULT_PARAMS},
++	{.reg_addr = 0x0a74, .reg_data = 0x00, .delay_us = 10, .param_type = CSIPHY_DEFAULT_PARAMS},
++	{.reg_addr = 0x0a78, .reg_data = 0x26, .param_type = CSIPHY_DEFAULT_PARAMS},
++	{.reg_addr = 0x0a88, .reg_data = 0x00, .param_type = CSIPHY_DEFAULT_PARAMS},
++	{.reg_addr = 0x0a8c, .reg_data = 0x75, .param_type = CSIPHY_DEFAULT_PARAMS},
++	{.reg_addr = 0x0a90, .reg_data = 0x02, .param_type = CSIPHY_DEFAULT_PARAMS},
++	{.reg_addr = 0x020c, .reg_data = 0x27, .param_type = CSIPHY_SETTLE_CNT_LOWER_BYTE},
++	{.reg_addr = 0x0208, .reg_data = 0x00, .param_type = CSIPHY_SETTLE_CNT_HIGHER_BYTE},
++	{.reg_addr = 0x0210, .reg_data = 0x00, .param_type = CSIPHY_DEFAULT_PARAMS},
++	{.reg_addr = 0x0214, .reg_data = 0x00, .param_type = CSIPHY_DEFAULT_PARAMS},
++	{.reg_addr = 0x060c, .reg_data = 0x27, .param_type = CSIPHY_SETTLE_CNT_LOWER_BYTE},
++	{.reg_addr = 0x0608, .reg_data = 0x00, .param_type = CSIPHY_SETTLE_CNT_HIGHER_BYTE},
++	{.reg_addr = 0x0610, .reg_data = 0x00, .param_type = CSIPHY_DEFAULT_PARAMS},
++	{.reg_addr = 0x0614, .reg_data = 0x00, .param_type = CSIPHY_DEFAULT_PARAMS},
++	{.reg_addr = 0x0a0c, .reg_data = 0x27, .param_type = CSIPHY_SETTLE_CNT_LOWER_BYTE},
++	{.reg_addr = 0x0a08, .reg_data = 0x00, .param_type = CSIPHY_SETTLE_CNT_HIGHER_BYTE},
++	{.reg_addr = 0x0a10, .reg_data = 0x00, .param_type = CSIPHY_DEFAULT_PARAMS},
++	{.reg_addr = 0x0a14, .reg_data = 0x00, .param_type = CSIPHY_DEFAULT_PARAMS},
++};
++
++static const struct
++mipi_csi2phy_lane_regs cphy_rate_2p1gsps_sm8750[] = {
++	{.reg_addr = 0x0268, .reg_data = 0xf1, .param_type = CSIPHY_DEFAULT_PARAMS},
++	{.reg_addr = 0x026c, .reg_data = 0x1d, .param_type = CSIPHY_DEFAULT_PARAMS},
++	{.reg_addr = 0x0270, .reg_data = 0x00, .param_type = CSIPHY_DEFAULT_PARAMS},
++	{.reg_addr = 0x0274, .reg_data = 0x00, .param_type = CSIPHY_DEFAULT_PARAMS},
++	{.reg_addr = 0x0278, .reg_data = 0x12, .param_type = CSIPHY_DEFAULT_PARAMS},
++	{.reg_addr = 0x0288, .reg_data = 0x00, .param_type = CSIPHY_DEFAULT_PARAMS},
++	{.reg_addr = 0x028c, .reg_data = 0x75, .param_type = CSIPHY_DEFAULT_PARAMS},
++	{.reg_addr = 0x0290, .reg_data = 0x02, .param_type = CSIPHY_DEFAULT_PARAMS},
++	{.reg_addr = 0x0668, .reg_data = 0xf1, .param_type = CSIPHY_DEFAULT_PARAMS},
++	{.reg_addr = 0x066c, .reg_data = 0x1d, .param_type = CSIPHY_DEFAULT_PARAMS},
++	{.reg_addr = 0x0670, .reg_data = 0x00, .param_type = CSIPHY_DEFAULT_PARAMS},
++	{.reg_addr = 0x0674, .reg_data = 0x00, .param_type = CSIPHY_DEFAULT_PARAMS},
++	{.reg_addr = 0x0678, .reg_data = 0x12, .param_type = CSIPHY_DEFAULT_PARAMS},
++	{.reg_addr = 0x0688, .reg_data = 0x00, .param_type = CSIPHY_DEFAULT_PARAMS},
++	{.reg_addr = 0x068c, .reg_data = 0x75, .param_type = CSIPHY_DEFAULT_PARAMS},
++	{.reg_addr = 0x0690, .reg_data = 0x02, .param_type = CSIPHY_DEFAULT_PARAMS},
++	{.reg_addr = 0x0a68, .reg_data = 0xf1, .param_type = CSIPHY_DEFAULT_PARAMS},
++	{.reg_addr = 0x0a6c, .reg_data = 0x1d, .param_type = CSIPHY_DEFAULT_PARAMS},
++	{.reg_addr = 0x0a70, .reg_data = 0x00, .param_type = CSIPHY_DEFAULT_PARAMS},
++	{.reg_addr = 0x0a74, .reg_data = 0x00, .delay_us = 10, .param_type = CSIPHY_DEFAULT_PARAMS},
++	{.reg_addr = 0x0a78, .reg_data = 0x12, .param_type = CSIPHY_DEFAULT_PARAMS},
++	{.reg_addr = 0x0a88, .reg_data = 0x00, .param_type = CSIPHY_DEFAULT_PARAMS},
++	{.reg_addr = 0x0a8c, .reg_data = 0x75, .param_type = CSIPHY_DEFAULT_PARAMS},
++	{.reg_addr = 0x0a90, .reg_data = 0x02, .param_type = CSIPHY_DEFAULT_PARAMS},
++	{.reg_addr = 0x020c, .reg_data = 0x26, .param_type = CSIPHY_SETTLE_CNT_LOWER_BYTE},
++	{.reg_addr = 0x0208, .reg_data = 0x00, .param_type = CSIPHY_SETTLE_CNT_HIGHER_BYTE},
++	{.reg_addr = 0x0210, .reg_data = 0x00, .param_type = CSIPHY_DEFAULT_PARAMS},
++	{.reg_addr = 0x0214, .reg_data = 0x00, .param_type = CSIPHY_DEFAULT_PARAMS},
++	{.reg_addr = 0x060c, .reg_data = 0x26, .param_type = CSIPHY_SETTLE_CNT_LOWER_BYTE},
++	{.reg_addr = 0x0608, .reg_data = 0x00, .param_type = CSIPHY_SETTLE_CNT_HIGHER_BYTE},
++	{.reg_addr = 0x0610, .reg_data = 0x00, .param_type = CSIPHY_DEFAULT_PARAMS},
++	{.reg_addr = 0x0614, .reg_data = 0x00, .param_type = CSIPHY_DEFAULT_PARAMS},
++	{.reg_addr = 0x0a0c, .reg_data = 0x26, .param_type = CSIPHY_SETTLE_CNT_LOWER_BYTE},
++	{.reg_addr = 0x0a08, .reg_data = 0x00, .param_type = CSIPHY_SETTLE_CNT_HIGHER_BYTE},
++	{.reg_addr = 0x0a10, .reg_data = 0x00, .param_type = CSIPHY_DEFAULT_PARAMS},
++	{.reg_addr = 0x0a14, .reg_data = 0x00, .param_type = CSIPHY_DEFAULT_PARAMS},
++};
++
++static const struct
++mipi_csi2phy_lane_regs cphy_rate_2p35gsps_sm8750[] = {
++	{.reg_addr = 0x0268, .reg_data = 0xf1, .param_type = CSIPHY_DEFAULT_PARAMS},
++	{.reg_addr = 0x026c, .reg_data = 0x1d, .param_type = CSIPHY_DEFAULT_PARAMS},
++	{.reg_addr = 0x0270, .reg_data = 0x00, .param_type = CSIPHY_DEFAULT_PARAMS},
++	{.reg_addr = 0x0274, .reg_data = 0x00, .param_type = CSIPHY_DEFAULT_PARAMS},
++	{.reg_addr = 0x0278, .reg_data = 0x12, .param_type = CSIPHY_DEFAULT_PARAMS},
++	{.reg_addr = 0x0288, .reg_data = 0x00, .param_type = CSIPHY_DEFAULT_PARAMS},
++	{.reg_addr = 0x028c, .reg_data = 0x75, .param_type = CSIPHY_DEFAULT_PARAMS},
++	{.reg_addr = 0x0290, .reg_data = 0x02, .param_type = CSIPHY_DEFAULT_PARAMS},
++	{.reg_addr = 0x0668, .reg_data = 0xf1, .param_type = CSIPHY_DEFAULT_PARAMS},
++	{.reg_addr = 0x066c, .reg_data = 0x1d, .param_type = CSIPHY_DEFAULT_PARAMS},
++	{.reg_addr = 0x0670, .reg_data = 0x00, .param_type = CSIPHY_DEFAULT_PARAMS},
++	{.reg_addr = 0x0674, .reg_data = 0x00, .param_type = CSIPHY_DEFAULT_PARAMS},
++	{.reg_addr = 0x0678, .reg_data = 0x12, .param_type = CSIPHY_DEFAULT_PARAMS},
++	{.reg_addr = 0x0688, .reg_data = 0x00, .param_type = CSIPHY_DEFAULT_PARAMS},
++	{.reg_addr = 0x068c, .reg_data = 0x75, .param_type = CSIPHY_DEFAULT_PARAMS},
++	{.reg_addr = 0x0690, .reg_data = 0x02, .param_type = CSIPHY_DEFAULT_PARAMS},
++	{.reg_addr = 0x0a68, .reg_data = 0xf1, .param_type = CSIPHY_DEFAULT_PARAMS},
++	{.reg_addr = 0x0a6c, .reg_data = 0x1d, .param_type = CSIPHY_DEFAULT_PARAMS},
++	{.reg_addr = 0x0a70, .reg_data = 0x00, .param_type = CSIPHY_DEFAULT_PARAMS},
++	{.reg_addr = 0x0a74, .reg_data = 0x00, .delay_us = 10, .param_type = CSIPHY_DEFAULT_PARAMS},
++	{.reg_addr = 0x0a78, .reg_data = 0x12, .param_type = CSIPHY_DEFAULT_PARAMS},
++	{.reg_addr = 0x0a88, .reg_data = 0x00, .param_type = CSIPHY_DEFAULT_PARAMS},
++	{.reg_addr = 0x0a8c, .reg_data = 0x75, .param_type = CSIPHY_DEFAULT_PARAMS},
++	{.reg_addr = 0x0a90, .reg_data = 0x02, .param_type = CSIPHY_DEFAULT_PARAMS},
++	{.reg_addr = 0x020c, .reg_data = 0x23, .param_type = CSIPHY_SETTLE_CNT_LOWER_BYTE},
++	{.reg_addr = 0x0208, .reg_data = 0x00, .param_type = CSIPHY_SETTLE_CNT_HIGHER_BYTE},
++	{.reg_addr = 0x0210, .reg_data = 0x00, .param_type = CSIPHY_DEFAULT_PARAMS},
++	{.reg_addr = 0x0214, .reg_data = 0x00, .param_type = CSIPHY_DEFAULT_PARAMS},
++	{.reg_addr = 0x060c, .reg_data = 0x23, .param_type = CSIPHY_SETTLE_CNT_LOWER_BYTE},
++	{.reg_addr = 0x0608, .reg_data = 0x00, .param_type = CSIPHY_SETTLE_CNT_HIGHER_BYTE},
++	{.reg_addr = 0x0610, .reg_data = 0x00, .param_type = CSIPHY_DEFAULT_PARAMS},
++	{.reg_addr = 0x0614, .reg_data = 0x00, .param_type = CSIPHY_DEFAULT_PARAMS},
++	{.reg_addr = 0x0a0c, .reg_data = 0x23, .param_type = CSIPHY_SETTLE_CNT_LOWER_BYTE},
++	{.reg_addr = 0x0a08, .reg_data = 0x00, .param_type = CSIPHY_SETTLE_CNT_HIGHER_BYTE},
++	{.reg_addr = 0x0a10, .reg_data = 0x00, .param_type = CSIPHY_DEFAULT_PARAMS},
++	{.reg_addr = 0x0a14, .reg_data = 0x00, .param_type = CSIPHY_DEFAULT_PARAMS},
++};
++
++static const struct
++mipi_csi2phy_lane_regs cphy_rate_2p5gsps_sm8750[] = {
++	{.reg_addr = 0x0268, .reg_data = 0xf1, .param_type = CSIPHY_DEFAULT_PARAMS},
++	{.reg_addr = 0x026c, .reg_data = 0x1d, .param_type = CSIPHY_DEFAULT_PARAMS},
++	{.reg_addr = 0x0270, .reg_data = 0x00, .param_type = CSIPHY_DEFAULT_PARAMS},
++	{.reg_addr = 0x0274, .reg_data = 0x00, .param_type = CSIPHY_DEFAULT_PARAMS},
++	{.reg_addr = 0x0278, .reg_data = 0x12, .param_type = CSIPHY_DEFAULT_PARAMS},
++	{.reg_addr = 0x0288, .reg_data = 0x00, .param_type = CSIPHY_DEFAULT_PARAMS},
++	{.reg_addr = 0x028c, .reg_data = 0x75, .param_type = CSIPHY_DEFAULT_PARAMS},
++	{.reg_addr = 0x0290, .reg_data = 0x02, .param_type = CSIPHY_DEFAULT_PARAMS},
++	{.reg_addr = 0x0668, .reg_data = 0xf1, .param_type = CSIPHY_DEFAULT_PARAMS},
++	{.reg_addr = 0x066c, .reg_data = 0x1d, .param_type = CSIPHY_DEFAULT_PARAMS},
++	{.reg_addr = 0x0670, .reg_data = 0x00, .param_type = CSIPHY_DEFAULT_PARAMS},
++	{.reg_addr = 0x0674, .reg_data = 0x00, .param_type = CSIPHY_DEFAULT_PARAMS},
++	{.reg_addr = 0x0678, .reg_data = 0x12, .param_type = CSIPHY_DEFAULT_PARAMS},
++	{.reg_addr = 0x0688, .reg_data = 0x00, .param_type = CSIPHY_DEFAULT_PARAMS},
++	{.reg_addr = 0x068c, .reg_data = 0x75, .param_type = CSIPHY_DEFAULT_PARAMS},
++	{.reg_addr = 0x0690, .reg_data = 0x02, .param_type = CSIPHY_DEFAULT_PARAMS},
++	{.reg_addr = 0x0a68, .reg_data = 0xf1, .param_type = CSIPHY_DEFAULT_PARAMS},
++	{.reg_addr = 0x0a6c, .reg_data = 0x1d, .param_type = CSIPHY_DEFAULT_PARAMS},
++	{.reg_addr = 0x0a70, .reg_data = 0x00, .param_type = CSIPHY_DEFAULT_PARAMS},
++	{.reg_addr = 0x0a74, .reg_data = 0x00, .delay_us = 10, .param_type = CSIPHY_DEFAULT_PARAMS},
++	{.reg_addr = 0x0a78, .reg_data = 0x12, .param_type = CSIPHY_DEFAULT_PARAMS},
++	{.reg_addr = 0x0a88, .reg_data = 0x00, .param_type = CSIPHY_DEFAULT_PARAMS},
++	{.reg_addr = 0x0a8c, .reg_data = 0x75, .param_type = CSIPHY_DEFAULT_PARAMS},
++	{.reg_addr = 0x0a90, .reg_data = 0x02, .param_type = CSIPHY_DEFAULT_PARAMS},
++	{.reg_addr = 0x020c, .reg_data = 0x22, .param_type = CSIPHY_SETTLE_CNT_LOWER_BYTE},
++	{.reg_addr = 0x0208, .reg_data = 0x00, .param_type = CSIPHY_SETTLE_CNT_HIGHER_BYTE},
++	{.reg_addr = 0x0210, .reg_data = 0x00, .param_type = CSIPHY_DEFAULT_PARAMS},
++	{.reg_addr = 0x0214, .reg_data = 0x00, .param_type = CSIPHY_DEFAULT_PARAMS},
++	{.reg_addr = 0x060c, .reg_data = 0x22, .param_type = CSIPHY_SETTLE_CNT_LOWER_BYTE},
++	{.reg_addr = 0x0608, .reg_data = 0x00, .param_type = CSIPHY_SETTLE_CNT_HIGHER_BYTE},
++	{.reg_addr = 0x0610, .reg_data = 0x00, .param_type = CSIPHY_DEFAULT_PARAMS},
++	{.reg_addr = 0x0614, .reg_data = 0x00, .param_type = CSIPHY_DEFAULT_PARAMS},
++	{.reg_addr = 0x0a0c, .reg_data = 0x22, .param_type = CSIPHY_SETTLE_CNT_LOWER_BYTE},
++	{.reg_addr = 0x0a08, .reg_data = 0x00, .param_type = CSIPHY_SETTLE_CNT_HIGHER_BYTE},
++	{.reg_addr = 0x0a10, .reg_data = 0x00, .param_type = CSIPHY_DEFAULT_PARAMS},
++	{.reg_addr = 0x0a14, .reg_data = 0x00, .param_type = CSIPHY_DEFAULT_PARAMS},
++};
++
++static const struct
++mipi_csi2phy_lane_regs cphy_rate_2p6gsps_sm8750[] = {
++	{.reg_addr = 0x0268, .reg_data = 0xf1, .param_type = CSIPHY_DEFAULT_PARAMS},
++	{.reg_addr = 0x026c, .reg_data = 0x1d, .param_type = CSIPHY_DEFAULT_PARAMS},
++	{.reg_addr = 0x0270, .reg_data = 0x00, .param_type = CSIPHY_DEFAULT_PARAMS},
++	{.reg_addr = 0x0274, .reg_data = 0x00, .param_type = CSIPHY_DEFAULT_PARAMS},
++	{.reg_addr = 0x0278, .reg_data = 0x12, .param_type = CSIPHY_DEFAULT_PARAMS},
++	{.reg_addr = 0x0288, .reg_data = 0x00, .param_type = CSIPHY_DEFAULT_PARAMS},
++	{.reg_addr = 0x028c, .reg_data = 0x75, .param_type = CSIPHY_DEFAULT_PARAMS},
++	{.reg_addr = 0x0290, .reg_data = 0x02, .param_type = CSIPHY_DEFAULT_PARAMS},
++	{.reg_addr = 0x0668, .reg_data = 0xf1, .param_type = CSIPHY_DEFAULT_PARAMS},
++	{.reg_addr = 0x066c, .reg_data = 0x1d, .param_type = CSIPHY_DEFAULT_PARAMS},
++	{.reg_addr = 0x0670, .reg_data = 0x00, .param_type = CSIPHY_DEFAULT_PARAMS},
++	{.reg_addr = 0x0674, .reg_data = 0x00, .param_type = CSIPHY_DEFAULT_PARAMS},
++	{.reg_addr = 0x0678, .reg_data = 0x12, .param_type = CSIPHY_DEFAULT_PARAMS},
++	{.reg_addr = 0x0688, .reg_data = 0x00, .param_type = CSIPHY_DEFAULT_PARAMS},
++	{.reg_addr = 0x068c, .reg_data = 0x75, .param_type = CSIPHY_DEFAULT_PARAMS},
++	{.reg_addr = 0x0690, .reg_data = 0x02, .param_type = CSIPHY_DEFAULT_PARAMS},
++	{.reg_addr = 0x0a68, .reg_data = 0xf1, .param_type = CSIPHY_DEFAULT_PARAMS},
++	{.reg_addr = 0x0a6c, .reg_data = 0x1d, .param_type = CSIPHY_DEFAULT_PARAMS},
++	{.reg_addr = 0x0a70, .reg_data = 0x00, .param_type = CSIPHY_DEFAULT_PARAMS},
++	{.reg_addr = 0x0a74, .reg_data = 0x00, .delay_us = 10, .param_type = CSIPHY_DEFAULT_PARAMS},
++	{.reg_addr = 0x0a78, .reg_data = 0x12, .param_type = CSIPHY_DEFAULT_PARAMS},
++	{.reg_addr = 0x0a88, .reg_data = 0x00, .param_type = CSIPHY_DEFAULT_PARAMS},
++	{.reg_addr = 0x0a8c, .reg_data = 0x75, .param_type = CSIPHY_DEFAULT_PARAMS},
++	{.reg_addr = 0x0a90, .reg_data = 0x02, .param_type = CSIPHY_DEFAULT_PARAMS},
++	{.reg_addr = 0x020c, .reg_data = 0x22, .param_type = CSIPHY_SETTLE_CNT_LOWER_BYTE},
++	{.reg_addr = 0x0208, .reg_data = 0x00, .param_type = CSIPHY_SETTLE_CNT_HIGHER_BYTE},
++	{.reg_addr = 0x0210, .reg_data = 0x00, .param_type = CSIPHY_DEFAULT_PARAMS},
++	{.reg_addr = 0x0214, .reg_data = 0x00, .param_type = CSIPHY_DEFAULT_PARAMS},
++	{.reg_addr = 0x060c, .reg_data = 0x22, .param_type = CSIPHY_SETTLE_CNT_LOWER_BYTE},
++	{.reg_addr = 0x0608, .reg_data = 0x00, .param_type = CSIPHY_SETTLE_CNT_HIGHER_BYTE},
++	{.reg_addr = 0x0610, .reg_data = 0x00, .param_type = CSIPHY_DEFAULT_PARAMS},
++	{.reg_addr = 0x0614, .reg_data = 0x00, .param_type = CSIPHY_DEFAULT_PARAMS},
++	{.reg_addr = 0x0a0c, .reg_data = 0x22, .param_type = CSIPHY_SETTLE_CNT_LOWER_BYTE},
++	{.reg_addr = 0x0a08, .reg_data = 0x00, .param_type = CSIPHY_SETTLE_CNT_HIGHER_BYTE},
++	{.reg_addr = 0x0a10, .reg_data = 0x00, .param_type = CSIPHY_DEFAULT_PARAMS},
++	{.reg_addr = 0x0a14, .reg_data = 0x00, .param_type = CSIPHY_DEFAULT_PARAMS},
++};
++
++static const struct
++mipi_csi2phy_lane_regs cphy_rate_2p8gsps_sm8750[] = {
++	{.reg_addr = 0x0268, .reg_data = 0xf1, .param_type = CSIPHY_DEFAULT_PARAMS},
++	{.reg_addr = 0x026c, .reg_data = 0x1d, .param_type = CSIPHY_DEFAULT_PARAMS},
++	{.reg_addr = 0x0270, .reg_data = 0x00, .param_type = CSIPHY_DEFAULT_PARAMS},
++	{.reg_addr = 0x0274, .reg_data = 0x00, .param_type = CSIPHY_DEFAULT_PARAMS},
++	{.reg_addr = 0x0278, .reg_data = 0x12, .param_type = CSIPHY_DEFAULT_PARAMS},
++	{.reg_addr = 0x0288, .reg_data = 0x00, .param_type = CSIPHY_DEFAULT_PARAMS},
++	{.reg_addr = 0x028c, .reg_data = 0x75, .param_type = CSIPHY_DEFAULT_PARAMS},
++	{.reg_addr = 0x0290, .reg_data = 0x02, .param_type = CSIPHY_DEFAULT_PARAMS},
++	{.reg_addr = 0x0668, .reg_data = 0xf1, .param_type = CSIPHY_DEFAULT_PARAMS},
++	{.reg_addr = 0x066c, .reg_data = 0x1d, .param_type = CSIPHY_DEFAULT_PARAMS},
++	{.reg_addr = 0x0670, .reg_data = 0x00, .param_type = CSIPHY_DEFAULT_PARAMS},
++	{.reg_addr = 0x0674, .reg_data = 0x00, .param_type = CSIPHY_DEFAULT_PARAMS},
++	{.reg_addr = 0x0678, .reg_data = 0x12, .param_type = CSIPHY_DEFAULT_PARAMS},
++	{.reg_addr = 0x0688, .reg_data = 0x00, .param_type = CSIPHY_DEFAULT_PARAMS},
++	{.reg_addr = 0x068c, .reg_data = 0x75, .param_type = CSIPHY_DEFAULT_PARAMS},
++	{.reg_addr = 0x0690, .reg_data = 0x02, .param_type = CSIPHY_DEFAULT_PARAMS},
++	{.reg_addr = 0x0a68, .reg_data = 0xf1, .param_type = CSIPHY_DEFAULT_PARAMS},
++	{.reg_addr = 0x0a6c, .reg_data = 0x1d, .param_type = CSIPHY_DEFAULT_PARAMS},
++	{.reg_addr = 0x0a70, .reg_data = 0x00, .param_type = CSIPHY_DEFAULT_PARAMS},
++	{.reg_addr = 0x0a74, .reg_data = 0x00, .delay_us = 10, .param_type = CSIPHY_DEFAULT_PARAMS},
++	{.reg_addr = 0x0a78, .reg_data = 0x12, .param_type = CSIPHY_DEFAULT_PARAMS},
++	{.reg_addr = 0x0a88, .reg_data = 0x00, .param_type = CSIPHY_DEFAULT_PARAMS},
++	{.reg_addr = 0x0a8c, .reg_data = 0x75, .param_type = CSIPHY_DEFAULT_PARAMS},
++	{.reg_addr = 0x0a90, .reg_data = 0x02, .param_type = CSIPHY_DEFAULT_PARAMS},
++	{.reg_addr = 0x020c, .reg_data = 0x21, .param_type = CSIPHY_SETTLE_CNT_LOWER_BYTE},
++	{.reg_addr = 0x0208, .reg_data = 0x00, .param_type = CSIPHY_SETTLE_CNT_HIGHER_BYTE},
++	{.reg_addr = 0x0210, .reg_data = 0x00, .param_type = CSIPHY_DEFAULT_PARAMS},
++	{.reg_addr = 0x0214, .reg_data = 0x00, .param_type = CSIPHY_DEFAULT_PARAMS},
++	{.reg_addr = 0x060c, .reg_data = 0x21, .param_type = CSIPHY_SETTLE_CNT_LOWER_BYTE},
++	{.reg_addr = 0x0608, .reg_data = 0x00, .param_type = CSIPHY_SETTLE_CNT_HIGHER_BYTE},
++	{.reg_addr = 0x0610, .reg_data = 0x00, .param_type = CSIPHY_DEFAULT_PARAMS},
++	{.reg_addr = 0x0614, .reg_data = 0x00, .param_type = CSIPHY_DEFAULT_PARAMS},
++	{.reg_addr = 0x0a0c, .reg_data = 0x21, .param_type = CSIPHY_SETTLE_CNT_LOWER_BYTE},
++	{.reg_addr = 0x0a08, .reg_data = 0x00, .param_type = CSIPHY_SETTLE_CNT_HIGHER_BYTE},
++	{.reg_addr = 0x0a10, .reg_data = 0x00, .param_type = CSIPHY_DEFAULT_PARAMS},
++	{.reg_addr = 0x0a14, .reg_data = 0x00, .param_type = CSIPHY_DEFAULT_PARAMS},
++};
++
++static const struct
++mipi_csi2phy_lane_regs cphy_rate_3p0gsps_sm8750[] = {
++	{.reg_addr = 0x0268, .reg_data = 0xf1, .param_type = CSIPHY_DEFAULT_PARAMS},
++	{.reg_addr = 0x026c, .reg_data = 0x1d, .param_type = CSIPHY_DEFAULT_PARAMS},
++	{.reg_addr = 0x0270, .reg_data = 0x00, .param_type = CSIPHY_DEFAULT_PARAMS},
++	{.reg_addr = 0x0274, .reg_data = 0x00, .param_type = CSIPHY_DEFAULT_PARAMS},
++	{.reg_addr = 0x0278, .reg_data = 0x12, .param_type = CSIPHY_DEFAULT_PARAMS},
++	{.reg_addr = 0x0288, .reg_data = 0x00, .param_type = CSIPHY_DEFAULT_PARAMS},
++	{.reg_addr = 0x028c, .reg_data = 0x75, .param_type = CSIPHY_DEFAULT_PARAMS},
++	{.reg_addr = 0x0290, .reg_data = 0x02, .param_type = CSIPHY_DEFAULT_PARAMS},
++	{.reg_addr = 0x0668, .reg_data = 0xf1, .param_type = CSIPHY_DEFAULT_PARAMS},
++	{.reg_addr = 0x066c, .reg_data = 0x1d, .param_type = CSIPHY_DEFAULT_PARAMS},
++	{.reg_addr = 0x0670, .reg_data = 0x00, .param_type = CSIPHY_DEFAULT_PARAMS},
++	{.reg_addr = 0x0674, .reg_data = 0x00, .param_type = CSIPHY_DEFAULT_PARAMS},
++	{.reg_addr = 0x0678, .reg_data = 0x12, .param_type = CSIPHY_DEFAULT_PARAMS},
++	{.reg_addr = 0x0688, .reg_data = 0x00, .param_type = CSIPHY_DEFAULT_PARAMS},
++	{.reg_addr = 0x068c, .reg_data = 0x75, .param_type = CSIPHY_DEFAULT_PARAMS},
++	{.reg_addr = 0x0690, .reg_data = 0x02, .param_type = CSIPHY_DEFAULT_PARAMS},
++	{.reg_addr = 0x0a68, .reg_data = 0xf1, .param_type = CSIPHY_DEFAULT_PARAMS},
++	{.reg_addr = 0x0a6c, .reg_data = 0x1d, .param_type = CSIPHY_DEFAULT_PARAMS},
++	{.reg_addr = 0x0a70, .reg_data = 0x00, .param_type = CSIPHY_DEFAULT_PARAMS},
++	{.reg_addr = 0x0a74, .reg_data = 0x00, .delay_us = 10, .param_type = CSIPHY_DEFAULT_PARAMS},
++	{.reg_addr = 0x0a78, .reg_data = 0x12, .param_type = CSIPHY_DEFAULT_PARAMS},
++	{.reg_addr = 0x0a88, .reg_data = 0x00, .param_type = CSIPHY_DEFAULT_PARAMS},
++	{.reg_addr = 0x0a8c, .reg_data = 0x75, .param_type = CSIPHY_DEFAULT_PARAMS},
++	{.reg_addr = 0x0a90, .reg_data = 0x02, .param_type = CSIPHY_DEFAULT_PARAMS},
++	{.reg_addr = 0x020c, .reg_data = 0x20, .param_type = CSIPHY_SETTLE_CNT_LOWER_BYTE},
++	{.reg_addr = 0x0208, .reg_data = 0x00, .param_type = CSIPHY_SETTLE_CNT_HIGHER_BYTE},
++	{.reg_addr = 0x0210, .reg_data = 0x00, .param_type = CSIPHY_DEFAULT_PARAMS},
++	{.reg_addr = 0x0214, .reg_data = 0x00, .param_type = CSIPHY_DEFAULT_PARAMS},
++	{.reg_addr = 0x060c, .reg_data = 0x20, .param_type = CSIPHY_SETTLE_CNT_LOWER_BYTE},
++	{.reg_addr = 0x0608, .reg_data = 0x00, .param_type = CSIPHY_SETTLE_CNT_HIGHER_BYTE},
++	{.reg_addr = 0x0610, .reg_data = 0x00, .param_type = CSIPHY_DEFAULT_PARAMS},
++	{.reg_addr = 0x0614, .reg_data = 0x00, .param_type = CSIPHY_DEFAULT_PARAMS},
++	{.reg_addr = 0x0a0c, .reg_data = 0x20, .param_type = CSIPHY_SETTLE_CNT_LOWER_BYTE},
++	{.reg_addr = 0x0a08, .reg_data = 0x00, .param_type = CSIPHY_SETTLE_CNT_HIGHER_BYTE},
++	{.reg_addr = 0x0a10, .reg_data = 0x00, .param_type = CSIPHY_DEFAULT_PARAMS},
++	{.reg_addr = 0x0a14, .reg_data = 0x00, .param_type = CSIPHY_DEFAULT_PARAMS},
++};
++
++static const struct
++mipi_csi2phy_lane_regs cphy_rate_3p3gsps_sm8750[] = {
++	{.reg_addr = 0x0268, .reg_data = 0xf1, .param_type = CSIPHY_DEFAULT_PARAMS},
++	{.reg_addr = 0x026c, .reg_data = 0x1d, .param_type = CSIPHY_DEFAULT_PARAMS},
++	{.reg_addr = 0x0270, .reg_data = 0x01, .param_type = CSIPHY_DEFAULT_PARAMS},
++	{.reg_addr = 0x0274, .reg_data = 0x00, .param_type = CSIPHY_DEFAULT_PARAMS},
++	{.reg_addr = 0x0278, .reg_data = 0x0f, .param_type = CSIPHY_DEFAULT_PARAMS},
++	{.reg_addr = 0x0288, .reg_data = 0x00, .param_type = CSIPHY_DEFAULT_PARAMS},
++	{.reg_addr = 0x028c, .reg_data = 0x75, .param_type = CSIPHY_DEFAULT_PARAMS},
++	{.reg_addr = 0x0290, .reg_data = 0x02, .param_type = CSIPHY_DEFAULT_PARAMS},
++	{.reg_addr = 0x0668, .reg_data = 0xf1, .param_type = CSIPHY_DEFAULT_PARAMS},
++	{.reg_addr = 0x066c, .reg_data = 0x1d, .param_type = CSIPHY_DEFAULT_PARAMS},
++	{.reg_addr = 0x0670, .reg_data = 0x01, .param_type = CSIPHY_DEFAULT_PARAMS},
++	{.reg_addr = 0x0674, .reg_data = 0x00, .param_type = CSIPHY_DEFAULT_PARAMS},
++	{.reg_addr = 0x0678, .reg_data = 0x0f, .param_type = CSIPHY_DEFAULT_PARAMS},
++	{.reg_addr = 0x0688, .reg_data = 0x00, .param_type = CSIPHY_DEFAULT_PARAMS},
++	{.reg_addr = 0x068c, .reg_data = 0x75, .param_type = CSIPHY_DEFAULT_PARAMS},
++	{.reg_addr = 0x0690, .reg_data = 0x02, .param_type = CSIPHY_DEFAULT_PARAMS},
++	{.reg_addr = 0x0a68, .reg_data = 0xf1, .param_type = CSIPHY_DEFAULT_PARAMS},
++	{.reg_addr = 0x0a6c, .reg_data = 0x1d, .param_type = CSIPHY_DEFAULT_PARAMS},
++	{.reg_addr = 0x0a70, .reg_data = 0x01, .param_type = CSIPHY_DEFAULT_PARAMS},
++	{.reg_addr = 0x0a74, .reg_data = 0x00, .delay_us = 10, .param_type = CSIPHY_DEFAULT_PARAMS},
++	{.reg_addr = 0x0a78, .reg_data = 0x0f, .param_type = CSIPHY_DEFAULT_PARAMS},
++	{.reg_addr = 0x0a88, .reg_data = 0x00, .param_type = CSIPHY_DEFAULT_PARAMS},
++	{.reg_addr = 0x0a8c, .reg_data = 0x75, .param_type = CSIPHY_DEFAULT_PARAMS},
++	{.reg_addr = 0x0a90, .reg_data = 0x02, .param_type = CSIPHY_DEFAULT_PARAMS},
++	{.reg_addr = 0x020c, .reg_data = 0x1e, .param_type = CSIPHY_SETTLE_CNT_LOWER_BYTE},
++	{.reg_addr = 0x0208, .reg_data = 0x00, .param_type = CSIPHY_SETTLE_CNT_HIGHER_BYTE},
++	{.reg_addr = 0x0210, .reg_data = 0x00, .param_type = CSIPHY_DEFAULT_PARAMS},
++	{.reg_addr = 0x0214, .reg_data = 0x00, .param_type = CSIPHY_DEFAULT_PARAMS},
++	{.reg_addr = 0x060c, .reg_data = 0x1e, .param_type = CSIPHY_SETTLE_CNT_LOWER_BYTE},
++	{.reg_addr = 0x0608, .reg_data = 0x00, .param_type = CSIPHY_SETTLE_CNT_HIGHER_BYTE},
++	{.reg_addr = 0x0610, .reg_data = 0x00, .param_type = CSIPHY_DEFAULT_PARAMS},
++	{.reg_addr = 0x0614, .reg_data = 0x00, .param_type = CSIPHY_DEFAULT_PARAMS},
++	{.reg_addr = 0x0a0c, .reg_data = 0x1e, .param_type = CSIPHY_SETTLE_CNT_LOWER_BYTE},
++	{.reg_addr = 0x0a08, .reg_data = 0x00, .param_type = CSIPHY_SETTLE_CNT_HIGHER_BYTE},
++	{.reg_addr = 0x0a10, .reg_data = 0x00, .param_type = CSIPHY_DEFAULT_PARAMS},
++	{.reg_addr = 0x0a14, .reg_data = 0x00, .param_type = CSIPHY_DEFAULT_PARAMS},
++};
++
++static const struct
++mipi_csi2phy_lane_regs cphy_rate_3p5gsps_sm8750[] = {
++	{.reg_addr = 0x0268, .reg_data = 0xf1, .param_type = CSIPHY_DEFAULT_PARAMS},
++	{.reg_addr = 0x026c, .reg_data = 0x1d, .param_type = CSIPHY_DEFAULT_PARAMS},
++	{.reg_addr = 0x0270, .reg_data = 0x01, .param_type = CSIPHY_DEFAULT_PARAMS},
++	{.reg_addr = 0x0274, .reg_data = 0x00, .param_type = CSIPHY_DEFAULT_PARAMS},
++	{.reg_addr = 0x0278, .reg_data = 0x0f, .param_type = CSIPHY_DEFAULT_PARAMS},
++	{.reg_addr = 0x0288, .reg_data = 0x00, .param_type = CSIPHY_DEFAULT_PARAMS},
++	{.reg_addr = 0x028c, .reg_data = 0x75, .param_type = CSIPHY_DEFAULT_PARAMS},
++	{.reg_addr = 0x0290, .reg_data = 0x02, .param_type = CSIPHY_DEFAULT_PARAMS},
++	{.reg_addr = 0x0668, .reg_data = 0xf1, .param_type = CSIPHY_DEFAULT_PARAMS},
++	{.reg_addr = 0x066c, .reg_data = 0x1d, .param_type = CSIPHY_DEFAULT_PARAMS},
++	{.reg_addr = 0x0670, .reg_data = 0x01, .param_type = CSIPHY_DEFAULT_PARAMS},
++	{.reg_addr = 0x0674, .reg_data = 0x00, .param_type = CSIPHY_DEFAULT_PARAMS},
++	{.reg_addr = 0x0678, .reg_data = 0x0f, .param_type = CSIPHY_DEFAULT_PARAMS},
++	{.reg_addr = 0x0688, .reg_data = 0x00, .param_type = CSIPHY_DEFAULT_PARAMS},
++	{.reg_addr = 0x068c, .reg_data = 0x75, .param_type = CSIPHY_DEFAULT_PARAMS},
++	{.reg_addr = 0x0690, .reg_data = 0x02, .param_type = CSIPHY_DEFAULT_PARAMS},
++	{.reg_addr = 0x0a68, .reg_data = 0xf1, .param_type = CSIPHY_DEFAULT_PARAMS},
++	{.reg_addr = 0x0a6c, .reg_data = 0x1d, .param_type = CSIPHY_DEFAULT_PARAMS},
++	{.reg_addr = 0x0a70, .reg_data = 0x01, .param_type = CSIPHY_DEFAULT_PARAMS},
++	{.reg_addr = 0x0a74, .reg_data = 0x00, .delay_us = 10, .param_type = CSIPHY_DEFAULT_PARAMS},
++	{.reg_addr = 0x0a78, .reg_data = 0x0f, .param_type = CSIPHY_DEFAULT_PARAMS},
++	{.reg_addr = 0x0a88, .reg_data = 0x00, .param_type = CSIPHY_DEFAULT_PARAMS},
++	{.reg_addr = 0x0a8c, .reg_data = 0x75, .param_type = CSIPHY_DEFAULT_PARAMS},
++	{.reg_addr = 0x0a90, .reg_data = 0x02, .param_type = CSIPHY_DEFAULT_PARAMS},
++	{.reg_addr = 0x020c, .reg_data = 0x1e, .param_type = CSIPHY_SETTLE_CNT_LOWER_BYTE},
++	{.reg_addr = 0x0208, .reg_data = 0x00, .param_type = CSIPHY_SETTLE_CNT_HIGHER_BYTE},
++	{.reg_addr = 0x0210, .reg_data = 0x00, .param_type = CSIPHY_DEFAULT_PARAMS},
++	{.reg_addr = 0x0214, .reg_data = 0x00, .param_type = CSIPHY_DEFAULT_PARAMS},
++	{.reg_addr = 0x060c, .reg_data = 0x1e, .param_type = CSIPHY_SETTLE_CNT_LOWER_BYTE},
++	{.reg_addr = 0x0608, .reg_data = 0x00, .param_type = CSIPHY_SETTLE_CNT_HIGHER_BYTE},
++	{.reg_addr = 0x0610, .reg_data = 0x00, .param_type = CSIPHY_DEFAULT_PARAMS},
++	{.reg_addr = 0x0614, .reg_data = 0x00, .param_type = CSIPHY_DEFAULT_PARAMS},
++	{.reg_addr = 0x0a0c, .reg_data = 0x1e, .param_type = CSIPHY_SETTLE_CNT_LOWER_BYTE},
++	{.reg_addr = 0x0a08, .reg_data = 0x00, .param_type = CSIPHY_SETTLE_CNT_HIGHER_BYTE},
++	{.reg_addr = 0x0a10, .reg_data = 0x00, .param_type = CSIPHY_DEFAULT_PARAMS},
++	{.reg_addr = 0x0a14, .reg_data = 0x00, .param_type = CSIPHY_DEFAULT_PARAMS},
++};
++
++static const struct
++mipi_csi2phy_lane_regs cphy_rate_4p0gsps_sm8750[] = {
++	{.reg_addr = 0x0268, .reg_data = 0xf1, .param_type = CSIPHY_DEFAULT_PARAMS},
++	{.reg_addr = 0x026c, .reg_data = 0x3d, .param_type = CSIPHY_DEFAULT_PARAMS},
++	{.reg_addr = 0x0270, .reg_data = 0x01, .param_type = CSIPHY_DEFAULT_PARAMS},
++	{.reg_addr = 0x0274, .reg_data = 0x00, .param_type = CSIPHY_DEFAULT_PARAMS},
++	{.reg_addr = 0x0278, .reg_data = 0x0c, .param_type = CSIPHY_DEFAULT_PARAMS},
++	{.reg_addr = 0x0288, .reg_data = 0x00, .param_type = CSIPHY_DEFAULT_PARAMS},
++	{.reg_addr = 0x028c, .reg_data = 0x75, .param_type = CSIPHY_DEFAULT_PARAMS},
++	{.reg_addr = 0x0290, .reg_data = 0x02, .param_type = CSIPHY_DEFAULT_PARAMS},
++	{.reg_addr = 0x0668, .reg_data = 0xf1, .param_type = CSIPHY_DEFAULT_PARAMS},
++	{.reg_addr = 0x066c, .reg_data = 0x3d, .param_type = CSIPHY_DEFAULT_PARAMS},
++	{.reg_addr = 0x0670, .reg_data = 0x01, .param_type = CSIPHY_DEFAULT_PARAMS},
++	{.reg_addr = 0x0674, .reg_data = 0x00, .param_type = CSIPHY_DEFAULT_PARAMS},
++	{.reg_addr = 0x0678, .reg_data = 0x0c, .param_type = CSIPHY_DEFAULT_PARAMS},
++	{.reg_addr = 0x0688, .reg_data = 0x00, .param_type = CSIPHY_DEFAULT_PARAMS},
++	{.reg_addr = 0x068c, .reg_data = 0x75, .param_type = CSIPHY_DEFAULT_PARAMS},
++	{.reg_addr = 0x0690, .reg_data = 0x02, .param_type = CSIPHY_DEFAULT_PARAMS},
++	{.reg_addr = 0x0a68, .reg_data = 0xf1, .param_type = CSIPHY_DEFAULT_PARAMS},
++	{.reg_addr = 0x0a6c, .reg_data = 0x3d, .param_type = CSIPHY_DEFAULT_PARAMS},
++	{.reg_addr = 0x0a70, .reg_data = 0x01, .param_type = CSIPHY_DEFAULT_PARAMS},
++	{.reg_addr = 0x0a74, .reg_data = 0x00, .delay_us = 10, .param_type = CSIPHY_DEFAULT_PARAMS},
++	{.reg_addr = 0x0a78, .reg_data = 0x0c, .param_type = CSIPHY_DEFAULT_PARAMS},
++	{.reg_addr = 0x0a88, .reg_data = 0x00, .param_type = CSIPHY_DEFAULT_PARAMS},
++	{.reg_addr = 0x0a8c, .reg_data = 0x75, .param_type = CSIPHY_DEFAULT_PARAMS},
++	{.reg_addr = 0x0a90, .reg_data = 0x02, .param_type = CSIPHY_DEFAULT_PARAMS},
++	{.reg_addr = 0x020c, .reg_data = 0x1c, .param_type = CSIPHY_SETTLE_CNT_LOWER_BYTE},
++	{.reg_addr = 0x0208, .reg_data = 0x00, .param_type = CSIPHY_SETTLE_CNT_HIGHER_BYTE},
++	{.reg_addr = 0x0210, .reg_data = 0x00, .param_type = CSIPHY_DEFAULT_PARAMS},
++	{.reg_addr = 0x0214, .reg_data = 0x00, .param_type = CSIPHY_DEFAULT_PARAMS},
++	{.reg_addr = 0x060c, .reg_data = 0x1c, .param_type = CSIPHY_SETTLE_CNT_LOWER_BYTE},
++	{.reg_addr = 0x0608, .reg_data = 0x00, .param_type = CSIPHY_SETTLE_CNT_HIGHER_BYTE},
++	{.reg_addr = 0x0610, .reg_data = 0x00, .param_type = CSIPHY_DEFAULT_PARAMS},
++	{.reg_addr = 0x0614, .reg_data = 0x00, .param_type = CSIPHY_DEFAULT_PARAMS},
++	{.reg_addr = 0x0a0c, .reg_data = 0x1c, .param_type = CSIPHY_SETTLE_CNT_LOWER_BYTE},
++	{.reg_addr = 0x0a08, .reg_data = 0x00, .param_type = CSIPHY_SETTLE_CNT_HIGHER_BYTE},
++	{.reg_addr = 0x0a10, .reg_data = 0x00, .param_type = CSIPHY_DEFAULT_PARAMS},
++	{.reg_addr = 0x0a14, .reg_data = 0x00, .param_type = CSIPHY_DEFAULT_PARAMS},
++};
++
++static const struct
++mipi_csi2phy_lane_regs cphy_rate_4p5gsps_sm8750[] = {
++	{.reg_addr = 0x0268, .reg_data = 0xf1, .param_type = CSIPHY_DEFAULT_PARAMS},
++	{.reg_addr = 0x026c, .reg_data = 0x3d, .param_type = CSIPHY_DEFAULT_PARAMS},
++	{.reg_addr = 0x0270, .reg_data = 0x01, .param_type = CSIPHY_DEFAULT_PARAMS},
++	{.reg_addr = 0x0274, .reg_data = 0x00, .param_type = CSIPHY_DEFAULT_PARAMS},
++	{.reg_addr = 0x0278, .reg_data = 0x09, .param_type = CSIPHY_DEFAULT_PARAMS},
++	{.reg_addr = 0x0288, .reg_data = 0x00, .param_type = CSIPHY_DEFAULT_PARAMS},
++	{.reg_addr = 0x028c, .reg_data = 0x75, .param_type = CSIPHY_DEFAULT_PARAMS},
++	{.reg_addr = 0x0290, .reg_data = 0x02, .param_type = CSIPHY_DEFAULT_PARAMS},
++	{.reg_addr = 0x0668, .reg_data = 0xf1, .param_type = CSIPHY_DEFAULT_PARAMS},
++	{.reg_addr = 0x066c, .reg_data = 0x3d, .param_type = CSIPHY_DEFAULT_PARAMS},
++	{.reg_addr = 0x0670, .reg_data = 0x01, .param_type = CSIPHY_DEFAULT_PARAMS},
++	{.reg_addr = 0x0674, .reg_data = 0x00, .param_type = CSIPHY_DEFAULT_PARAMS},
++	{.reg_addr = 0x0678, .reg_data = 0x09, .param_type = CSIPHY_DEFAULT_PARAMS},
++	{.reg_addr = 0x0688, .reg_data = 0x00, .param_type = CSIPHY_DEFAULT_PARAMS},
++	{.reg_addr = 0x068c, .reg_data = 0x75, .param_type = CSIPHY_DEFAULT_PARAMS},
++	{.reg_addr = 0x0690, .reg_data = 0x02, .param_type = CSIPHY_DEFAULT_PARAMS},
++	{.reg_addr = 0x0a68, .reg_data = 0xf1, .param_type = CSIPHY_DEFAULT_PARAMS},
++	{.reg_addr = 0x0a6c, .reg_data = 0x3d, .param_type = CSIPHY_DEFAULT_PARAMS},
++	{.reg_addr = 0x0a70, .reg_data = 0x01, .param_type = CSIPHY_DEFAULT_PARAMS},
++	{.reg_addr = 0x0a74, .reg_data = 0x00, .delay_us = 10, .param_type = CSIPHY_DEFAULT_PARAMS},
++	{.reg_addr = 0x0a78, .reg_data = 0x09, .param_type = CSIPHY_DEFAULT_PARAMS},
++	{.reg_addr = 0x0a88, .reg_data = 0x00, .param_type = CSIPHY_DEFAULT_PARAMS},
++	{.reg_addr = 0x0a8c, .reg_data = 0x75, .param_type = CSIPHY_DEFAULT_PARAMS},
++	{.reg_addr = 0x0a90, .reg_data = 0x02, .param_type = CSIPHY_DEFAULT_PARAMS},
++	{.reg_addr = 0x020c, .reg_data = 0x1b, .param_type = CSIPHY_SETTLE_CNT_LOWER_BYTE},
++	{.reg_addr = 0x0208, .reg_data = 0x00, .param_type = CSIPHY_SETTLE_CNT_HIGHER_BYTE},
++	{.reg_addr = 0x0210, .reg_data = 0x00, .param_type = CSIPHY_DEFAULT_PARAMS},
++	{.reg_addr = 0x0214, .reg_data = 0x00, .param_type = CSIPHY_DEFAULT_PARAMS},
++	{.reg_addr = 0x060c, .reg_data = 0x1b, .param_type = CSIPHY_SETTLE_CNT_LOWER_BYTE},
++	{.reg_addr = 0x0608, .reg_data = 0x00, .param_type = CSIPHY_SETTLE_CNT_HIGHER_BYTE},
++	{.reg_addr = 0x0610, .reg_data = 0x00, .param_type = CSIPHY_DEFAULT_PARAMS},
++	{.reg_addr = 0x0614, .reg_data = 0x00, .param_type = CSIPHY_DEFAULT_PARAMS},
++	{.reg_addr = 0x0a0c, .reg_data = 0x1b, .param_type = CSIPHY_SETTLE_CNT_LOWER_BYTE},
++	{.reg_addr = 0x0a08, .reg_data = 0x00, .param_type = CSIPHY_SETTLE_CNT_HIGHER_BYTE},
++	{.reg_addr = 0x0a10, .reg_data = 0x00, .param_type = CSIPHY_DEFAULT_PARAMS},
++	{.reg_addr = 0x0a14, .reg_data = 0x00, .param_type = CSIPHY_DEFAULT_PARAMS},
++};
++
++static const struct
++mipi_csi2phy_lane_regs cphy_rate_5p0gsps_sm8750[] = {
++	{.reg_addr = 0x0268, .reg_data = 0xf1, .param_type = CSIPHY_DEFAULT_PARAMS},
++	{.reg_addr = 0x026c, .reg_data = 0x3d, .param_type = CSIPHY_DEFAULT_PARAMS},
++	{.reg_addr = 0x0270, .reg_data = 0x01, .param_type = CSIPHY_DEFAULT_PARAMS},
++	{.reg_addr = 0x0274, .reg_data = 0x00, .param_type = CSIPHY_DEFAULT_PARAMS},
++	{.reg_addr = 0x0278, .reg_data = 0x09, .param_type = CSIPHY_DEFAULT_PARAMS},
++	{.reg_addr = 0x0288, .reg_data = 0x00, .param_type = CSIPHY_DEFAULT_PARAMS},
++	{.reg_addr = 0x028c, .reg_data = 0x75, .param_type = CSIPHY_DEFAULT_PARAMS},
++	{.reg_addr = 0x0290, .reg_data = 0x02, .param_type = CSIPHY_DEFAULT_PARAMS},
++	{.reg_addr = 0x0668, .reg_data = 0xf1, .param_type = CSIPHY_DEFAULT_PARAMS},
++	{.reg_addr = 0x066c, .reg_data = 0x3d, .param_type = CSIPHY_DEFAULT_PARAMS},
++	{.reg_addr = 0x0670, .reg_data = 0x01, .param_type = CSIPHY_DEFAULT_PARAMS},
++	{.reg_addr = 0x0674, .reg_data = 0x00, .param_type = CSIPHY_DEFAULT_PARAMS},
++	{.reg_addr = 0x0678, .reg_data = 0x09, .param_type = CSIPHY_DEFAULT_PARAMS},
++	{.reg_addr = 0x0688, .reg_data = 0x00, .param_type = CSIPHY_DEFAULT_PARAMS},
++	{.reg_addr = 0x068c, .reg_data = 0x75, .param_type = CSIPHY_DEFAULT_PARAMS},
++	{.reg_addr = 0x0690, .reg_data = 0x02, .param_type = CSIPHY_DEFAULT_PARAMS},
++	{.reg_addr = 0x0a68, .reg_data = 0xf1, .param_type = CSIPHY_DEFAULT_PARAMS},
++	{.reg_addr = 0x0a6c, .reg_data = 0x3d, .param_type = CSIPHY_DEFAULT_PARAMS},
++	{.reg_addr = 0x0a70, .reg_data = 0x01, .param_type = CSIPHY_DEFAULT_PARAMS},
++	{.reg_addr = 0x0a74, .reg_data = 0x00, .delay_us = 10, .param_type = CSIPHY_DEFAULT_PARAMS},
++	{.reg_addr = 0x0a78, .reg_data = 0x09, .param_type = CSIPHY_DEFAULT_PARAMS},
++	{.reg_addr = 0x0a88, .reg_data = 0x00, .param_type = CSIPHY_DEFAULT_PARAMS},
++	{.reg_addr = 0x0a8c, .reg_data = 0x75, .param_type = CSIPHY_DEFAULT_PARAMS},
++	{.reg_addr = 0x0a90, .reg_data = 0x02, .param_type = CSIPHY_DEFAULT_PARAMS},
++	{.reg_addr = 0x020c, .reg_data = 0x1a, .param_type = CSIPHY_SETTLE_CNT_LOWER_BYTE},
++	{.reg_addr = 0x0208, .reg_data = 0x00, .param_type = CSIPHY_SETTLE_CNT_HIGHER_BYTE},
++	{.reg_addr = 0x0210, .reg_data = 0x00, .param_type = CSIPHY_DEFAULT_PARAMS},
++	{.reg_addr = 0x0214, .reg_data = 0x00, .param_type = CSIPHY_DEFAULT_PARAMS},
++	{.reg_addr = 0x060c, .reg_data = 0x1a, .param_type = CSIPHY_SETTLE_CNT_LOWER_BYTE},
++	{.reg_addr = 0x0608, .reg_data = 0x00, .param_type = CSIPHY_SETTLE_CNT_HIGHER_BYTE},
++	{.reg_addr = 0x0610, .reg_data = 0x00, .param_type = CSIPHY_DEFAULT_PARAMS},
++	{.reg_addr = 0x0614, .reg_data = 0x00, .param_type = CSIPHY_DEFAULT_PARAMS},
++	{.reg_addr = 0x0a0c, .reg_data = 0x1a, .param_type = CSIPHY_SETTLE_CNT_LOWER_BYTE},
++	{.reg_addr = 0x0a08, .reg_data = 0x00, .param_type = CSIPHY_SETTLE_CNT_HIGHER_BYTE},
++	{.reg_addr = 0x0a10, .reg_data = 0x00, .param_type = CSIPHY_DEFAULT_PARAMS},
++	{.reg_addr = 0x0a14, .reg_data = 0x00, .param_type = CSIPHY_DEFAULT_PARAMS},
++};
++
++static const struct
++mipi_csi2phy_lane_regs cphy_rate_5p5gsps_sm8750[] = {
++	{.reg_addr = 0x0268, .reg_data = 0xf1, .param_type = CSIPHY_DEFAULT_PARAMS},
++	{.reg_addr = 0x026c, .reg_data = 0x1d, .param_type = CSIPHY_DEFAULT_PARAMS},
++	{.reg_addr = 0x0270, .reg_data = 0x01, .param_type = CSIPHY_DEFAULT_PARAMS},
++	{.reg_addr = 0x0274, .reg_data = 0x00, .param_type = CSIPHY_DEFAULT_PARAMS},
++	{.reg_addr = 0x0278, .reg_data = 0x08, .param_type = CSIPHY_DEFAULT_PARAMS},
++	{.reg_addr = 0x0288, .reg_data = 0x00, .param_type = CSIPHY_DEFAULT_PARAMS},
++	{.reg_addr = 0x028c, .reg_data = 0x75, .param_type = CSIPHY_DEFAULT_PARAMS},
++	{.reg_addr = 0x0290, .reg_data = 0x02, .param_type = CSIPHY_DEFAULT_PARAMS},
++	{.reg_addr = 0x0668, .reg_data = 0xf1, .param_type = CSIPHY_DEFAULT_PARAMS},
++	{.reg_addr = 0x066c, .reg_data = 0x1d, .param_type = CSIPHY_DEFAULT_PARAMS},
++	{.reg_addr = 0x0670, .reg_data = 0x01, .param_type = CSIPHY_DEFAULT_PARAMS},
++	{.reg_addr = 0x0674, .reg_data = 0x00, .param_type = CSIPHY_DEFAULT_PARAMS},
++	{.reg_addr = 0x0678, .reg_data = 0x08, .param_type = CSIPHY_DEFAULT_PARAMS},
++	{.reg_addr = 0x0688, .reg_data = 0x00, .param_type = CSIPHY_DEFAULT_PARAMS},
++	{.reg_addr = 0x068c, .reg_data = 0x75, .param_type = CSIPHY_DEFAULT_PARAMS},
++	{.reg_addr = 0x0690, .reg_data = 0x02, .param_type = CSIPHY_DEFAULT_PARAMS},
++	{.reg_addr = 0x0a68, .reg_data = 0xf1, .param_type = CSIPHY_DEFAULT_PARAMS},
++	{.reg_addr = 0x0a6c, .reg_data = 0x1d, .param_type = CSIPHY_DEFAULT_PARAMS},
++	{.reg_addr = 0x0a70, .reg_data = 0x01, .param_type = CSIPHY_DEFAULT_PARAMS},
++	{.reg_addr = 0x0a74, .reg_data = 0x00, .delay_us = 10, .param_type = CSIPHY_DEFAULT_PARAMS},
++	{.reg_addr = 0x0a78, .reg_data = 0x08, .param_type = CSIPHY_DEFAULT_PARAMS},
++	{.reg_addr = 0x0a88, .reg_data = 0x00, .param_type = CSIPHY_DEFAULT_PARAMS},
++	{.reg_addr = 0x0a8c, .reg_data = 0x75, .param_type = CSIPHY_DEFAULT_PARAMS},
++	{.reg_addr = 0x0a90, .reg_data = 0x02, .param_type = CSIPHY_DEFAULT_PARAMS},
++	{.reg_addr = 0x020c, .reg_data = 0x19, .param_type = CSIPHY_SETTLE_CNT_LOWER_BYTE},
++	{.reg_addr = 0x0208, .reg_data = 0x00, .param_type = CSIPHY_SETTLE_CNT_HIGHER_BYTE},
++	{.reg_addr = 0x0210, .reg_data = 0x00, .param_type = CSIPHY_DEFAULT_PARAMS},
++	{.reg_addr = 0x0214, .reg_data = 0x00, .param_type = CSIPHY_DEFAULT_PARAMS},
++	{.reg_addr = 0x060c, .reg_data = 0x19, .param_type = CSIPHY_SETTLE_CNT_LOWER_BYTE},
++	{.reg_addr = 0x0608, .reg_data = 0x00, .param_type = CSIPHY_SETTLE_CNT_HIGHER_BYTE},
++	{.reg_addr = 0x0610, .reg_data = 0x00, .param_type = CSIPHY_DEFAULT_PARAMS},
++	{.reg_addr = 0x0614, .reg_data = 0x00, .param_type = CSIPHY_DEFAULT_PARAMS},
++	{.reg_addr = 0x0a0c, .reg_data = 0x19, .param_type = CSIPHY_SETTLE_CNT_LOWER_BYTE},
++	{.reg_addr = 0x0a08, .reg_data = 0x00, .param_type = CSIPHY_SETTLE_CNT_HIGHER_BYTE},
++	{.reg_addr = 0x0a10, .reg_data = 0x00, .param_type = CSIPHY_DEFAULT_PARAMS},
++	{.reg_addr = 0x0a14, .reg_data = 0x00, .param_type = CSIPHY_DEFAULT_PARAMS},
++};
++
++static const struct
++mipi_csi2phy_lane_regs cphy_rate_6p0gsps_sm8750[] = {
++	{.reg_addr = 0x0268, .reg_data = 0xf1, .param_type = CSIPHY_DEFAULT_PARAMS},
++	{.reg_addr = 0x026c, .reg_data = 0x1b, .param_type = CSIPHY_DEFAULT_PARAMS},
++	{.reg_addr = 0x0270, .reg_data = 0x02, .param_type = CSIPHY_DEFAULT_PARAMS},
++	{.reg_addr = 0x0274, .reg_data = 0x00, .param_type = CSIPHY_DEFAULT_PARAMS},
++	{.reg_addr = 0x0278, .reg_data = 0x07, .param_type = CSIPHY_DEFAULT_PARAMS},
++	{.reg_addr = 0x0288, .reg_data = 0x00, .param_type = CSIPHY_DEFAULT_PARAMS},
++	{.reg_addr = 0x028c, .reg_data = 0x77, .param_type = CSIPHY_DEFAULT_PARAMS},
++	{.reg_addr = 0x0290, .reg_data = 0x02, .param_type = CSIPHY_DEFAULT_PARAMS},
++	{.reg_addr = 0x0668, .reg_data = 0xf1, .param_type = CSIPHY_DEFAULT_PARAMS},
++	{.reg_addr = 0x066c, .reg_data = 0x1b, .param_type = CSIPHY_DEFAULT_PARAMS},
++	{.reg_addr = 0x0670, .reg_data = 0x02, .param_type = CSIPHY_DEFAULT_PARAMS},
++	{.reg_addr = 0x0674, .reg_data = 0x00, .param_type = CSIPHY_DEFAULT_PARAMS},
++	{.reg_addr = 0x0678, .reg_data = 0x07, .param_type = CSIPHY_DEFAULT_PARAMS},
++	{.reg_addr = 0x0688, .reg_data = 0x00, .param_type = CSIPHY_DEFAULT_PARAMS},
++	{.reg_addr = 0x068c, .reg_data = 0x77, .param_type = CSIPHY_DEFAULT_PARAMS},
++	{.reg_addr = 0x0690, .reg_data = 0x02, .param_type = CSIPHY_DEFAULT_PARAMS},
++	{.reg_addr = 0x0a68, .reg_data = 0xf1, .param_type = CSIPHY_DEFAULT_PARAMS},
++	{.reg_addr = 0x0a6c, .reg_data = 0x1b, .param_type = CSIPHY_DEFAULT_PARAMS},
++	{.reg_addr = 0x0a70, .reg_data = 0x02, .param_type = CSIPHY_DEFAULT_PARAMS},
++	{.reg_addr = 0x0a74, .reg_data = 0x00, .delay_us = 10, .param_type = CSIPHY_DEFAULT_PARAMS},
++	{.reg_addr = 0x0a78, .reg_data = 0x07, .param_type = CSIPHY_DEFAULT_PARAMS},
++	{.reg_addr = 0x0a88, .reg_data = 0x00, .param_type = CSIPHY_DEFAULT_PARAMS},
++	{.reg_addr = 0x0a8c, .reg_data = 0x77, .param_type = CSIPHY_DEFAULT_PARAMS},
++	{.reg_addr = 0x0a90, .reg_data = 0x02, .param_type = CSIPHY_DEFAULT_PARAMS},
++	{.reg_addr = 0x020c, .reg_data = 0x19, .param_type = CSIPHY_SETTLE_CNT_LOWER_BYTE},
++	{.reg_addr = 0x0208, .reg_data = 0x00, .param_type = CSIPHY_SETTLE_CNT_HIGHER_BYTE},
++	{.reg_addr = 0x0210, .reg_data = 0x00, .param_type = CSIPHY_DEFAULT_PARAMS},
++	{.reg_addr = 0x0214, .reg_data = 0x00, .param_type = CSIPHY_DEFAULT_PARAMS},
++	{.reg_addr = 0x060c, .reg_data = 0x19, .param_type = CSIPHY_SETTLE_CNT_LOWER_BYTE},
++	{.reg_addr = 0x0608, .reg_data = 0x00, .param_type = CSIPHY_SETTLE_CNT_HIGHER_BYTE},
++	{.reg_addr = 0x0610, .reg_data = 0x00, .param_type = CSIPHY_DEFAULT_PARAMS},
++	{.reg_addr = 0x0614, .reg_data = 0x00, .param_type = CSIPHY_DEFAULT_PARAMS},
++	{.reg_addr = 0x0a0c, .reg_data = 0x19, .param_type = CSIPHY_SETTLE_CNT_LOWER_BYTE},
++	{.reg_addr = 0x0a08, .reg_data = 0x00, .param_type = CSIPHY_SETTLE_CNT_HIGHER_BYTE},
++	{.reg_addr = 0x0a10, .reg_data = 0x00, .param_type = CSIPHY_DEFAULT_PARAMS},
++	{.reg_addr = 0x0a14, .reg_data = 0x00, .param_type = CSIPHY_DEFAULT_PARAMS},
++};
++
++/* The first table whose rate covers the link's symbol rate (per trio) */
++
++static const struct mipi_csi2phy_rate_regs cphy_rates_sm8750[] = {
++
++	{ 80ULL * 1000000, cphy_rate_80msps_sm8750, ARRAY_SIZE(cphy_rate_80msps_sm8750) },
++
++	{ 100ULL * 1000000, cphy_rate_100msps_sm8750, ARRAY_SIZE(cphy_rate_100msps_sm8750) },
++
++	{ 200ULL * 1000000, cphy_rate_200msps_sm8750, ARRAY_SIZE(cphy_rate_200msps_sm8750) },
++
++	{ 300ULL * 1000000, cphy_rate_300msps_sm8750, ARRAY_SIZE(cphy_rate_300msps_sm8750) },
++
++	{ 350ULL * 1000000, cphy_rate_350msps_sm8750, ARRAY_SIZE(cphy_rate_350msps_sm8750) },
++
++	{ 400ULL * 1000000, cphy_rate_400msps_sm8750, ARRAY_SIZE(cphy_rate_400msps_sm8750) },
++
++	{ 500ULL * 1000000, cphy_rate_500msps_sm8750, ARRAY_SIZE(cphy_rate_500msps_sm8750) },
++
++	{ 600ULL * 1000000, cphy_rate_600msps_sm8750, ARRAY_SIZE(cphy_rate_600msps_sm8750) },
++
++	{ 700ULL * 1000000, cphy_rate_700msps_sm8750, ARRAY_SIZE(cphy_rate_700msps_sm8750) },
++
++	{ 800ULL * 1000000, cphy_rate_800msps_sm8750, ARRAY_SIZE(cphy_rate_800msps_sm8750) },
++
++	{ 900ULL * 1000000, cphy_rate_900msps_sm8750, ARRAY_SIZE(cphy_rate_900msps_sm8750) },
++
++	{ 1000ULL * 1000000, cphy_rate_1p0gsps_sm8750, ARRAY_SIZE(cphy_rate_1p0gsps_sm8750) },
++
++	{ 1200ULL * 1000000, cphy_rate_1p2gsps_sm8750, ARRAY_SIZE(cphy_rate_1p2gsps_sm8750) },
++
++	{ 1500ULL * 1000000, cphy_rate_1p5gsps_sm8750, ARRAY_SIZE(cphy_rate_1p5gsps_sm8750) },
++
++	{ 1700ULL * 1000000, cphy_rate_1p7gsps_sm8750, ARRAY_SIZE(cphy_rate_1p7gsps_sm8750) },
++
++	{ 2000ULL * 1000000, cphy_rate_2p0gsps_sm8750, ARRAY_SIZE(cphy_rate_2p0gsps_sm8750) },
++
++	{ 2100ULL * 1000000, cphy_rate_2p1gsps_sm8750, ARRAY_SIZE(cphy_rate_2p1gsps_sm8750) },
++
++	{ 2350ULL * 1000000, cphy_rate_2p35gsps_sm8750, ARRAY_SIZE(cphy_rate_2p35gsps_sm8750) },
++
++	{ 2500ULL * 1000000, cphy_rate_2p5gsps_sm8750, ARRAY_SIZE(cphy_rate_2p5gsps_sm8750) },
++
++	{ 2600ULL * 1000000, cphy_rate_2p6gsps_sm8750, ARRAY_SIZE(cphy_rate_2p6gsps_sm8750) },
++
++	{ 2800ULL * 1000000, cphy_rate_2p8gsps_sm8750, ARRAY_SIZE(cphy_rate_2p8gsps_sm8750) },
++
++	{ 3000ULL * 1000000, cphy_rate_3p0gsps_sm8750, ARRAY_SIZE(cphy_rate_3p0gsps_sm8750) },
++
++	{ 3300ULL * 1000000, cphy_rate_3p3gsps_sm8750, ARRAY_SIZE(cphy_rate_3p3gsps_sm8750) },
++
++	{ 3500ULL * 1000000, cphy_rate_3p5gsps_sm8750, ARRAY_SIZE(cphy_rate_3p5gsps_sm8750) },
++
++	{ 4000ULL * 1000000, cphy_rate_4p0gsps_sm8750, ARRAY_SIZE(cphy_rate_4p0gsps_sm8750) },
++
++	{ 4500ULL * 1000000, cphy_rate_4p5gsps_sm8750, ARRAY_SIZE(cphy_rate_4p5gsps_sm8750) },
++
++	{ 5000ULL * 1000000, cphy_rate_5p0gsps_sm8750, ARRAY_SIZE(cphy_rate_5p0gsps_sm8750) },
++
++	{ 5500ULL * 1000000, cphy_rate_5p5gsps_sm8750, ARRAY_SIZE(cphy_rate_5p5gsps_sm8750) },
++
++	{ 6000ULL * 1000000, cphy_rate_6p0gsps_sm8750, ARRAY_SIZE(cphy_rate_6p0gsps_sm8750) },
++
++};
++
+ static inline const struct mipi_csi2phy_device_regs *
+ csi2phy_dev_to_regs(struct mipi_csi2phy_device *csi2phy)
+ {
+@@ -420,6 +1723,93 @@
+ 	}
+ }
+ 
++/*
++ * C-PHY settle, Qualcomm's (T3-PREPARE + T3-PREAMBLE / 3) / timer period - 10;
++ * 58 ns is the C-PHY settle MediaTek's drivers use for these Sony sensors.
++ */
++static uint cphy_settle_ns = 58;
++module_param(cphy_settle_ns, uint, 0644);
++
++static void phy_qcom_mipi_csi2_write_seq(struct mipi_csi2phy_device *csi2phy,
++					 const struct mipi_csi2phy_lane_regs *r,
++					 int size, u32 settle_cnt)
++{
++	u32 val;
++
++	for (; size--; r++) {
++		switch (r->param_type) {
++		case CSIPHY_SETTLE_CNT_LOWER_BYTE:
++			val = settle_cnt & 0xff;
++			break;
++		case CSIPHY_SETTLE_CNT_HIGHER_BYTE:
++			val = (settle_cnt >> 8) & 0xff;
++			break;
++		default:
++			val = r->reg_data;
++			break;
++		}
++		writel(val, csi2phy->base + r->reg_addr);
++		if (r->delay_us)
++			udelay(r->delay_us);
++	}
++}
++
++/*
++ * C-PHY, in Qualcomm's order: still in reset, the trios' power-up bits, the
++ * common block in 3-phase mode, the rate table for the symbol rate, the
++ * 3-phase lane sequence, then out of reset in C-PHY mode.
++ */
++static int phy_qcom_mipi_csi2_cphy_enable(struct mipi_csi2phy_device *csi2phy,
++					  struct mipi_csi2phy_stream_cfg *cfg)
++{
++	const struct mipi_csi2phy_device_regs *regs = csi2phy_dev_to_regs(csi2phy);
++	const struct mipi_csi2phy_rate_regs *rate = &regs->cphy_rates[regs->num_cphy_rates - 1];
++	u32 common = regs->common_regs_offset;
++	u32 settle_cnt, refgen;
++	u8 mask = 0;
++	int i;
++
++	for (i = 0; i < regs->num_cphy_rates; i++) {
++		if (cfg->link_freq <= regs->cphy_rates[i].max_rate) {
++			rate = &regs->cphy_rates[i];
++			break;
++		}
++	}
++
++	settle_cnt = div_u64((u64)cphy_settle_ns * csi2phy->timer_clk_rate, NSEC_PER_SEC);
++	settle_cnt = settle ?: max(settle_cnt, 11U) - 10;
++
++	if (regs->refgen_status_offset &&
++	    readl_poll_timeout(csi2phy->base + common + regs->refgen_status_offset, refgen,
++			       refgen & CSIPHY_3PH_CMN_REFGEN_READY, 10, 1000))
++		dev_warn(csi2phy->dev, "reference generator not ready (%#x)\n", refgen);
++
++	/* Trios power up on the odd bits of COMMON_CTRL5 */
++	for (i = 0; i < cfg->num_data_lanes; i++)
++		mask |= BIT(cfg->lane_cfg.data[i].pos * 2 + 1);
++	writel(mask, csi2phy->base + CSIPHY_3PH_CMN_CSI_COMMON_CTRLn(common, 5));
++
++	/* Qualcomm csiphy_common_reg_2_3_0, 3-phase */
++	writel(0x00, csi2phy->base + CSIPHY_3PH_CMN_CSI_COMMON_CTRLn(common, 33));
++	writel(0x0e, csi2phy->base + CSIPHY_3PH_CMN_CSI_COMMON_CTRLn(common, 35));
++	udelay(1);
++	writel(0x7a, csi2phy->base + CSIPHY_3PH_CMN_CSI_COMMON_CTRLn(common, 7));
++	writel(0x01, csi2phy->base + CSIPHY_3PH_CMN_CSI_COMMON_CTRLn(common, 6));
++
++	phy_qcom_mipi_csi2_write_seq(csi2phy, rate->regs, rate->size, settle_cnt);
++	phy_qcom_mipi_csi2_write_seq(csi2phy, regs->cphy_seq, regs->cphy_seq_size, settle_cnt);
++
++	writel(regs->cphy_ctrl0, csi2phy->base + CSIPHY_3PH_CMN_CSI_COMMON_CTRLn(common, 0));
++	fsleep(regs->cphy_release_us);
++
++	for (i = CSI_COMMON_STATUS_NUM; i < CSI_CTRL_STATUS_INDEX; i++)
++		writel(0, csi2phy->base + CSIPHY_3PH_CMN_CSI_COMMON_CTRLn(common, i));
++
++	dev_dbg(csi2phy->dev, "C-PHY: %u trios at %lld sps, %llu table, settle %u\n",
++		cfg->num_data_lanes, cfg->link_freq, rate->max_rate, settle_cnt);
++	return 0;
++}
++
+ static int phy_qcom_mipi_csi2_lanes_enable(struct mipi_csi2phy_device *csi2phy,
+ 					   struct mipi_csi2phy_stream_cfg *cfg)
+ {
+@@ -432,6 +1822,9 @@
+ 	if (cfg->link_freq <= 0)
+ 		return -EINVAL;
+ 
++	if (cfg->cphy)
++		return phy_qcom_mipi_csi2_cphy_enable(csi2phy, cfg);
++
+ 	settle_cnt = phy_qcom_mipi_csi2_settle_cnt_calc(cfg->link_freq, csi2phy->timer_clk_rate);
+ 	if (!settle_cnt)
+ 		return -ENODEV;
+@@ -575,7 +1968,7 @@
+  * COMMON_CTRL0, and deskew calibration from 1.5 Gbps a lane (D-PHY 1.2
+  * transmitters send deskew sequences above it). Programmed in reset and
+  * released last, after the reference generator is ready, as Qualcomm's
+- * driver does.
++ * driver does. C-PHY with Qualcomm's 3-phase sequence and rate tables.
+  */
+ const struct mipi_csi2phy_soc_cfg mipi_csi2_dphy_3nm_sm8750 = {
+ 	.ops = &phy_qcom_mipi_csi2_ops_3ph_1_0,
+@@ -588,6 +1981,12 @@
+ 		.skew_cal_link_freq = 750000000,
+ 		.release_last = true,
+ 		.refgen_status_offset = 0x184,
++		.cphy_ctrl0 = 0x0e,
++		.cphy_release_us = 3048,
++		.cphy_seq = cphy_regs_sm8750,
++		.cphy_seq_size = ARRAY_SIZE(cphy_regs_sm8750),
++		.cphy_rates = cphy_rates_sm8750,
++		.num_cphy_rates = ARRAY_SIZE(cphy_rates_sm8750),
+ 	},
+ 	.supply_names = (const char **)x1e_supplies,
+ 	.num_supplies = ARRAY_SIZE(x1e_supplies),
+--- a/drivers/phy/qualcomm/phy-qcom-mipi-csi2-core.c
++++ b/drivers/phy/qualcomm/phy-qcom-mipi-csi2-core.c
+@@ -36,6 +36,11 @@
+ 	int ret;
+ 
+ 	opp = dev_pm_opp_find_freq_ceil(dev, &opp_rate);
++	if (IS_ERR(opp) && PTR_ERR(opp) == -ERANGE) {
++		/* Faster than the top level (a C-PHY trio): run at the top */
++		opp_rate = ULONG_MAX;
++		opp = dev_pm_opp_find_freq_floor(dev, &opp_rate);
++	}
+ 	if (IS_ERR(opp)) {
+ 		dev_err(csi2phy->dev, "Couldn't find ceiling for %lld Hz\n",
+ 			link_freq);
+@@ -68,7 +73,7 @@
+ 		goto unset_opp_rate;
+ 	}
+ 
+-	timer_rate = clk_round_rate(csi2phy->timer_clk, link_freq / 4);
++	timer_rate = clk_round_rate(csi2phy->timer_clk, min_t(s64, link_freq / 4, opp_rate));
+ 	if (timer_rate <= 0) {
+ 		ret = -ENODEV;
+ 		goto unset_opp_rate;
+@@ -278,14 +283,16 @@
+ 	bus_type = MEDIA_BUS_TYPE_CSI2_DPHY;
+ 	fwnode_property_read_u32(ep, "bus-type", &bus_type);
+ 
+-	if (bus_type != MEDIA_BUS_TYPE_CSI2_DPHY) {
++	if (bus_type == MEDIA_BUS_TYPE_CSI2_CPHY && csi2phy->soc_cfg->reg_info.cphy_seq) {
++		stream_cfg->cphy = true;
++	} else if (bus_type != MEDIA_BUS_TYPE_CSI2_DPHY) {
+ 		ret = -EOPNOTSUPP;
+ 		dev_err(dev, "Unsupported bus-type %u\n", bus_type);
+ 		goto out_put;
+ 	}
+ 
+ 	num_data_lanes = fwnode_property_count_u32(ep, "data-lanes");
+-	if (num_data_lanes < 1 || num_data_lanes > CSI2_MAX_DATA_LANES) {
++	if (num_data_lanes < 1 || num_data_lanes > (stream_cfg->cphy ? 3 : CSI2_MAX_DATA_LANES)) {
+ 		ret = -EINVAL;
+ 		dev_err(dev, "Invalid data-lanes count: %d\n", num_data_lanes);
+ 		goto out_put;

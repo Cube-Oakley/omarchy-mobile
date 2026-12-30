@@ -1,0 +1,75 @@
+Subject: [PATCH] clk: qcom: camcc-sm8750: configure the PLLs again on resume
+
+[omarchy] The PLLs are configured once, at probe, and a system suspend can
+power the camera clock controller down. On the OnePlus 13, stock's camera
+stack then failed on its first frames after a suspend: the ICP firmware
+reported an IPE hardware failure and the ICP's SMMU context faulted until
+the SoC reset. IPE's clock comes straight from PLL1, whose rate changes with
+IPE's; once its registers are back at their defaults, the clock framework,
+which holds the old rate, does not set it again.
+
+On system resume, configure each PLL that is not running again and give it
+back the rate the clock framework holds.
+---
+--- a/drivers/clk/qcom/camcc-sm8750.c
++++ b/drivers/clk/qcom/camcc-sm8750.c
+@@ -6,6 +6,7 @@
+ #include <linux/clk-provider.h>
+ #include <linux/module.h>
+ #include <linux/platform_device.h>
++#include <linux/pm_runtime.h>
+ #include <linux/regmap.h>
+ 
+ #include <dt-bindings/clock/qcom,sm8750-camcc.h>
+@@ -2695,11 +2696,51 @@
+ 	return qcom_cc_probe(pdev, &cam_cc_sm8750_desc);
+ }
+ 
++/*
++ * The PLLs are configured once, at probe, and a system suspend can power the
++ * clock controller down: on the OnePlus 13 the camera's IPE then failed on
++ * its first frames after a suspend (an SMMU fault storm until the SoC
++ * reset). On resume, configure every PLL that is not running again and give
++ * it back the rate the clock framework holds, which it would not set again.
++ */
++static int cam_cc_sm8750_resume(struct device *dev)
++{
++	struct regmap *regmap = dev_get_regmap(dev, NULL);
++	int i, ret;
++
++	if (!regmap)
++		return 0;
++	ret = pm_runtime_resume_and_get(dev);
++	if (ret)
++		return ret;
++	for (i = 0; i < ARRAY_SIZE(cam_cc_sm8750_plls); i++) {
++		struct clk_alpha_pll *pll = cam_cc_sm8750_plls[i];
++		struct clk_hw *hw = &pll->clkr.hw;
++		struct clk_hw *parent = clk_hw_get_parent(hw);
++
++		if (clk_hw_is_enabled(hw))
++			continue;
++		qcom_clk_alpha_pll_configure(pll, regmap);
++		if (parent && clk_hw_get_rate(hw))
++			clk_alpha_pll_taycan_elu_ops.set_rate(hw, clk_hw_get_rate(hw),
++							      clk_hw_get_rate(parent));
++	}
++	for (i = 0; i < ARRAY_SIZE(cam_cc_sm8750_critical_cbcrs); i++)
++		qcom_branch_set_clk_en(regmap, cam_cc_sm8750_critical_cbcrs[i]);
++	pm_runtime_put(dev);
++	return 0;
++}
++
++static const struct dev_pm_ops cam_cc_sm8750_pm_ops = {
++	SYSTEM_SLEEP_PM_OPS(NULL, cam_cc_sm8750_resume)
++};
++
+ static struct platform_driver cam_cc_sm8750_driver = {
+ 	.probe = cam_cc_sm8750_probe,
+ 	.driver = {
+ 		.name = "camcc-sm8750",
+ 		.of_match_table = cam_cc_sm8750_match_table,
++		.pm = pm_sleep_ptr(&cam_cc_sm8750_pm_ops),
+ 	},
+ };
+ 

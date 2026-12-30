@@ -1,0 +1,35 @@
+From: Claude <noreply@anthropic.com>
+Subject: [PATCH] ASoC: q6apm: development switch logging capture timestamps
+
+debug_capture_ts=N logs the DSP timestamps of the next N captured buffers
+(the AV timer, to check its pacing). SPF's read-done v2 payload has no
+offset word, so the struct's offset field holds timestamp_lsw.
+---
+--- a/sound/soc/qcom/qdsp6/q6apm.c
++++ b/sound/soc/qcom/qdsp6/q6apm.c
+@@ -617,6 +617,10 @@
+ }
+ EXPORT_SYMBOL_GPL(q6apm_get_hw_pointer);
+ 
++/* Development: log the DSP's timestamps (AV timer) of the next N captured buffers. */
++static unsigned int debug_capture_ts;
++module_param(debug_capture_ts, uint, 0644);
++
+ static int graph_callback(const struct gpr_resp_pkt *data, void *priv, int op)
+ {
+ 	struct data_cmd_rsp_rd_sh_mem_ep_data_buffer_done_v2 *rd_done;
+@@ -680,6 +684,14 @@
+ 		client_event = APM_CLIENT_EVENT_DATA_READ_DONE;
+ 		mutex_lock(&graph->lock);
+ 		rd_done = data->payload;
++		if (debug_capture_ts) {
++			debug_capture_ts--;
++			/* SPF's v2 payload has no offset word: after data_size come
++			 * timestamp_lsw, timestamp_msw, flags, num_frames. */
++			dev_info(dev, "capture size %u ts %08x%08x flags %08x frames %u\n",
++				 rd_done->data_size, rd_done->timestamp_lsw, rd_done->offset,
++				 rd_done->timestamp_msw, rd_done->flags);
++		}
+ 		if (!graph->tx_data.buf) {
+ 			mutex_unlock(&graph->lock);
+ 			break;

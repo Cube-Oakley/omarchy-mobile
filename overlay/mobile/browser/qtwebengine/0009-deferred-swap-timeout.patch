@@ -1,0 +1,99 @@
+A deferred swap ends on its own after 100 ms (Omarchy Mobile)
+
+A swap is deferred when Qt has not taken the frames queued for it (0003,
+0004), and ends when it takes one. A window Qt does not draw (parked on a
+hidden workspace, or the screen off) never does: a page that drew as its
+window was parked left Chromium's display scheduler waiting on that swap,
+observing the frame clock, and the browser's VizCompositorThread woke at
+the display rate (120 Hz) for as long as the app ran, about 2.5 % of a core
+each for X and the test dashboard on the OnePlus 13 (October 21). Now the swap ends
+after 100 ms if no Qt frame has ended it; with nothing new to draw the
+scheduler then stops observing. Pacing is unchanged while Qt draws (a frame
+every 8 ms).
+
+--- a/src/core/compositor/native_skia_output_device.cpp
++++ b/src/core/compositor/native_skia_output_device.cpp
+@@ -126,6 +126,9 @@
+ // Frames that may wait for Qt (Omarchy Mobile patch). Two absorb a late Qt
+ // frame without dropping one; Chromium then waits for Qt.
+ constexpr size_t kQueueDepth = 2;
++// How long a deferred swap waits for Qt to take a frame (Omarchy Mobile
++// patch): far longer than a frame, so pacing is Qt's whenever it draws.
++constexpr base::TimeDelta kDeferredSwapLimit = base::Milliseconds(100);
+ 
+ int64_t nowUs()
+ {
+@@ -761,8 +764,13 @@
+         // window Qt does not draw): the swap ends when Qt takes a frame.
+         deferred = m_ready.size() >= kQueueDepth;
+         m_swapDeferred = deferred;
+-        if (deferred)
++        if (deferred) {
+             m_frame = std::move(frame);
++            m_gpuTaskRunner->PostDelayedTask(FROM_HERE,
++                                             base::BindOnce(&NativeSkiaOutputDevice::deferredSwapTimeout,
++                                                            m_weakFactory.GetWeakPtr(), ++m_deferGeneration),
++                                             kDeferredSwapLimit);
++        }
+ #if BUILDFLAG(IS_OZONE)
+         // Shown directly: to the compositor, not through Qt.
+         if (m_direct && m_direct->wanted && m_direct->mapped) {
+@@ -828,6 +836,17 @@
+     return spare;
+ }
+ 
++void NativeSkiaOutputDevice::deferredSwapTimeout(uint64_t generation)
++{
++    {
++        QMutexLocker locker(&m_mutex);
++        if (!m_swapDeferred || generation != m_deferGeneration)
++            return;
++        m_swapDeferred = false;
++    }
++    finishDeferredSwap();
++}
++
+ void NativeSkiaOutputDevice::finishDeferredSwap()
+ {
+     gfx::Rect nextDamage;
+--- a/src/core/compositor/native_skia_output_device.h
++++ b/src/core/compositor/native_skia_output_device.h
+@@ -7,6 +7,7 @@
+ 
+ #include "compositor.h"
+ 
++#include "base/memory/weak_ptr.h"
+ #include "base/task/single_thread_task_runner.h"
+ #include "components/viz/service/display_embedder/skia_output_device.h"
+ #include "gpu/command_buffer/service/shared_context_state.h"
+@@ -196,6 +197,7 @@
+     base::TimeTicks nextQtFrame() const;
+     std::unique_ptr<Buffer> takeSpare();
+     void finishDeferredSwap();
++    void deferredSwapTimeout(uint64_t generation);
+     // What of the next buffer Chromium draws into is older than the newest
+     // frame (Omarchy Mobile patch, m_mutex held).
+     gfx::Rect nextBufferDamage();
+@@ -236,6 +238,13 @@
+     // finished when Qt takes a frame, so a window that is not drawn stops
+     // Chromium after one frame.
+     bool m_swapDeferred = false;
++    // A deferred swap no Qt frame ends (the window hidden, or the screen
++    // off) ends on its own after kDeferredSwapLimit, so Chromium's display
++    // scheduler, waiting on it, stops observing the frame clock: a page
++    // drawing as its window was parked kept the browser's compositor thread
++    // ticking at the display rate for good (Omarchy Mobile patch, October
++    // 21). The generation tells a timeout from a later deferral's.
++    uint64_t m_deferGeneration = 0;
+     // Where Qt's frames fall, in microseconds of base::TimeTicks.
+     std::atomic<int64_t> m_qtPhaseUs{0};
+     // QTWEBENGINE_FRAME_STATS: when presents land relative to Qt's frames.
+@@ -244,6 +253,8 @@
+     int m_statsDropped = 0;
+     int m_statsQueued[3] = {};
+     int m_statsBins[10] = {};
++    // Last: invalidated first, before the members a pending timeout uses.
++    base::WeakPtrFactory<NativeSkiaOutputDevice> m_weakFactory{this};
+ };
+ 
+ } // namespace QtWebEngineCore

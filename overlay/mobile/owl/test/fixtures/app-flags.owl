@@ -1,0 +1,6 @@
+// omalauncher's example app from its widgets/README.md (MIT, Copyright (c) 2026 Simon Schubert and contributors).
+app "flags" {
+  meta { owl: 8 }
+  state code = "se"
+  Image { src: "https://flagcdn.com/${code}.svg"; height: 120; fill: width }
+}

@@ -9,6 +9,11 @@ Item {
     property bool blocked: false
     property real headerBottom: 0
     property int directionSign: 1 // +1 pulls down, -1 pulls up
+    // How far a pull from the list's end goes before it is the drawer's. A
+    // list at its top can only stretch that way, so the app drawer claims
+    // before Flickable's own 10 px threshold: past it the list took slow
+    // pulls and closing "acted like a scroll" (owner, October 19).
+    property real claimAtTop: 14
     property int direction: 0 // 0 pending, 1 downward, 2 owned by content
     property bool eligible: false
     property bool beganAtTop: true
@@ -46,7 +51,7 @@ Item {
             }
             const dy = pull.directionSign * (point.scenePosition.y - point.scenePressPosition.y);
             const dx = Math.abs(point.scenePosition.x - point.scenePressPosition.x);
-            if (dy > 14 && dy > dx * 1.2) pull.direction = 1;
+            if (dy > (pull.beganAtTop ? pull.claimAtTop : 14) && dy > dx * 1.2) pull.direction = 1;
             else if (dy < -14 || dx > 14) pull.direction = 2;
         }
     }
@@ -54,6 +59,8 @@ Item {
         id: drag
         yAxis.enabled: pull.tracking || (pull.eligible && pull.direction === 1 && !pull.blocked)
         target: null; xAxis.enabled: false; dragThreshold: 0
+        // A list that grabbed first keeps its grab from ordinary handlers.
+        grabPermissions: PointerHandler.CanTakeOverFromAnything
         minimumPointCount: 1; maximumPointCount: 1
         onActiveChanged: {
             if (active) {

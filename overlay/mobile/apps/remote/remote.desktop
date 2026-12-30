@@ -1,0 +1,9 @@
+[Desktop Entry]
+Name=Remote
+Comment=A TV remote through the infrared transmitter
+Exec=omarchy-mobile-app launch remote
+Icon=omarchy-remote
+Terminal=false
+Type=Application
+Categories=Utility;
+StartupNotify=true

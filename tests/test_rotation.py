@@ -36,6 +36,23 @@ class RotationTests(unittest.TestCase):
         self.assertEqual(len(set(transforms.values())), 4)
         self.assertEqual(transforms['normal'], 0)
 
+    def test_screen_lit_follows_the_display_script_state(self):
+        import os
+        import tempfile
+        from unittest import mock
+        with tempfile.TemporaryDirectory() as runtime:
+            state = Path(runtime) / 'omarchy-mobile/screen'
+            state.parent.mkdir()
+            with mock.patch.dict(os.environ, {'XDG_RUNTIME_DIR': runtime}), \
+                    mock.patch.object(self.rotation, 'status', return_value={'screen_on': True}) as status:
+                for text, lit in (('on\n', True), ('off\n', False), ('ambient\n', False)):
+                    state.write_text(text)
+                    self.assertEqual(self.rotation.screen_lit(), lit, text)
+                status.assert_not_called()
+                state.unlink()
+                self.assertTrue(self.rotation.screen_lit())
+                status.assert_called_once()
+
     def test_unknown_orientation_is_refused(self):
         with self.assertRaises(ValueError):
             self.rotation.set_rotation('sideways')

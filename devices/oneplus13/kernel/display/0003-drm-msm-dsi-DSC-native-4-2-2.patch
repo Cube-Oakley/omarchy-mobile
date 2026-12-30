@@ -1,0 +1,85 @@
+Subject: [PATCH] drm/msm/dsi: DSC native 4:2:2
+
+[omarchy] Honour a panel's native_422: no RGB conversion, the DSC 1.2 4:2:2
+rate control table, the rate control model at twice the bits per pixel
+(the DSC block doubles the configured value itself), and the DSC 1.2 first
+line BPG offset from the slice height instead of the table's fixed value,
+so the encoder matches a panel that decodes with its own PPS (the OnePlus
+13's AA569: 13 for 22-line slices, which also gives its NFL offset,
+decoder delay and scale increment). msm.dsc_native_422 (-1 the panel's
+choice, the default; 0/1 force) is kept for bring-up.
+
+---
+--- a/drivers/gpu/drm/msm/dsi/dsi_host.c
++++ b/drivers/gpu/drm/msm/dsi/dsi_host.c
+@@ -1871,10 +1871,17 @@
+ 	return -EINVAL;
+ }
+ 
++/* DSC native 4:2:2: -1 the panel's choice, 0/1 force it off/on (next enable). */
++static int dsc_native_422 = -1;
++module_param(dsc_native_422, int, 0644);
++
+ static int dsi_populate_dsc_params(struct msm_dsi_host *msm_host, struct drm_dsc_config *dsc)
+ {
+ 	int ret;
+ 
++	if (dsc_native_422 >= 0)
++		dsc->native_422 = dsc_native_422;
++
+ 	if (dsc->bits_per_pixel & 0xf) {
+ 		DRM_DEV_ERROR(&msm_host->pdev->dev, "DSI does not support fractional bits_per_pixel\n");
+ 		return -EINVAL;
+@@ -1898,14 +1905,16 @@
+ 	}
+ 
+ 	dsc->simple_422 = 0;
+-	dsc->convert_rgb = 1;
++	/* Native 4:2:2 (two components a pixel, e.g. after PenTile SPR) skips RGB conversion. */
++	dsc->convert_rgb = !dsc->native_422;
+ 	dsc->vbr_enable = 0;
+ 
+ 	drm_dsc_set_const_params(dsc);
+ 	drm_dsc_set_rc_buf_thresh(dsc);
+ 
+-	/* DPU supports only pre-SCR panels */
+-	ret = drm_dsc_setup_rc_params(dsc, DRM_DSC_1_1_PRE_SCR);
++	/* DPU supports only pre-SCR panels, and DSC 1.2 native 4:2:2 */
++	ret = drm_dsc_setup_rc_params(dsc, dsc->native_422 ? DRM_DSC_1_2_422 :
++				      DRM_DSC_1_1_PRE_SCR);
+ 	if (ret) {
+ 		DRM_DEV_ERROR(&msm_host->pdev->dev, "could not find DSC RC parameters\n");
+ 		return ret;
+@@ -1914,6 +1923,32 @@
+ 	dsc->initial_scale_value = drm_dsc_initial_scale_value(dsc);
+ 	dsc->line_buf_depth = dsc->bits_per_component + 1;
+ 
++	if (dsc->native_422) {
++		/*
++		 * DSC 1.2 derives the first line BPG offset from the slice
++		 * height (12 + 0.09 * (height - 8), capped below the
++		 * uncompressed rate) where the 4:2:2 table only has a fixed
++		 * value; a panel with its own PPS decodes with the former.
++		 */
++		u32 bpg = dsc->slice_height >= 8 ?
++			  12 + 9 * min_t(u32, 34, dsc->slice_height - 8) / 100 :
++			  2 * (dsc->slice_height - 1);
++		u32 bpp_int = dsc->bits_per_pixel >> 4;
++		u16 bpp = dsc->bits_per_pixel;
++
++		dsc->first_line_bpg_offset = min(bpg, 12 * bpp_int - 3 * bpp_int);
++
++		/*
++		 * The rate control model of a native mode runs at twice the
++		 * bits per pixel (as the PPS carries it); the DSC block doubles
++		 * the configured value itself, so it stays as the panel set it.
++		 */
++		dsc->bits_per_pixel = 2 * bpp;
++		ret = drm_dsc_compute_rc_parameters(dsc);
++		dsc->bits_per_pixel = bpp;
++		return ret;
++	}
++
+ 	return drm_dsc_compute_rc_parameters(dsc);
+ }
+ 

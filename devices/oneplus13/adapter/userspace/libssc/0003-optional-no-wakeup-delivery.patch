@@ -1,0 +1,25 @@
+--- a/src/libssc-client.c
++++ b/src/libssc-client.c
+@@ -180,7 +180,11 @@
+ 
+ 	ssc_client_config__init (&config_msg);
+ 	config_msg.processor = SSC_PROCESSOR_APSS;
+-	config_msg.suspend_mode = SSC_SUSPEND_MODE_WAKEUP;
++	/* LIBSSC_SUSPEND_MODE=nowakeup: the sensor hub keeps this client's
++	 * events while the system sleeps instead of waking it (omarchy-mobile:
++	 * a step counter reads a running total, so held events cost nothing). */
++	config_msg.suspend_mode = g_strcmp0 (g_getenv ("LIBSSC_SUSPEND_MODE"), "nowakeup") == 0
++		? SSC_SUSPEND_MODE_NO_WAKEUP : SSC_SUSPEND_MODE_WAKEUP;
+ 
+ 	ssc_client_request_body__init (&body_msg);
+ 	if (protobuf) {
+--- a/src/libssc-client-private.h
++++ b/src/libssc-client-private.h
+@@ -47,6 +47,7 @@
+ 
+ #define SSC_PROCESSOR_APSS		1
+ #define SSC_SUSPEND_MODE_WAKEUP		0
++#define SSC_SUSPEND_MODE_NO_WAKEUP	1
+ #define SSC_SENSOR_TYPE_SUID		"suid"
+ #define SSC_SENSOR_UID_SUID_LOW		0xABABABABABABABABUL
+ #define SSC_SENSOR_UID_SUID_HIGH	0xABABABABABABABABUL

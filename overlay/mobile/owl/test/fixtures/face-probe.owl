@@ -1,0 +1,36 @@
+// A face for the home harness (test/qml/home.sh): the shell's notifications, next alarm and recent apps as
+// sources, a field, a screen { } and a long press of its own. Made-up data only.
+face "probe" {
+  meta { owl: 10 }
+  page: -3
+  statusBar: !typing
+  background: alpha(background, 0.6)
+  source n = android.notifications
+  source alarm = android.alarm
+  source r = android.recent
+  state typed = ""
+  state held = 0
+  let typing = screenInset > 120
+  onTap: screen()
+  Column {
+    gap: 8
+    Text { text: "probe"; style: title }
+    Text { text: n.available ? "${n.count} notifications" : "no notifications" }
+    for i in n.items ?? [] key i.key {
+      Row {
+        Text { text: "${i.app}: ${i.title}"; weight: 1 }
+        Button { text: "x"; onTap: notification("dismiss", i.key) }
+      }
+    }
+    Text { text: alarm.set ? "alarm ${fmtTime(alarm.time, "HH:mm", "UTC")}" : "no alarm" }
+    Text { text: join((r ?? []).map(a => a.name), ", ") }
+    Text { text: "held ${held}"; onLongPress: held = held + 1 }
+    Input { text: typed; placeholder: "type"; onSubmit: typed = value }
+    Spacer { weight: 1 }
+    Spacer { height: screenInset }
+  }
+  screen {
+    title: "probe screen"
+    Text { text: "more" }
+  }
+}

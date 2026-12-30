@@ -1,0 +1,86 @@
+Subject: [PATCH] media: qcom: camss: C-PHY sensors through a PHY device
+
+[omarchy] Accept a C-PHY endpoint (bus-type 1) when the CSIPHY is a PHY
+device, whose driver programs the trios, and tell the CSID: CSID 980 sets
+RX_CFG0 bit 24 (Qualcomm's phy_type_shift) for C-PHY. The sensor reports
+its symbol rate as the link frequency, which reaches the PHY unchanged.
+
+---
+--- a/drivers/media/platform/qcom/camss/camss.c
++++ b/drivers/media/platform/qcom/camss/camss.c
+@@ -5060,13 +5060,15 @@
+ 		return ret;
+ 
+ 	/*
+-	 * Most SoCs support both D-PHY and C-PHY standards, but currently only
+-	 * D-PHY is supported in the driver.
++	 * Most SoCs support both D-PHY and C-PHY standards; C-PHY only through
++	 * a PHY device (the PHY driver programs the trios).
+ 	 */
+-	if (vep.bus_type != V4L2_MBUS_CSI2_DPHY) {
++	if (vep.bus_type != V4L2_MBUS_CSI2_DPHY &&
++	    (vep.bus_type != V4L2_MBUS_CSI2_CPHY || !lane_base)) {
+ 		dev_err(dev, "Unsupported bus type %d\n", vep.bus_type);
+ 		return -EINVAL;
+ 	}
++	csd->interface.csi2.cphy = vep.bus_type == V4L2_MBUS_CSI2_CPHY;
+ 
+ 	csd->interface.csiphy_id = vep.base.port;
+ 
+--- a/drivers/media/platform/qcom/camss/camss-csiphy.h
++++ b/drivers/media/platform/qcom/camss/camss-csiphy.h
+@@ -44,6 +44,7 @@
+ 
+ struct csiphy_csi2_cfg {
+ 	struct csiphy_lanes_cfg lane_cfg;
++	bool cphy;	/* data lanes are C-PHY trios */
+ };
+ 
+ struct csiphy_config {
+--- a/drivers/media/platform/qcom/camss/camss-csid.h
++++ b/drivers/media/platform/qcom/camss/camss-csid.h
+@@ -67,6 +67,7 @@
+ struct csid_phy_config {
+ 	u8 csiphy_id;
+ 	u8 lane_cnt;
++	bool cphy;
+ 	u32 lane_assign;
+ 	u32 en_vc;
+ 	u8 need_vc_update;
+--- a/drivers/media/platform/qcom/camss/camss-csid.c
++++ b/drivers/media/platform/qcom/camss/camss-csid.c
+@@ -1276,6 +1276,7 @@
+ 			tpg = v4l2_get_subdevdata(sd);
+ 
+ 			csid->phy.lane_cnt = tpg->res->lane_cnt;
++			csid->phy.cphy = false;
+ 			csid->phy.csiphy_id = tpg->id;
+ 			csid->phy.lane_assign = csid_get_lane_assign(NULL, csid->phy.lane_cnt);
+ 			csid->tpg_linked = true;
+@@ -1288,6 +1289,7 @@
+ 				return -EPERM;
+ 
+ 			csid->phy.csiphy_id = csiphy->id;
++			csid->phy.cphy = csiphy->cfg.csi2->cphy;
+ 
+ 			lane_cfg = &csiphy->cfg.csi2->lane_cfg;
+ 			csid->phy.lane_cnt = lane_cfg->num_data;
+--- a/drivers/media/platform/qcom/camss/camss-csid-980.c
++++ b/drivers/media/platform/qcom/camss/camss-csid-980.c
+@@ -68,6 +68,7 @@
+ #define		CSI2_RX_CFG0_PHY_SEL_BASE_IDX		1
+ #define		CSI2_RX_CFG0_DL0_INPUT_SEL		4
+ #define		CSI2_RX_CFG0_PHY_NUM_SEL		20
++#define		CSI2_RX_CFG0_PHY_TYPE_CPHY		BIT(24)
+ #define		CSI2_RX_CFG0_TPG_MUX_EN			BIT(27)
+ #define		CSI2_RX_CFG0_TPG_MUX_SEL		GENMASK(29, 28)
+ #define CSID_CSI2_RX_CFG1			(csid_is_lite(csid) ? 0x204 : 0x404)
+@@ -202,6 +203,8 @@
+ 	} else {
+ 		val |= (phy->csiphy_id + CSI2_RX_CFG0_PHY_SEL_BASE_IDX)
+ 			<< CSI2_RX_CFG0_PHY_NUM_SEL;
++		if (phy->cphy)
++			val |= CSI2_RX_CFG0_PHY_TYPE_CPHY;
+ 	}
+ 
+ 	writel(val, csid->base + CSID_CSI2_RX_CFG0);

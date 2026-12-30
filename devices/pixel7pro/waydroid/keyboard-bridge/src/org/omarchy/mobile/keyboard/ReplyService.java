@@ -108,4 +108,25 @@ public class ReplyService extends NotificationListenerService {
         }
         return "sent";
     }
+
+    /**
+     * Dismissed in the phone's shade: PACKAGE's notifications titled TITLE
+     * go from Android too (Android kept them, and Waydroid's bridge showed
+     * them again the next time Android started). With no title (a space),
+     * nothing: dismissing one card must not clear an app's others. Returns
+     * how many went, for the log.
+     */
+    String dismiss(String packageName, String wantedTitle) {
+        StatusBarNotification[] active = getActiveNotifications();
+        if (active == null || wantedTitle.trim().isEmpty())
+            return "nothing to dismiss";
+        int n = 0;
+        for (StatusBarNotification sbn : active) {
+            if (sbn.getPackageName().equals(packageName) && title(sbn.getNotification()).equals(wantedTitle)) {
+                cancelNotification(sbn.getKey());
+                n++;
+            }
+        }
+        return "dismissed " + n;
+    }
 }

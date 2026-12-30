@@ -48,12 +48,22 @@ the separate DSP partition. `debugfs rdump` can read that ext4 backup offline.
 Raw files, device calibration and generated binaries stay under ignored `out/`.
 The read-only service rejects writes, including the firmware's registry `DIR`
 write attempt. Missing optional `oemconfig.so` did not prevent the tested
-motion/proximity streams. Do not infer that all calibration has been consumed.
+motion/proximity streams. This legacy package also omitted the parent registry
+version/index, and the measured accelerometer calibration event used zero bias.
+The installed [native FastRPC service](../fastrpc/README.md) now supplies the
+complete captured metadata through a disposable RAM copy and verifies the
+original nonzero bias. HexagonRPC is retained as a rollback tool.
 
 ## Kernel and runtime
 
-`sm8750-oneplus13-sensors.dts` enables only the stock sensor FastRPC context 5
-and its exact two APPSSMMU stream mappings. `prepare-probe-dtb.py --adsp
+The updated `sm8750-oneplus13-sensors.dts` uses explicit root/audio/sensor
+context routing; see [FastRPC](../fastrpc/README.md). RAM image 77 initializes
+sensors on their stock SID 4 and supports a separate audio listener on SID 5.
+The earlier single-bank profile worked on SID 5, but its stock-sensor label
+was incorrect: the wire sensor PD identifier and DT process-type identifier
+are different namespaces.
+
+`prepare-probe-dtb.py --adsp
 --fastrpc` validates the 12 MiB dynamic remote heap and stock ADSP reservations.
 The SM8750 stock driver uses IOMMU-backed metadata for this context; do not
 apply unrelated physical-buffer workarounds from older SoCs.
@@ -120,7 +130,7 @@ in `/etc/udev/rules.d/` and `scripts/start-native-sensors.sh` executable in
 `/usr/local/lib/omarchy-mobile/oneplus13/`. The updated persistent session starts
 it in the background after the desktop, logging to `/run/oneplus13-sensors.log`.
 It checks board/root identity, module hash/release and running ADSP, permits one
-initialization attempt per boot, serves the existing read-only firmware tree,
+initialization attempt per boot, starts the native FastRPC sensor file service,
 waits for accelerometer samples, then starts the system D-Bus and sensor-proxy.
 Sensor failure does not prevent the desktop from starting.
 

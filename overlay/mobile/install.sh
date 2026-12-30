@@ -12,7 +12,7 @@ mkdir -p "$backup" "$config/quickshell/omarchy-mobile" "$config/omarchy-mobile" 
 for name in quickshell kitty hypr fastfetch omarchy-mobile; do
     [[ -d "$config/$name" ]] && cp -a "$config/$name" "$backup/$name"
 done
-install -m644 "$source_dir"/*.qml "$source_dir/qmldir" "$config/quickshell/omarchy-mobile/"
+install -m644 "$source_dir"/*.qml "$source_dir"/*.js "$source_dir"/*.qsb "$source_dir/qmldir" "$config/quickshell/omarchy-mobile/"
 install -m755 "$source_dir/start-mobile.sh" "$HOME/.local/bin/omarchy-mobile-session"
 install -m755 "$source_dir/shell-watchdog.sh" "$HOME/.local/bin/omarchy-mobile-shell-watchdog"
 install -m755 "$source_dir/keyboard.sh" "$HOME/.local/bin/omarchy-mobile-keyboard"
@@ -28,6 +28,7 @@ install -m755 "$source_dir/speedtest.py" "$HOME/.local/bin/omarchy-mobile-speedt
 install -m755 "$source_dir/volume.py" "$HOME/.local/bin/omarchy-mobile-volume"
 mkdir -p "$config/wireplumber/wireplumber.conf.d"
 install -m644 "$source_dir/wireplumber/"*.conf "$config/wireplumber/wireplumber.conf.d/"
+install -Dm644 -t "$data/wireplumber/scripts/omarchy" "$source_dir/wireplumber/scripts/omarchy/"*.lua
 install -m755 "$source_dir/stats.py" "$HOME/.local/bin/omarchy-mobile-stats"
 install -m755 "$source_dir/prefs.py" "$HOME/.local/bin/omarchy-mobile-prefs"
 install -m755 "$source_dir/sleep.py" "$HOME/.local/bin/omarchy-mobile-sleep"
@@ -44,14 +45,35 @@ install -m755 "$source_dir/mms.py" "$HOME/.local/bin/omarchy-mobile-mms"
 install -m755 "$source_dir/screen.py" "$HOME/.local/bin/omarchy-mobile-screen"
 install -m755 "$source_dir/contacts.py" "$HOME/.local/bin/omarchy-mobile-contacts"
 install -m755 "$source_dir/notes.py" "$HOME/.local/bin/omarchy-mobile-notes"
+install -m755 "$source_dir/bugs.py" "$HOME/.local/bin/omarchy-mobile-bugs"
 install -m755 "$source_dir/share.py" "$HOME/.local/bin/omarchy-mobile-share"
 install -m755 "$source_dir/hotspot.py" "$HOME/.local/bin/omarchy-mobile-hotspot"
 install -m755 "$source_dir/vpn.py" "$HOME/.local/bin/omarchy-mobile-vpn"
+install -m755 "$source_dir/owl/store.py" "$HOME/.local/bin/omarchy-mobile-owl-store"
+# omalauncher's own owl-send (MIT, owl/LICENSE-omalauncher): scripts set a
+# running widget's state or refresh it, through the inbox OwlCatalog answers.
+install -m755 "$source_dir/owl/owl-send.sh" "$HOME/.local/bin/owl-send"
+mkdir -p "$config/omalauncher/widgets/.inbox"
+# owl-check, as omalauncher's (owl/owl-check.sh: drawn by apps/owl/check.qml
+# with live data), and the widget language's reference beside the widgets,
+# where coding agents told to edit one read it: omalauncher's README.md (MIT)
+# at the commit the language core follows (owl 12), fetched once and checked.
+install -m755 "$source_dir/owl/owl-check.sh" "$HOME/.local/bin/owl-check"
+owl_readme="$config/omalauncher/widgets/README.md"
+if ! echo "f80e41d2fde8b4c0a54111f571a03aeb77a107e04483caf2852c6d739180c709  $owl_readme" | sha256sum -c --quiet 2>/dev/null &&
+    command -v curl >/dev/null; then
+    curl -fsSL -o "$owl_readme.new" \
+        https://raw.githubusercontent.com/SimonSchubert/omalauncher/53505248b9f8616fe308c4972cbbf2f6693a6946/app/src/main/assets/widgets/README.md &&
+        echo "f80e41d2fde8b4c0a54111f571a03aeb77a107e04483caf2852c6d739180c709  $owl_readme.new" | sha256sum -c --quiet &&
+        mv "$owl_readme.new" "$owl_readme" || { rm -f "$owl_readme.new"; echo "Agents editing widgets want $owl_readme." >&2; }
+fi
 install -m755 "$source_dir/dictate.py" "$HOME/.local/bin/omarchy-mobile-dictate"
 install -m755 "$source_dir/assistant.py" "$HOME/.local/bin/omarchy-mobile-assistant"
 install -m755 "$source_dir/nfc.py" "$HOME/.local/bin/omarchy-mobile-nfc"
 install -m755 "$source_dir/bluetooth.py" "$HOME/.local/bin/omarchy-mobile-bluetooth"
+install -m755 "$source_dir/infrared.py" "$HOME/.local/bin/omarchy-mobile-infrared"
 install -m755 "$source_dir/storage.py" "$HOME/.local/bin/omarchy-mobile-storage"
+install -m755 "$source_dir/data.py" "$HOME/.local/bin/omarchy-mobile-data"
 install -m755 "$source_dir/display.py" "$HOME/.local/bin/omarchy-mobile-displayinfo"
 install -m755 "$source_dir/controls.py" "$HOME/.local/bin/omarchy-mobile-controls"
 install -m755 "$source_dir/rotation.py" "$HOME/.local/bin/omarchy-mobile-rotation"
@@ -67,17 +89,41 @@ for widget in "$source_dir/widgets"/*/; do
     [[ -f $widget/manifest.json && -f $widget/Widget.qml ]] || continue
     install -Dm644 -t "$data/omarchy-mobile/widgets/$(basename "$widget")" "$widget"*
 done
+# OWL widgets (owl/README.md): the renderer beside HomeScreen.qml, and the
+# omalauncher widgets the shell ships. The shipped folder is the shell's
+# alone (anyone's own .owl files go in ~/.config/omalauncher/widgets), so a
+# widget dropped from the set goes from the phone too.
+install -Dm644 -t "$config/quickshell/omarchy-mobile/owl" "$source_dir/owl/"*.qml "$source_dir/owl/"*.js "$source_dir/owl/"*.qsb \
+    "$source_dir/owl/owl.mjs" "$source_dir/owl/LICENSE-omalauncher"
+mkdir -p "$data/omarchy-mobile/owl-widgets"
+rm -f "$data/omarchy-mobile/owl-widgets/"*.owl
+install -m644 "$source_dir/owl/widgets/"*.owl "$source_dir/owl/widgets/LICENSE-omalauncher" "$data/omarchy-mobile/owl-widgets/"
+# Terminal tiles (owl/OwlTerminal.qml, on Arch's qmltermwidget): it reads
+# colour schemes and key layouts from the first QML import path that has
+# QMLTermWidget/color-schemes, and the shell's own qml folder comes first,
+# so the tiles' theme schemes go there, beside the system's key layouts.
+if [[ -d /usr/lib/qt6/qml/QMLTermWidget/kb-layouts ]]; then
+    mkdir -p "$data/omarchy-mobile/qml/QMLTermWidget/color-schemes"
+    ln -sfn /usr/lib/qt6/qml/QMLTermWidget/kb-layouts "$data/omarchy-mobile/qml/QMLTermWidget/kb-layouts"
+fi
 install -m644 "$source_dir/settings/shell.qml" "$config/quickshell/omarchy-mobile-settings/"
 install -m644 "$source_dir/settings/omarchy-mobile-settings.desktop" "$data/applications/"
 if [[ -d $source_dir/apps ]]; then
     for app in "$source_dir/apps"/*; do
         [[ -d $app && -f $app/manifest.json && -f $app/shell.qml ]] || continue
         id=$(basename "$app")
+        # An app for hardware this phone lacks (its manifest's "requires": a
+        # device node, say) is left out.
+        requires=$(python3 -c 'import json, sys; print(json.load(open(sys.argv[1])).get("requires", ""))' \
+            "$app/manifest.json")
+        [[ -z $requires || -e $requires ]] || continue
         mkdir -p "$data/omarchy-mobile/apps/$id" "$config/quickshell/omarchy-mobile-apps/$id"
         install -m644 "$app/manifest.json" "$data/omarchy-mobile/apps/$id/manifest.json"
         install -m644 "$app/shell.qml" "$config/quickshell/omarchy-mobile-apps/$id/shell.qml"
-        # An app's own JavaScript libraries, beside its window.
-        for script in "$app"/*.js; do
+        # An app's own QML components, JavaScript libraries, helpers (*.py)
+        # and compiled shaders (*.qsb, built from the *.frag beside them),
+        # beside its window.
+        for script in "$app"/*.qml "$app"/*.js "$app"/*.py "$app"/*.qsb; do
             [[ -f $script ]] || continue
             install -m644 "$script" "$config/quickshell/omarchy-mobile-apps/$id/"
         done
@@ -92,9 +138,20 @@ if [[ -d $source_dir/apps ]]; then
         done
     done
 fi
+# The OWL app window (apps/owl) runs the home screen's OWL renderer from a
+# copy in its own folder (Quickshell imports nothing outside a config's
+# folder), with the theme beside it.
+owl_app="$config/quickshell/omarchy-mobile-apps/owl"
+if [[ -d $owl_app ]]; then
+    install -m644 "$source_dir/apps/owl/qmldir" "$source_dir/MobileTheme.qml" "$owl_app/"
+    install -Dm644 -t "$owl_app/owl" "$source_dir/owl/OwlRuntime.qml" "$source_dir/owl/OwlView.qml" \
+        "$source_dir/owl/OwlNode.qml" "$source_dir/owl/OwlNeeds.qml" "$source_dir/owl/"*.js "$source_dir/owl/owl.mjs" \
+        "$source_dir/owl/LICENSE-omalauncher"
+fi
 # The camera engine is a native QML module on libcamera; build it here, where
 # its Qt and libcamera match the ones it will run against.
-if command -v cmake >/dev/null && command -v ninja >/dev/null && pkg-config --exists libcamera; then
+if command -v cmake >/dev/null && command -v ninja >/dev/null && pkg-config --exists libcamera \
+    && pkg-config --exists "libturbojpeg >= 3.0"; then
     camera_build="${XDG_CACHE_HOME:-$HOME/.cache}/omarchy-mobile/camera-build"
     camera_module="$data/omarchy-mobile/qml/OmarchyCamera"
     nice -n 10 cmake -S "$source_dir/camera" -B "$camera_build" -G Ninja -DCMAKE_BUILD_TYPE=Release >/dev/null
@@ -109,7 +166,7 @@ if command -v cmake >/dev/null && command -v ninja >/dev/null && pkg-config --ex
     nice -n 10 cmake --build "$bridge_build" -j2 >/dev/null
     install -m755 "$bridge_build/omarchy-camera-bridge" "$HOME/.local/bin/omarchy-camera-bridge"
 else
-    echo "Skipping the camera engine: it needs cmake, ninja and libcamera." >&2
+    echo "Skipping the camera engine: it needs cmake, ninja, libcamera and libjpeg-turbo 3." >&2
 fi
 # The keyboard (keyboard/): its Quickshell window, the key sender and swipe
 # decoder built here (Wayland and xkbcommon), and the word list it decodes
@@ -121,11 +178,15 @@ install -m644 "$source_dir/keyboard/shell.qml" "$config/quickshell/omarchy-mobil
 if command -v wayland-scanner >/dev/null && command -v cc >/dev/null; then
     keyboard_build="${XDG_CACHE_HOME:-$HOME/.cache}/omarchy-mobile/keyboard-build"
     mkdir -p "$keyboard_build"
-    proto="$source_dir/keyboard/virtual-keyboard-unstable-v1.xml"
-    wayland-scanner client-header "$proto" "$keyboard_build/virtual-keyboard-unstable-v1-client-protocol.h"
-    wayland-scanner private-code "$proto" "$keyboard_build/virtual-keyboard-unstable-v1-protocol.c"
+    # The virtual keyboard sends the keys; the input method (unstable v2)
+    # tells it about the focused field.
+    for proto in virtual-keyboard-unstable-v1 input-method-unstable-v2; do
+        wayland-scanner client-header "$source_dir/keyboard/$proto.xml" "$keyboard_build/$proto-client-protocol.h"
+        wayland-scanner private-code "$source_dir/keyboard/$proto.xml" "$keyboard_build/$proto-protocol.c"
+    done
     nice -n 10 cc -O2 -I"$keyboard_build" -o "$keyboard_build/omarchy-mobile-vkbd" "$source_dir/keyboard/vkbd.c" \
-        "$keyboard_build/virtual-keyboard-unstable-v1-protocol.c" -lwayland-client -lxkbcommon -lm
+        "$keyboard_build/virtual-keyboard-unstable-v1-protocol.c" "$keyboard_build/input-method-unstable-v2-protocol.c" \
+        -lwayland-client -lxkbcommon -lm
     install -m755 "$keyboard_build/omarchy-mobile-vkbd" "$HOME/.local/bin/"
 else
     echo "Skipping the keyboard's key sender: it needs wayland-scanner and a C compiler." >&2
@@ -135,6 +196,17 @@ if [[ ! -f $words ]] && command -v curl >/dev/null; then
     curl -fsSL -o "$words.new" https://raw.githubusercontent.com/hermitdave/FrequencyWords/master/content/2018/en/en_50k.txt &&
         echo "5351ff405b1126ef555791dd4d9798a48e3e9a501a9fc481a9da957752cfb458  $words.new" | sha256sum -c --quiet &&
         mv "$words.new" "$words" || { rm -f "$words.new"; echo "Swipe typing needs $words." >&2; }
+fi
+# Portrait mode's matte (MODNet, Apache-2.0, ONNX), fetched once. The camera
+# offers Portrait where a Python with ONNX Runtime and NumPy is installed as
+# well ($data/omarchy-mobile/camera/venv, else the assistant's).
+modnet="$data/omarchy-mobile/camera/modnet.onnx"
+if [[ ! -f $modnet ]] && command -v curl >/dev/null; then
+    mkdir -p "${modnet%/*}"
+    curl -fsSL -o "$modnet.new" \
+        https://huggingface.co/Xenova/modnet/resolve/fa2fa546052fba4c08921230a26cc69a333fca12/onnx/model.onnx &&
+        echo "07c308cf0fc7e6e8b2065a12ed7fc07e1de8febb7dc7839d7b7f15dd66584df9  $modnet.new" | sha256sum -c --quiet &&
+        mv "$modnet.new" "$modnet" || { rm -f "$modnet.new"; echo "Portrait mode needs $modnet." >&2; }
 fi
 # The browser (browser/): a small Qt WebEngine host with its QML interface,
 # built here against the Qt it runs on (Arch: qt6-webengine).

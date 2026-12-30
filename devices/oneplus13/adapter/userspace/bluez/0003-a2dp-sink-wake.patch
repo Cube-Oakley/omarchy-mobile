@@ -1,0 +1,25 @@
+A2DP sinks may wake the phone (Omarchy Mobile)
+
+A car or headphones connect to the phone as they come on. BlueZ gives the
+remote-wakeup flag only to devices whose profile declares wake support
+(keyboards: input), so the car's address had none and a sleeping phone
+did not page-scan for it: the car found the phone only awake. Declared in
+the A2DP sink probe, every bonded car and headset may wake it; the
+WakeAllowed property still turns that off per device (October 21: the
+car connected by itself to a sleeping phone).
+
+--- a/profiles/audio/a2dp.c
++++ b/profiles/audio/a2dp.c
+@@ -3583,6 +3583,12 @@
+ 
+ 	DBG("path %s", device_get_path(dev));
+ 
++	/* A car or headphones connect to the phone as they come on: they may
++	 * wake it from suspend, as a keyboard may (WakeAllowed still turns it
++	 * off). Without it a sleeping phone missed the car (Omarchy Mobile).
++	 */
++	device_set_wake_support(dev, true);
++
+ 	return sink_init(service);
+ }
+ 

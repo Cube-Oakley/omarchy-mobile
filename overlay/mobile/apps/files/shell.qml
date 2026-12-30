@@ -79,7 +79,7 @@ ShellRoot {
             return;
         }
         if (parentPath) refresh(parentPath);
-        else Qt.quit();
+        else AppExit.quit();
     }
     function openDetail(entry) {
         detail = entry;
@@ -205,7 +205,7 @@ ShellRoot {
             visible: root.ready && !root.allowed
             requests: root.requests
             onAllowed: root.run("grant", [root.bin("omarchy-mobile-app"), "grant", "files", "files.home"])
-            onDenied: Qt.quit()
+            onDenied: AppExit.quit()
         }
         ColumnLayout {
             anchors.fill: parent
@@ -386,6 +386,7 @@ ShellRoot {
                         }
                     }
                     Image {
+                        autoTransform: true
                         visible: root.detail && root.detail.kind === "image"
                         width: detailBody.width
                         height: 200

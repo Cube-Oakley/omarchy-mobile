@@ -1,0 +1,345 @@
+Subject: [PATCH] media: i2c: s5kjn5: the OnePlus 13's C-PHY module
+
+[omarchy] The OnePlus 13 carries one of three ultrawide S5KJN5 modules
+(stock's com.qti.sensormodule.dodgeultrawide{D,L,S}): D on four D-PHY
+lanes, L and S on three C-PHY trios; sensor register 0x0010 tells them
+apart (L 0x02, S 0x06) and is logged at probe. This phone's is S. With a
+C-PHY endpoint (three trios, link frequency 1996.8 Msps, the symbol rate)
+the driver runs stock's S initialisation (bursts and its 5 ms delay) and
+stock's mode 12: 2x2-binned 3136x2352 at 30 fps, one VC0 stream, pixel
+array at 921.6 MHz, streaming with 0x0100 = 0x0103 as stock does. The
+mode list moves into the device (one list per bus type), and set_fmt picks
+the nearest mode and updates the blanking ranges.
+
+Stock's tables are stock data: they come from a header generated at build
+time from stock's module file (scripts/camera/s5kjn5-cphy-tables.py writes
+drivers/media/i2c/s5kjn5-oneplus13-s.h), not from this patch.
+
+--- a/drivers/media/i2c/s5kjn5.c
++++ b/drivers/media/i2c/s5kjn5.c
+@@ -63,6 +63,17 @@
+ 	1248000000LL,
+ };
+ 
++/*
++ * This phone's module (stock's "S" module) runs three C-PHY trios at
++ * 1996.8 Msps (the link frequency CAMSS sees is the symbol rate), with the
++ * pixel array at 921.6 MHz.
++ */
++#define S5KJN5_CPHY_TRIOS	3
++#define S5KJN5_CPHY_PIXEL_RATE	921600000LL
++static const s64 s5kjn5_cphy_link_freqs[] = {
++	1996800000LL,
++};
++
+ static u64 s5kjn5_to_pixel_rate(u32 f_index)
+ {
+ 	u64 pixel_rate = s5kjn5_link_freqs[f_index] * 2 * S5KJN5_DATA_LANES;
+@@ -882,6 +893,7 @@
+ 	const u8 *burst;
+ 	u16 burst_addr;
+ 	u16 burst_len;
++	u32 delay_us;
+ };
+ 
+ /*
+@@ -2209,6 +2221,16 @@
+ 	{ CCI_REG16(0x0e00), 0x0003 },
+ };
+ 
++
++/*
++ * Stock's initialisation and mode 12 for this phone's module (the "S"
++ * module: three C-PHY trios), generated at build time from stock's module
++ * file by scripts/camera/s5kjn5-cphy-tables.py: s5kjn5_cphy_init_ops[]
++ * (with the 5 ms settling delay) and s5kjn5_cphy_3136x2352_regs[]
++ * (2x2-binned 3136x2352 at 30 fps, one VC0 stream, 1996.8 Msps).
++ */
++#include "s5kjn5-oneplus13-s.h"
++
+ static const struct s5kjn5_mode s5kjn5_modes[] = {
+ 	{
+ 		.width		= 4096,
+@@ -2221,6 +2243,18 @@
+ 	},
+ };
+ 
++static const struct s5kjn5_mode s5kjn5_cphy_modes[] = {
++	{
++		.width		= 3136,
++		.height		= 2352,
++		.hts		= 4784,
++		.vts_min	= 6410,
++		.exposure_margin = 12,
++		.regs		= s5kjn5_cphy_3136x2352_regs,
++		.num_regs	= ARRAY_SIZE(s5kjn5_cphy_3136x2352_regs),
++	},
++};
++
+ struct s5kjn5 {
+ 	struct v4l2_subdev	sd;
+ 	struct media_pad	pad;
+@@ -2230,6 +2264,11 @@
+ 	struct regulator_bulk_data supplies[S5KJN5_NUM_SUPPLIES];
+ 	struct v4l2_ctrl_handler ctrl_handler;
+ 	struct v4l2_ctrl	*link_freq;
++	struct v4l2_ctrl	*vblank;
++	const struct s5kjn5_mode *cur_mode;
++	const struct s5kjn5_mode *modes;
++	unsigned int		num_modes;
++	bool			cphy;
+ 	struct v4l2_ctrl	*hblank;
+ 	struct v4l2_ctrl	*exposure;
+ };
+@@ -2253,6 +2292,8 @@
+ 			ret = cci_write(s5kjn5->regmap, op->reg, op->val, NULL);
+ 		if (ret)
+ 			return ret;
++		if (op->delay_us)
++			fsleep(op->delay_us);
+ 	}
+ 
+ 	return 0;
+@@ -2332,14 +2373,27 @@
+ 				     "unexpected chip ID 0x%04llx, expected 0x%04x\n",
+ 				     chip_id, S5KJN5_CHIP_ID);
+ 
++	/*
++	 * Stock's three ultrawide modules: D (4 D-PHY lanes), L and S (3
++	 * C-PHY trios), told apart by register 0x0010 (L 0x02, S 0x06) and
++	 * the revision at 0x0002 (D 0x0008, L/S 0x000d).
++	 */
++	{
++		u64 rev = 0, sub = 0;
++
++		cci_read(s5kjn5->regmap, CCI_REG16(0x0002), &rev, NULL);
++		cci_read(s5kjn5->regmap, CCI_REG8(0x0010), &sub, NULL);
++		dev_info(dev, "module revision 0x%04llx, 0x0010 = 0x%02llx\n", rev, sub);
++	}
++
+ 	return 0;
+ }
+ 
+-static int s5kjn5_check_hwcfg(struct device *dev)
++static int s5kjn5_check_hwcfg(struct device *dev, bool *cphy)
+ {
+ 	struct fwnode_handle *fwnode = dev_fwnode(dev), *ep;
+ 	struct v4l2_fwnode_endpoint bus_cfg = {
+-		.bus_type = V4L2_MBUS_CSI2_DPHY,
++		.bus_type = V4L2_MBUS_UNKNOWN,
+ 	};
+ 	unsigned long freq_bitmap;
+ 	int ret;
+@@ -2356,18 +2410,27 @@
+ 	if (ret)
+ 		return dev_err_probe(dev, ret, "failed to parse endpoint\n");
+ 
+-	if (bus_cfg.bus.mipi_csi2.num_data_lanes != S5KJN5_DATA_LANES) {
++	*cphy = bus_cfg.bus_type == V4L2_MBUS_CSI2_CPHY;
++	if (bus_cfg.bus.mipi_csi2.num_data_lanes !=
++	    (*cphy ? S5KJN5_CPHY_TRIOS : S5KJN5_DATA_LANES)) {
+ 		ret = dev_err_probe(dev, -EINVAL,
+-				    "only %u data lanes supported\n",
+-				    S5KJN5_DATA_LANES);
++				    "only %u D-PHY lanes or %u C-PHY trios supported\n",
++				    S5KJN5_DATA_LANES, S5KJN5_CPHY_TRIOS);
+ 		goto out;
+ 	}
+ 
+-	ret = v4l2_link_freq_to_bitmap(dev, bus_cfg.link_frequencies,
+-				       bus_cfg.nr_of_link_frequencies,
+-				       s5kjn5_link_freqs,
+-				       ARRAY_SIZE(s5kjn5_link_freqs),
+-				       &freq_bitmap);
++	if (*cphy)
++		ret = v4l2_link_freq_to_bitmap(dev, bus_cfg.link_frequencies,
++					       bus_cfg.nr_of_link_frequencies,
++					       s5kjn5_cphy_link_freqs,
++					       ARRAY_SIZE(s5kjn5_cphy_link_freqs),
++					       &freq_bitmap);
++	else
++		ret = v4l2_link_freq_to_bitmap(dev, bus_cfg.link_frequencies,
++					       bus_cfg.nr_of_link_frequencies,
++					       s5kjn5_link_freqs,
++					       ARRAY_SIZE(s5kjn5_link_freqs),
++					       &freq_bitmap);
+ 
+ out:
+ 	v4l2_fwnode_endpoint_free(&bus_cfg);
+@@ -2380,9 +2443,16 @@
+ {
+ 	int ret;
+ 
+-	ret = s5kjn5_write_init(s5kjn5);
+-	if (ret)
+-		return ret;
++	if (s5kjn5->cphy) {
++		ret = s5kjn5_write_ops(s5kjn5, s5kjn5_cphy_init_ops,
++				       ARRAY_SIZE(s5kjn5_cphy_init_ops));
++		if (ret)
++			return ret;
++	} else {
++		ret = s5kjn5_write_init(s5kjn5);
++		if (ret)
++			return ret;
++	}
+ 
+ 	return cci_multi_reg_write(s5kjn5->regmap, mode->regs,
+ 				   mode->num_regs, NULL);
+@@ -2401,7 +2471,7 @@
+ 	struct s5kjn5 *s5kjn5 =
+ 		container_of(ctrl->handler, struct s5kjn5, ctrl_handler);
+ 	struct device *dev = s5kjn5->sd.dev;
+-	const struct s5kjn5_mode *mode = &s5kjn5_modes[0];
++	const struct s5kjn5_mode *mode = s5kjn5->cur_mode;
+ 	u32 exposure_max;
+ 	int ret;
+ 
+@@ -2461,7 +2531,7 @@
+ 
+ static int s5kjn5_init_controls(struct s5kjn5 *s5kjn5)
+ {
+-	const struct s5kjn5_mode *mode = &s5kjn5_modes[0];
++	const struct s5kjn5_mode *mode = &s5kjn5->modes[0];
+ 	struct v4l2_ctrl_handler *hdlr = &s5kjn5->ctrl_handler;
+ 	struct v4l2_fwnode_device_properties props;
+ 	u32 vblank_min, vblank_def, vblank_max, hblank;
+@@ -2471,18 +2541,19 @@
+ 
+ 	s5kjn5->link_freq =
+ 		v4l2_ctrl_new_int_menu(hdlr, NULL, V4L2_CID_LINK_FREQ,
++				       s5kjn5->cphy ? ARRAY_SIZE(s5kjn5_cphy_link_freqs) - 1 :
+ 				       ARRAY_SIZE(s5kjn5_link_freqs) - 1, 0,
+-				       s5kjn5_link_freqs);
++				       s5kjn5->cphy ? s5kjn5_cphy_link_freqs : s5kjn5_link_freqs);
+ 
+ 	v4l2_ctrl_new_std(hdlr, &s5kjn5_ctrl_ops, V4L2_CID_PIXEL_RATE,
+-			  0, s5kjn5_to_pixel_rate(0), 1,
+-			  s5kjn5_to_pixel_rate(0));
++			  0, s5kjn5->cphy ? S5KJN5_CPHY_PIXEL_RATE : s5kjn5_to_pixel_rate(0), 1,
++			  s5kjn5->cphy ? S5KJN5_CPHY_PIXEL_RATE : s5kjn5_to_pixel_rate(0));
+ 
+ 	vblank_min = mode->vts_min - mode->height;
+ 	vblank_def = mode->vts_min - mode->height;
+ 	vblank_max = S5KJN5_VTS_MAX - mode->height;
+-	v4l2_ctrl_new_std(hdlr, &s5kjn5_ctrl_ops, V4L2_CID_VBLANK,
+-			  vblank_min, vblank_max, 1, vblank_def);
++	s5kjn5->vblank = v4l2_ctrl_new_std(hdlr, &s5kjn5_ctrl_ops, V4L2_CID_VBLANK,
++					   vblank_min, vblank_max, 1, vblank_def);
+ 
+ 	hblank = mode->hts - mode->width;
+ 	s5kjn5->hblank =
+@@ -2539,7 +2610,7 @@
+ 				 u32 pad, u64 streams_mask)
+ {
+ 	struct s5kjn5 *s5kjn5 = sd_to_s5kjn5(sd);
+-	const struct s5kjn5_mode *mode = &s5kjn5_modes[0];
++	const struct s5kjn5_mode *mode = s5kjn5->cur_mode;
+ 	struct device *dev = sd->dev;
+ 	int ret;
+ 
+@@ -2557,8 +2628,12 @@
+ 	if (ret)
+ 		goto err_pm;
+ 
+-	ret = cci_write(s5kjn5->regmap, S5KJN5_REG_STREAMING,
+-			S5KJN5_STREAMING_ON, NULL);
++	/* Stock's C-PHY module streams with 0x0100 = 0x0103 (0x0101: flip). */
++	if (s5kjn5->cphy)
++		ret = cci_write(s5kjn5->regmap, CCI_REG16(0x0100), 0x0103, NULL);
++	else
++		ret = cci_write(s5kjn5->regmap, S5KJN5_REG_STREAMING,
++				S5KJN5_STREAMING_ON, NULL);
+ 	if (ret) {
+ 		dev_err(dev, "failed to start streaming: %d\n", ret);
+ 		goto err_pm;
+@@ -2618,14 +2693,16 @@
+ 				  struct v4l2_subdev_state *state,
+ 				  struct v4l2_subdev_frame_size_enum *fse)
+ {
++	struct s5kjn5 *s5kjn5 = sd_to_s5kjn5(sd);
++
+ 	if (fse->code != MEDIA_BUS_FMT_SGBRG10_1X10 ||
+-	    fse->index >= ARRAY_SIZE(s5kjn5_modes))
++	    fse->index >= s5kjn5->num_modes)
+ 		return -EINVAL;
+ 
+-	fse->min_width  = s5kjn5_modes[fse->index].width;
+-	fse->max_width  = s5kjn5_modes[fse->index].width;
+-	fse->min_height = s5kjn5_modes[fse->index].height;
+-	fse->max_height = s5kjn5_modes[fse->index].height;
++	fse->min_width  = s5kjn5->modes[fse->index].width;
++	fse->max_width  = s5kjn5->modes[fse->index].width;
++	fse->min_height = s5kjn5->modes[fse->index].height;
++	fse->max_height = s5kjn5->modes[fse->index].height;
+ 
+ 	return 0;
+ }
+@@ -2647,15 +2724,34 @@
+ 			  struct v4l2_subdev_state *state,
+ 			  struct v4l2_subdev_format *fmt)
+ {
+-	const struct s5kjn5_mode *mode = &s5kjn5_modes[0];
++	struct s5kjn5 *s5kjn5 = sd_to_s5kjn5(sd);
++	const struct s5kjn5_mode *mode;
+ 	struct v4l2_mbus_framefmt *format;
++	s64 vblank_def;
++	int ret;
+ 
++	mode = v4l2_find_nearest_size(s5kjn5->modes, s5kjn5->num_modes,
++				      width, height, fmt->format.width,
++				      fmt->format.height);
+ 	s5kjn5_fill_format(mode, &fmt->format);
+ 
+ 	format = v4l2_subdev_state_get_format(state, 0);
+ 	*format = fmt->format;
+ 
+-	return 0;
++	if (fmt->which != V4L2_SUBDEV_FORMAT_ACTIVE || mode == s5kjn5->cur_mode)
++		return 0;
++
++	s5kjn5->cur_mode = mode;
++	vblank_def = mode->vts_min - mode->height;
++	ret = __v4l2_ctrl_modify_range(s5kjn5->vblank, vblank_def,
++				       S5KJN5_VTS_MAX - mode->height, 1, vblank_def);
++	if (!ret)
++		ret = __v4l2_ctrl_s_ctrl(s5kjn5->vblank, vblank_def);
++	if (!ret)
++		ret = __v4l2_ctrl_modify_range(s5kjn5->hblank, mode->hts - mode->width,
++					       mode->hts - mode->width, 1,
++					       mode->hts - mode->width);
++	return ret;
+ }
+ 
+ static int s5kjn5_init_state(struct v4l2_subdev *sd,
+@@ -2664,7 +2760,7 @@
+ 	struct v4l2_mbus_framefmt *fmt =
+ 		v4l2_subdev_state_get_format(state, 0);
+ 
+-	s5kjn5_fill_format(&s5kjn5_modes[0], fmt);
++	s5kjn5_fill_format(&sd_to_s5kjn5(sd)->modes[0], fmt);
+ 
+ 	return 0;
+ }
+@@ -2706,9 +2802,12 @@
+ 	if (!s5kjn5)
+ 		return -ENOMEM;
+ 
+-	ret = s5kjn5_check_hwcfg(dev);
++	ret = s5kjn5_check_hwcfg(dev, &s5kjn5->cphy);
+ 	if (ret)
+ 		return ret;
++	s5kjn5->modes = s5kjn5->cphy ? s5kjn5_cphy_modes : s5kjn5_modes;
++	s5kjn5->num_modes = s5kjn5->cphy ? ARRAY_SIZE(s5kjn5_cphy_modes) :
++					   ARRAY_SIZE(s5kjn5_modes);
+ 
+ 	v4l2_i2c_subdev_init(&s5kjn5->sd, client, &s5kjn5_subdev_ops);
+ 
+@@ -2751,6 +2850,7 @@
+ 	if (ret)
+ 		goto err_power_off;
+ 
++	s5kjn5->cur_mode = &s5kjn5->modes[0];
+ 	ret = s5kjn5_init_controls(s5kjn5);
+ 	if (ret)
+ 		goto err_power_off;

@@ -1,0 +1,29 @@
+--- a/drivers/net/wireless/ath/ath12k/qmi.c
++++ b/drivers/net/wireless/ath/ath12k/qmi.c
+@@ -4578,9 +4578,12 @@
+ 				set_bit(ATH12K_FLAG_QMI_FAIL, &ab->dev_flags);
+ 			break;
+ 		case ATH12K_QMI_EVENT_FW_READY:
+-			if (ab->hw_rev == ATH12K_HW_PEACH_HW20) {
+-				if (test_bit(ATH12K_FLAG_QMI_FW_READY_COMPLETE, &ab->dev_flags))
+-					break; /* No automatic recovery in this probe. */
++			/* Once started, a new FW_READY (resume from suspend) takes
++			 * the normal restart path below; MHI errors still trigger
++			 * no automatic recovery.
++			 */
++			if (ab->hw_rev == ATH12K_HW_PEACH_HW20 &&
++			    !test_bit(ATH12K_FLAG_QMI_FW_READY_COMPLETE, &ab->dev_flags)) {
+ 				if (peach_calibration_probe) {
+ 					ret = ath12k_qmi_peach_calibration_probe(ab);
+ 					ath12k_info(ab, "CPH2655 calibration probe returned %d\n", ret);
+--- a/drivers/net/wireless/ath/ath12k/wifi7/hw.c
++++ b/drivers/net/wireless/ath/ath12k/wifi7/hw.c
+@@ -585,7 +585,7 @@
+ 
+ 		.idle_ps = false,
+ 		.download_calib = false,
+-		.supports_suspend = false,
++		.supports_suspend = true,
+ 		.tcl_ring_retry = false,
+ 		.reoq_lut_support = false,
+ 		.supports_shadow_regs = true,

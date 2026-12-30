@@ -7,8 +7,12 @@ set -euo pipefail
 pcie=/sys/firmware/devicetree/base/soc@0/pcie@1c00000
 [[ -d $pcie && ! -e $pcie/msi-map && -e $pcie/iommu-map ]]
 base=/opt/oneplus13-wifi
-[[ $(cat "$base/KERNELRELEASE") == "$(uname -r)" ]]
+# Modules for the running kernel: a release's own folder when there is
+# one (probe21 and later), else the package's own (probe20).
+mods=$base; [[ -f $base/$(uname -r)/KERNELRELEASE ]] && mods=$base/$(uname -r)
+[[ $(cat "$mods/KERNELRELEASE") == "$(uname -r)" ]]
 (cd "$base" && sha256sum --quiet -c SHA256SUMS)
+[[ $mods == "$base" ]] || (cd "$mods" && sha256sum --quiet -c SHA256SUMS)
 [[ -x /usr/bin/NetworkManager && -x /usr/bin/iw ]]
 busctl --system list >/dev/null
 state=/var/lib/omarchy-mobile/oneplus13
@@ -32,7 +36,8 @@ for name in ath12k regulatory.db regulatory.db.p7s; do
     fi
 done
 for module in pwrseq-qcom-wcn pci-pwrctrl-pwrseq phy-qcom-qmp-pcie; do
-    [[ -d /sys/module/${module//-/_} ]] || insmod "$base/$module.ko"
+    [[ -d /sys/module/${module//-/_} ]] || insmod "$mods/$module.ko" ||
+        [[ -d /sys/module/${module//-/_} ]]
 done
 for n in {1..50}; do
     [[ -e /sys/bus/pci/devices/0000:01:00.0 ]] && break
@@ -40,13 +45,17 @@ for n in {1..50}; do
 done
 [[ $(cat /sys/bus/pci/devices/0000:01:00.0/vendor) == 0x17cb ]]
 [[ $(cat /sys/bus/pci/devices/0000:01:00.0/device) == 0x110e ]]
+# Bluetooth's start can load rfkill (a dependency) between the check and
+# insmod; a module that appeared meanwhile is fine.
 for module in rfkill libarc4 cfg80211 mac80211 mhi qrtr-mhi; do
-    [[ -d /sys/module/${module//-/_} ]] || insmod "$base/$module.ko"
+    [[ -d /sys/module/${module//-/_} ]] || insmod "$mods/$module.ko" ||
+        [[ -d /sys/module/${module//-/_} ]]
 done
 # Calibration and firmware restart are bounded in the driver. No automatic
-# firmware crash recovery, concurrent AP, monitor mode or suspend is enabled.
-insmod "$base/ath12k.ko" peach_calibration_probe=1 peach_mission_probe=1
-insmod "$base/ath12k_wifi7.ko"
+# in-driver crash recovery, concurrent AP or monitor mode is enabled; a crash
+# while asleep is recovered by reloading these modules (wifi-recover.sh).
+insmod "$mods/ath12k.ko" peach_calibration_probe=1 peach_mission_probe=1
+insmod "$mods/ath12k_wifi7.ko"
 for n in {1..60}; do
     [[ -d /sys/class/net/wlp1s0 ]] && break
     sleep 1
@@ -79,6 +88,21 @@ for n in {1..20}; do
     sleep .5
 done
 nmcli -g GENERAL.TYPE device show wlp1s0 | grep -qx wifi
+# On the network through suspend (WoWLAN): with triggers set, ath12k keeps
+# the firmware associated in suspend instead of powering the chip off, so
+# Wi-Fi is there the moment the phone wakes (rejoining took 10 to 15 s,
+# October 20), and the always-on clock's minute ticks no longer leave and
+# rejoin the network. Waking on a packet does not work (wireless.md), and a
+# WoW suspend aborts at once ("Wakeup pending", the root port's PME
+# interrupt) while the chip or its root port may wake the system, so both
+# wakeups are off (nothing else uses them). Android's push rides mobile data
+# through a sleep instead (adapter/suspend.py).
+for phy in /sys/class/ieee80211/*; do
+    iw phy "${phy##*/}" wowlan enable disconnect || echo "WoWLAN not enabled on ${phy##*/}" >&2
+done
+for dev in /sys/bus/pci/devices/0000:00:00.0 /sys/bus/pci/devices/0000:01:00.0; do
+    [[ -w $dev/power/wakeup ]] && echo disabled >"$dev/power/wakeup"
+done
 rm "$state/wifi-starting"
 sync -f "$state"
 echo 'Native station Wi-Fi ready; NetworkManager owns saved connections.'

@@ -1,11 +1,13 @@
 module OmarchyMobile
 singleton MobileTheme 1.0 MobileTheme.qml
+singleton AppExit 1.0 AppExit.qml
 TouchButton 1.0 TouchButton.qml
 TouchTextField 1.0 TouchTextField.qml
 DetailRow 1.0 DetailRow.qml
 PageHeader 1.0 PageHeader.qml
 AppWindow 1.0 AppWindow.qml
 AppBack 1.0 AppBack.qml
+AppVolumeKeys 1.0 AppVolumeKeys.qml
 GrantPage 1.0 GrantPage.qml
 SettingsRow 1.0 SettingsRow.qml
 AppearancePage 1.0 AppearancePage.qml
@@ -22,6 +24,7 @@ AboutPage 1.0 AboutPage.qml
 BluetoothPage 1.0 BluetoothPage.qml
 DisplayPage 1.0 DisplayPage.qml
 StoragePage 1.0 StoragePage.qml
+DataUsagePage 1.0 DataUsagePage.qml
 AppsPage 1.0 AppsPage.qml
 ActivityPage 1.0 ActivityPage.qml
 KeyboardPage 1.0 KeyboardPage.qml

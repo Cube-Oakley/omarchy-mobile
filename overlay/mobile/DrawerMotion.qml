@@ -11,6 +11,13 @@ Item {
     property double lastMotionTime: 0
     readonly property bool settledOpen: progress > 0.999 && !dragging && !settle.running
     readonly property bool moving: dragging || settle.running
+    // Animating open (after a release, a fling or a tap), or open: the
+    // keyboard can start now, with the drawer, rather than once it has
+    // settled. One binding, so the end of the motion never reads as neither
+    // opening nor settled: the shell's "settledOpen || opening" dipped false
+    // there for an evaluation, and the keyboard hid and came back within a
+    // few frames (owner, October 20).
+    readonly property bool opening: !dragging && (settle.running ? settle.to === 1 : progress > 0.999)
     signal closed()
     function begin() {
         settle.stop(); dragging = true;

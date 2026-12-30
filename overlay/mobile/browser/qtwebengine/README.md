@@ -276,3 +276,19 @@ a minute).
 
 **Installed October 8** (SHA-256 `a5faedc4…`; the 0007 library with the kept
 frame, `41bafa9e…`, is `/root/libQt6WebEngineCore.so.6.11.2.0007-keepframe`).
+
+**0009, October 21: a deferred swap ends on its own after 100 ms.**
+`0009-deferred-swap-timeout.patch` (description in the patch): a web app
+parked while its page drew kept the browser's VizCompositorThread waking at
+120 Hz (X and the test dashboard on the OnePlus 13, about 2.5 % of a core each); now
+0/s once parked. Built with `~/.cache/omarchy-webengine/build-0009.sh`
+(one object and the link, 27 s), stripped in `stage-0009` (SHA-256
+`3cd58b20…`). **Installed on the OnePlus 13 on October 21** in
+`/opt/omarchy-webengine/lib`, the first library there with 0004 and 0007
+(its earlier one, `stage-0008` of October 6, is beside it as
+`libQt6WebEngineCore.so.6.11.2.stage-0008`). Not yet on the Pixel.
+**Taken out again the same evening:** the browser with three restored tabs
+exited at start (exit 139/134) on stage-0009 and on the 0004+0007 build
+alike, and ran on stage-0008, which the OnePlus 13 has again (stage-0009
+beside it as `.stage-0009`). 0004/0007 with several pages is to debug
+before 0009 goes back; parked pages are frozen meanwhile (Browser.qml).

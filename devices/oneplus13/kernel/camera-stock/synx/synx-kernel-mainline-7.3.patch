@@ -1,0 +1,205 @@
+--- a/msm/synx/synx.c
++++ b/msm/synx/synx.c
+@@ -71,8 +71,7 @@
+ 
+ void synx_fence_release(struct dma_fence *fence)
+ {
+-	/* release the memory allocated during create */
+-	kfree(fence->lock);
++	/* release the memory allocated during create (the lock is inline) */
+ 	kfree(fence);
+ 	dprintk(SYNX_MEM, "released backing fence %pK\n", fence);
+ }
+@@ -481,11 +480,11 @@
+ 	/* releasing reference held by signal cb */
+ 	synx_util_put_object(synx_obj);
+ 
+-	spin_lock_irqsave(synx_obj->fence->lock, flags);
++	spin_lock_irqsave(dma_fence_spinlock(synx_obj->fence), flags);
+ 	/* check the status again acquiring lock to avoid errors */
+ 	if (synx_util_get_object_status_locked(synx_obj) !=
+ 		SYNX_STATE_ACTIVE) {
+-		spin_unlock_irqrestore(synx_obj->fence->lock, flags);
++		spin_unlock_irqrestore(dma_fence_spinlock(synx_obj->fence), flags);
+ 		return -SYNX_ALREADY;
+ 	}
+ 
+@@ -498,12 +497,8 @@
+ 	if (status != SYNX_STATE_SIGNALED_SUCCESS)
+ 		dma_fence_set_error(synx_obj->fence, -status);
+ 
+-	rc = dma_fence_signal_locked(synx_obj->fence);
+-	if (rc)
+-		dprintk(SYNX_ERR,
+-			"signaling fence %pK failed=%d\n",
+-			synx_obj->fence, rc);
+-	spin_unlock_irqrestore(synx_obj->fence->lock, flags);
++	dma_fence_signal_locked(synx_obj->fence);
++	spin_unlock_irqrestore(dma_fence_spinlock(synx_obj->fence), flags);
+ 
+ 	return rc;
+ }
+@@ -527,15 +522,15 @@
+ 		}
+ 
+ 		mutex_lock(&synx_child_obj[i]->obj_lock);
+-		spin_lock_irqsave(synx_child_obj[i]->fence->lock, flags);
++		spin_lock_irqsave(dma_fence_spinlock(synx_child_obj[i]->fence), flags);
+ 		if (synx_util_get_object_status_locked(synx_child_obj[i]) != SYNX_STATE_ACTIVE ||
+ 			!synx_util_is_global_object(synx_child_obj[i]))
+ 		{
+-			spin_unlock_irqrestore(synx_child_obj[i]->fence->lock, flags);
++			spin_unlock_irqrestore(dma_fence_spinlock(synx_child_obj[i]->fence), flags);
+ 			mutex_unlock(&synx_child_obj[i]->obj_lock);
+ 			continue;
+ 		}
+-		spin_unlock_irqrestore(synx_child_obj[i]->fence->lock, flags);
++		spin_unlock_irqrestore(dma_fence_spinlock(synx_child_obj[i]->fence), flags);
+ 
+ 		status = synx_global_get_status(synx_child_obj[i]->global_idx);
+ 		rc = synx_native_signal_fence(synx_child_obj[i], status);
+@@ -929,7 +924,7 @@
+ 		if (cur == synx_cb) {
+ 			dprintk(SYNX_VERB, "Deleting timer synx_cb %pK\n", synx_cb);
+ 			synx_cb->status = SYNX_STATE_TIMEOUT;
+-			del_timer(&synx_cb->synx_timer);
++			timer_delete(&synx_cb->synx_timer);
+ 			list_del_init(&synx_cb->node);
+ 			queue_work(synx_dev->wq_cb, &synx_cb->cb_dispatch);
+ 			break;
+@@ -1166,7 +1161,7 @@
+ 			dprintk(SYNX_VERB,
+ 				"Deleting timer synx_cb %p, timeout 0x%llx\n",
+ 				synx_cb, synx_cb->timeout);
+-			del_timer_sync(&synx_cb->synx_timer);
++			timer_delete_sync(&synx_cb->synx_timer);
+ 		}
+ 		switch (ret) {
+ 		case 1:
+--- a/msm/synx/synx_util.c
++++ b/msm/synx/synx_util.c
+@@ -20,7 +20,6 @@
+ 	u64 dma_context)
+ {
+ 	int rc = -SYNX_INVALID;
+-	spinlock_t *fence_lock;
+ 	struct dma_fence *fence;
+ 	struct synx_fence_entry *entry;
+ 
+@@ -63,24 +62,16 @@
+ 		synx_obj->fence = fence;
+ 	} else {
+ 		/*
+-		 * lock and fence memory will be released in fence
+-		 * release function
++		 * fence memory will be released in fence release
++		 * function; the fence's own inline lock protects it
+ 		 */
+-		fence_lock = kzalloc(sizeof(*fence_lock), GFP_KERNEL);
+-		if (IS_ERR_OR_NULL(fence_lock)) {
+-			rc = -SYNX_NOMEM;
+-			goto free;
+-		}
+-
+ 		fence = kzalloc(sizeof(*fence), GFP_KERNEL);
+ 		if (IS_ERR_OR_NULL(fence)) {
+-			kfree(fence_lock);
+ 			rc = -SYNX_NOMEM;
+ 			goto free;
+ 		}
+ 
+-		spin_lock_init(fence_lock);
+-		dma_fence_init(fence, ops, fence_lock, dma_context, 1);
++		dma_fence_init(fence, ops, NULL, dma_context, 1);
+ 
+ 		synx_obj->fence = fence;
+ 		synx_util_activate(synx_obj);
+@@ -237,7 +228,7 @@
+ 		return rc;
+ 
+ 	array = dma_fence_array_create(num_objs, fences,
+-				dma_context, 1, false);
++				dma_context, 1);
+ 	if (IS_ERR_OR_NULL(array))
+ 		return -SYNX_INVALID;
+ 
+@@ -301,11 +292,7 @@
+ 				dma_fence_set_error(array->fences[i],
+ 					-SYNX_STATE_SIGNALED_CANCEL);
+ 
+-				rc = dma_fence_signal(array->fences[i]);
+-				if (rc)
+-					dprintk(SYNX_ERR,
+-						"signaling child fence %pK failed=%d\n",
+-						array->fences[i], rc);
++				dma_fence_signal(array->fences[i]);
+ 			}
+ 		}
+ 	}
+@@ -335,7 +322,7 @@
+ 			dprintk(SYNX_VERB,
+ 				"Deleting timer synx_cb 0x%p, timeout 0x%llx\n",
+ 				synx_cb, synx_cb->timeout);
+-			del_timer_sync(&synx_cb->synx_timer);
++			timer_delete_sync(&synx_cb->synx_timer);
+ 		}
+ 
+ 		synx_cb->status = SYNX_STATE_SIGNALED_CANCEL;
+@@ -386,7 +373,7 @@
+ 	 * on other cores are still active to carry out usual callflow.
+ 	 */
+ 	if (!IS_ERR_OR_NULL(synx_obj->fence)) {
+-		spin_lock_irqsave(synx_obj->fence->lock, flags);
++		spin_lock_irqsave(dma_fence_spinlock(synx_obj->fence), flags);
+ 		if (synx_util_is_merged_object(synx_obj) &&
+ 			synx_util_get_object_status_locked(synx_obj) == SYNX_STATE_ACTIVE)
+ 			rc = synx_util_cleanup_merged_fence(synx_obj, -SYNX_STATE_SIGNALED_CANCEL);
+@@ -397,10 +384,10 @@
+ 				dma_fence_set_error(synx_obj->fence,
+ 					-SYNX_STATE_SIGNALED_CANCEL);
+ 
+-				rc = dma_fence_signal_locked(synx_obj->fence);
++				dma_fence_signal_locked(synx_obj->fence);
+ 			}
+ 		}
+-		spin_unlock_irqrestore(synx_obj->fence->lock, flags);
++		spin_unlock_irqrestore(dma_fence_spinlock(synx_obj->fence), flags);
+ 		if (rc)
+ 			dprintk(SYNX_ERR,
+ 				"signaling fence %pK failed=%d\n",
+@@ -534,7 +521,7 @@
+ 		return -SYNX_INVALID;
+ 
+ 	/* move synx to ACTIVE state and register cb for merged object */
+-	dma_fence_enable_sw_signaling(synx_obj->fence);
++	dma_fence_enable_signaling(synx_obj->fence);
+ 	return 0;
+ }
+ 
+@@ -983,7 +970,7 @@
+ 				synx_obj->fence, g_status);
+ 			synx_native_signal_fence(synx_obj, g_status);
+ 		} else {
+-			spin_lock_irqsave(synx_obj->fence->lock, flags);
++			spin_lock_irqsave(dma_fence_spinlock(synx_obj->fence), flags);
+ 			if (synx_util_get_object_status_locked(synx_obj) ==
+ 				SYNX_STATE_ACTIVE) {
+ 				signal_cb->synx_obj = NULL;
+@@ -997,7 +984,7 @@
+ 				synx_util_put_object(synx_obj);
+ 				synx_global_get_ref(synx_obj->global_idx);
+ 			}
+-			spin_unlock_irqrestore(synx_obj->fence->lock, flags);
++			spin_unlock_irqrestore(dma_fence_spinlock(synx_obj->fence), flags);
+ 		}
+ 	} else if (synx_obj->map_count == 0 && signal_cb &&
+ 		(f_status == SYNX_STATE_ACTIVE)) {
+@@ -1221,7 +1208,7 @@
+ 			dprintk(SYNX_VERB,
+ 				"Deleting timer synx_cb %p, timeout 0x%llx\n",
+ 				synx_cb, synx_cb->timeout);
+-			del_timer_sync(&synx_cb->synx_timer);
++			timer_delete_sync(&synx_cb->synx_timer);
+ 		}
+ 		synx_cb->status = status;
+ 		list_del_init(&synx_cb->node);

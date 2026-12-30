@@ -1,0 +1,34 @@
+From 566c5757631184ce5d1615ca8f2ea714e14a9da5 Mon Sep 17 00:00:00 2001
+From: Loic Poulain <loic.poulain@oss.qualcomm.com>
+Date: Fri, 31 Jul 2026 10:54:35 +0200
+Subject: [PATCH 08/38] media: qcom: camss: Add PM clock definitions for
+ QCM2290
+
+Provide the required CAMSS PM clock descriptors for the QCM2290
+platform. Register the top_ahb, ahb and axi clocks so they can be
+managed automatically through the PM clock framework (they are part
+of the camss-top group).
+
+Reviewed-by: Bryan O'Donoghue <bryan.odonoghue@linaro.org>
+Reviewed-by: Frank Li <Frank.Li@nxp.com>
+Signed-off-by: Loic Poulain <loic.poulain@oss.qualcomm.com>
+Signed-off-by: Bryan O'Donoghue <bod@kernel.org>
+---
+ drivers/media/platform/qcom/camss/camss.c | 1 +
+ 1 file changed, 1 insertion(+)
+
+diff --git a/drivers/media/platform/qcom/camss/camss.c b/drivers/media/platform/qcom/camss/camss.c
+index d1969a7fd..8eed21b9c 100644
+--- a/drivers/media/platform/qcom/camss/camss.c
++++ b/drivers/media/platform/qcom/camss/camss.c
+@@ -5592,6 +5592,7 @@ static const struct camss_resources msm8996_resources = {
+ 
+ static const struct camss_resources qcm2290_resources = {
+ 	.version = CAMSS_2290,
++	.pm_clks = { "top_ahb", "ahb", "axi" },
+ 	.csiphy_res = csiphy_res_2290,
+ 	.csid_res = csid_res_2290,
+ 	.vfe_res = vfe_res_2290,
+-- 
+2.55.0
+

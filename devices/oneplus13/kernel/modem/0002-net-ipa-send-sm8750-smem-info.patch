@@ -1,0 +1,307 @@
+Subject: [PATCH] net: ipa: send the SM8750 modem its SMEM and statistics info
+
+Vendor IPA v5.5 drivers add three optional TLVs to the INIT_DRIVER
+request: the modem's filter/route statistics range (0x23), the size of
+the SMEM item holding the modem's IPA tables (0x24), and a peripheral
+statistics block in that item (0x25).
+
+Without TLV 0x24 the SM8750 modem allocates SMEM item 497 itself, after
+the AP already has, and its firmware asserts:
+
+  ipa_ipfltr.c:1288:IPA Assert: IPA_SMEM_ALLOC_EX(smem_param) ==
+  SMEM_STATUS_SUCCESS failed: ipa_ipfltri_sys_mem_init:shared memory
+  allocation failure of size 55296
+
+Send 0x23 and 0x24 for platforms whose data asks for it (SM8750: FnR
+counters 128-195, SMEM size 0xd800).  0x25 is behind a bring-up module
+parameter (per_stats), since the vendor driver initializes a stats
+header in the block first.
+
+Vendor source: dataipa ipa_v3/ipa_qmi_service.c and
+ipa_qmi_service_v01.c (OnePlus 13 kernel release).
+---
+--- a/drivers/net/ipa/ipa.h
++++ b/drivers/net/ipa/ipa.h
+@@ -105,6 +105,10 @@
+ 
+ 	unsigned long smem_iova;
+ 	size_t smem_size;
++	u32 qmi_smem_size;
++	phys_addr_t smem_phys;
++	u8 fnr_modem_first;
++	u8 fnr_modem_count;
+ 
+ 	dma_addr_t zero_addr;
+ 	void *zero_virt;
+--- a/drivers/net/ipa/ipa_data.h
++++ b/drivers/net/ipa/ipa_data.h
+@@ -193,6 +193,14 @@
+ 	u32 imem_size; /* DEPRECATED */
+ 
+ 	u32 smem_size;
++
++	/* Sent to the modem in its INIT_DRIVER request, as vendor drivers do
++	 * (SM8750): the SMEM item size, and the modem's range of filter and
++	 * route statistics counters (in IPA_MEM_STATS_FILTER_ROUTE).
++	 */
++	bool qmi_smem_info;
++	u8 fnr_modem_first;
++	u8 fnr_modem_count;
+ };
+ 
+ /**
+--- a/drivers/net/ipa/ipa_mem.c
++++ b/drivers/net/ipa/ipa_mem.c
+@@ -577,6 +577,7 @@
+ 
+ 	/* Align the address down and the size up to a page boundary */
+ 	addr = qcom_smem_virt_to_phys(virt);
++	ipa->smem_phys = addr;
+ 	phys = addr & PAGE_MASK;
+ 	size = PAGE_ALIGN(size + addr - phys);
+ 	iova = phys;	/* We just want a direct mapping */
+@@ -686,6 +687,11 @@
+ 	if (ret)
+ 		goto err_imem_exit;
+ 
++	if (mem_data->qmi_smem_info)
++		ipa->qmi_smem_size = mem_data->smem_size;
++	ipa->fnr_modem_first = mem_data->fnr_modem_first;
++	ipa->fnr_modem_count = mem_data->fnr_modem_count;
++
+ 	return 0;
+ 
+ err_imem_exit:
+--- a/drivers/net/ipa/ipa_qmi.c
++++ b/drivers/net/ipa/ipa_qmi.c
+@@ -4,7 +4,9 @@
+  * Copyright (C) 2018-2024 Linaro Ltd.
+  */
+ 
++#include <linux/module.h>
+ #include <linux/qrtr.h>
++#include <linux/sizes.h>
+ #include <linux/string.h>
+ #include <linux/types.h>
+ 
+@@ -269,6 +271,11 @@
+ 	{ },
+ };
+ 
++/* Bring-up: also describe the peripheral statistics block (TLV 0x25) */
++static bool per_stats;
++module_param(per_stats, bool, 0444);
++MODULE_PARM_DESC(per_stats, "Send the modem the SMEM peripheral statistics block");
++
+ /* Return a pointer to an init modem driver request structure, which contains
+  * configuration parameters for the modem.  The modem may be started multiple
+  * times, but generally these parameters don't change so we can reuse the
+@@ -394,6 +401,26 @@
+ 		}
+ 	}
+ 
++	/* As vendor drivers send them (offsets as they compute them) */
++	mem = ipa_mem_find(ipa, IPA_MEM_STATS_FILTER_ROUTE);
++	if (ipa->fnr_modem_count && mem && mem->size) {
++		req.hw_filter_stats_info_valid = 1;
++		req.hw_filter_stats_info.start = mem->offset;
++		req.hw_filter_stats_info.size = ipa->fnr_modem_count * 16;
++		req.hw_filter_stats_info.start_index = ipa->fnr_modem_first;
++		req.hw_filter_stats_info.end_index =
++			ipa->fnr_modem_first + ipa->fnr_modem_count - 1;
++	}
++	if (ipa->qmi_smem_size) {
++		req.smem_info_valid = 1;
++		req.smem_info.size = ipa->qmi_smem_size;
++		if (per_stats && ipa->smem_phys) {
++			req.per_stats_smem_info_valid = 1;
++			req.per_stats_smem_info.start = ipa->smem_phys;
++			req.per_stats_smem_info.size = SZ_2K;
++		}
++	}
++
+ 	return &req;
+ }
+ 
+--- a/drivers/net/ipa/ipa_qmi_msg.h
++++ b/drivers/net/ipa/ipa_qmi_msg.h
+@@ -27,7 +27,7 @@
+  */
+ #define IPA_QMI_INDICATION_REGISTER_REQ_SZ	20	/* -> server handle */
+ #define IPA_QMI_INDICATION_REGISTER_RSP_SZ	7	/* <- server handle */
+-#define IPA_QMI_INIT_DRIVER_REQ_SZ		162	/* client handle -> */
++#define IPA_QMI_INIT_DRIVER_REQ_SZ		197	/* client handle -> */
+ #define IPA_QMI_INIT_DRIVER_RSP_SZ		25	/* client handle <- */
+ #define IPA_QMI_INIT_COMPLETE_IND_SZ		7	/* <- server handle */
+ #define IPA_QMI_DRIVER_INIT_COMPLETE_REQ_SZ	4	/* -> server handle */
+@@ -119,6 +119,16 @@
+ 	u32 size;
+ };
+ 
++/* The modem's filter and route statistics counters: a byte offset and
++ * size in IPA memory, and the first and last counter index.
++ */
++struct ipa_filter_stats_info {
++	u32 start;
++	u32 size;
++	u8 start_index;
++	u8 end_index;
++};
++
+ /* The message for the IPA_QMI_INIT_DRIVER request contains information
+  * from the AP that affects modem initialization.
+  */
+@@ -216,6 +226,17 @@
+ 	u32			hw_stats_drop_base_addr;
+ 	u8			hw_stats_drop_size_valid;
+ 	u32			hw_stats_drop_size;
++
++	/* Vendor IPA v5.5 drivers also send the modem's filter and route
++	 * statistics range, the size of the SMEM item for its tables, and a
++	 * peripheral statistics block (the item's first 2 KB).
++	 */
++	u8			hw_filter_stats_info_valid;
++	struct ipa_filter_stats_info hw_filter_stats_info;
++	u8			smem_info_valid;
++	struct ipa_mem_range	smem_info;
++	u8			per_stats_smem_info_valid;
++	struct ipa_mem_range	per_stats_smem_info;
+ };
+ 
+ /* The response to a IPA_QMI_INIT_DRIVER request begins with a standard
+@@ -256,6 +277,7 @@
+ extern const struct qmi_elem_info ipa_mem_bounds_ei[];
+ extern const struct qmi_elem_info ipa_mem_array_ei[];
+ extern const struct qmi_elem_info ipa_mem_range_ei[];
++extern const struct qmi_elem_info ipa_filter_stats_info_ei[];
+ extern const struct qmi_elem_info ipa_init_modem_driver_req_ei[];
+ extern const struct qmi_elem_info ipa_init_modem_driver_rsp_ei[];
+ 
+--- a/drivers/net/ipa/ipa_qmi_msg.c
++++ b/drivers/net/ipa/ipa_qmi_msg.c
+@@ -229,6 +229,43 @@
+ 	},
+ };
+ 
++/* QMI message structure definition for struct ipa_filter_stats_info */
++const struct qmi_elem_info ipa_filter_stats_info_ei[] = {
++	{
++		.data_type	= QMI_UNSIGNED_4_BYTE,
++		.elem_len	= 1,
++		.elem_size	=
++			sizeof_field(struct ipa_filter_stats_info, start),
++		.offset		= offsetof(struct ipa_filter_stats_info, start),
++	},
++	{
++		.data_type	= QMI_UNSIGNED_4_BYTE,
++		.elem_len	= 1,
++		.elem_size	=
++			sizeof_field(struct ipa_filter_stats_info, size),
++		.offset		= offsetof(struct ipa_filter_stats_info, size),
++	},
++	{
++		.data_type	= QMI_UNSIGNED_1_BYTE,
++		.elem_len	= 1,
++		.elem_size	=
++			sizeof_field(struct ipa_filter_stats_info, start_index),
++		.offset		= offsetof(struct ipa_filter_stats_info,
++					   start_index),
++	},
++	{
++		.data_type	= QMI_UNSIGNED_1_BYTE,
++		.elem_len	= 1,
++		.elem_size	=
++			sizeof_field(struct ipa_filter_stats_info, end_index),
++		.offset		= offsetof(struct ipa_filter_stats_info,
++					   end_index),
++	},
++	{
++		.data_type	= QMI_EOTI,
++	},
++};
++
+ /* QMI message structure definition for struct ipa_mem_range */
+ const struct qmi_elem_info ipa_mem_range_ei[] = {
+ 	{
+@@ -641,6 +678,69 @@
+ 					   hw_stats_drop_size),
+ 	},
+ 	{
++		.data_type	= QMI_OPT_FLAG,
++		.elem_len	= 1,
++		.elem_size	=
++			sizeof_field(struct ipa_init_modem_driver_req,
++				     hw_filter_stats_info_valid),
++		.tlv_type	= 0x23,
++		.offset		= offsetof(struct ipa_init_modem_driver_req,
++					   hw_filter_stats_info_valid),
++	},
++	{
++		.data_type	= QMI_STRUCT,
++		.elem_len	= 1,
++		.elem_size	=
++			sizeof_field(struct ipa_init_modem_driver_req,
++				     hw_filter_stats_info),
++		.tlv_type	= 0x23,
++		.offset		= offsetof(struct ipa_init_modem_driver_req,
++					   hw_filter_stats_info),
++		.ei_array	= ipa_filter_stats_info_ei,
++	},
++	{
++		.data_type	= QMI_OPT_FLAG,
++		.elem_len	= 1,
++		.elem_size	=
++			sizeof_field(struct ipa_init_modem_driver_req,
++				     smem_info_valid),
++		.tlv_type	= 0x24,
++		.offset		= offsetof(struct ipa_init_modem_driver_req,
++					   smem_info_valid),
++	},
++	{
++		.data_type	= QMI_STRUCT,
++		.elem_len	= 1,
++		.elem_size	=
++			sizeof_field(struct ipa_init_modem_driver_req,
++				     smem_info),
++		.tlv_type	= 0x24,
++		.offset		= offsetof(struct ipa_init_modem_driver_req,
++					   smem_info),
++		.ei_array	= ipa_mem_range_ei,
++	},
++	{
++		.data_type	= QMI_OPT_FLAG,
++		.elem_len	= 1,
++		.elem_size	=
++			sizeof_field(struct ipa_init_modem_driver_req,
++				     per_stats_smem_info_valid),
++		.tlv_type	= 0x25,
++		.offset		= offsetof(struct ipa_init_modem_driver_req,
++					   per_stats_smem_info_valid),
++	},
++	{
++		.data_type	= QMI_STRUCT,
++		.elem_len	= 1,
++		.elem_size	=
++			sizeof_field(struct ipa_init_modem_driver_req,
++				     per_stats_smem_info),
++		.tlv_type	= 0x25,
++		.offset		= offsetof(struct ipa_init_modem_driver_req,
++					   per_stats_smem_info),
++		.ei_array	= ipa_mem_range_ei,
++	},
++	{
+ 		.data_type	= QMI_EOTI,
+ 	},
+ };
+--- a/drivers/net/ipa/data/ipa_data-v5.5.c
++++ b/drivers/net/ipa/data/ipa_data-v5.5.c
+@@ -788,6 +788,9 @@
+ 	.imem_addr	= 0x14683000,
+ 	.imem_size	= 0x00002000,
+ 	.smem_size	= 0x0000d800,
++	.qmi_smem_info	= true,
++	.fnr_modem_first = 128,
++	.fnr_modem_count = 68,
+ };
+ 
+ /* Configuration data for the SM8750 SoC (IPA v5.5) */

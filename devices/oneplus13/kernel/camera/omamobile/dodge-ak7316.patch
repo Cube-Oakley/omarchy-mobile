@@ -1,0 +1,101 @@
+Subject: [PATCH] media: i2c: initialize the AK7316 on both activation paths
+
+Adapt sensors/0005 to mrlund/linux-omamobile at dodge-v4-20261220.
+The AK7316 on the OnePlus 13 main and telephoto cameras needs the
+standby PID write before entering active mode. Do that on resume and
+also on a deferred activation in the first focus command. Keep the
+existing retry and delayed power-up behavior for the other lenses.
+
+Register sequence from OPPO's MT6989 driver (vendor/oplus/kernel/
+camera/lens/vcm/v4l2/ak7316, GPL-2.0).
+
+---
+--- a/drivers/media/i2c/ak7375.c
++++ b/drivers/media/i2c/ak7375.c
+@@ -36,6 +36,9 @@
+ 	 * I2C messages.
+ 	 */
+ 	u16 power_delay_us;
++	/* Optional standby register written before each activation. */
++	u8 reg_init;
++	u8 val_init;
+ };
+ 
+ static const struct ak73xx_chipdef ak7345_cdef = {
+@@ -65,6 +68,23 @@
+ 	.power_delay_us	= 10000,
+ };
+ 
++static const struct ak73xx_chipdef ak7316_cdef = {
++	.reg_position	= 0x0,
++	.reg_cont	= 0x2,
++	.shift_pos	= 6,	/* 10 bits position values, need to << 6 */
++	.mode_active	= 0x0,
++	.mode_standby	= 0x40,
++	.has_standby	= true,
++	.focus_pos_max	= 1023,
++	.focus_steps	= 1,
++	.ctrl_steps	= 16,
++	.ctrl_delay_us	= 1000,
++	.power_delay_us	= 7000,
++	/* The PID setting OPPO's driver writes before every activation */
++	.reg_init	= 0x16,
++	.val_init	= 0x20,
++};
++
+ /* about 250 ms in all: a camera PMIC's first enable after probe is slow */
+ #define AK7375_RESUME_TRIES	12
+ #define AK7375_RESUME_RETRY_US	20000
+@@ -119,6 +139,24 @@
+ 	return 0;
+ }
+ 
++static int ak7375_activate(struct ak7375_device *vcm)
++{
++	const struct ak73xx_chipdef *cdef = vcm->cdef;
++	int ret;
++
++	if (cdef->reg_init) {
++		ret = ak7375_i2c_write(vcm, cdef->reg_cont, cdef->mode_standby, 1);
++		if (ret)
++			return ret;
++		usleep_range(3000, 3500);
++		ret = ak7375_i2c_write(vcm, cdef->reg_init, cdef->val_init, 1);
++		if (ret)
++			return ret;
++	}
++
++	return ak7375_i2c_write(vcm, cdef->reg_cont, cdef->mode_active, 1);
++}
++
+ static int ak7375_set_ctrl(struct v4l2_ctrl *ctrl)
+ {
+ 	struct ak7375_device *dev_vcm = to_ak7375_vcm(ctrl);
+@@ -127,8 +165,7 @@
+ 
+ 	if (ctrl->id == V4L2_CID_FOCUS_ABSOLUTE && dev_vcm->active &&
+ 	    !dev_vcm->ready) {
+-		ret = ak7375_i2c_write(dev_vcm, cdef->reg_cont,
+-				       cdef->mode_active, 1);
++		ret = ak7375_activate(dev_vcm);
+ 		if (ret)
+ 			return ret;
+ 		dev_vcm->ready = true;
+@@ -336,8 +373,7 @@
+ 			usleep_range(AK7375_RESUME_RETRY_US, AK7375_RESUME_RETRY_US + 500);
+ 		else
+ 			usleep_range(cdef->power_delay_us, cdef->power_delay_us + 500);
+-		ret = ak7375_i2c_write(ak7375_dev, cdef->reg_cont,
+-				       cdef->mode_active, 1);
++		ret = ak7375_activate(ak7375_dev);
+ 		if (!ret)
+ 			break;
+ 	}
+@@ -367,6 +403,7 @@
+ }
+ 
+ static const struct of_device_id ak7375_of_table[] = {
++	{ .compatible = "asahi-kasei,ak7316", .data = &ak7316_cdef, },
+ 	{ .compatible = "asahi-kasei,ak7345", .data = &ak7345_cdef, },
+ 	{ .compatible = "asahi-kasei,ak7375", .data = &ak7375_cdef, },
+ 	{ /* sentinel */ }

@@ -1,0 +1,93 @@
+Subject: [PATCH] iommu/arm-smmu: unprepare the clocks on runtime suspend
+
+[omarchy] Runtime PM only enabled and disabled the SMMU's clocks; they
+stayed prepared from probe until system suspend. A prepared clock keeps
+its clock controller runtime-active, so on SM8750 the GPU SMMU's
+gpu_cc_hlos1_vote_gpu_smmu_clk kept the GPU clock controller awake and
+its MX and CX votes up whenever the system was awake, GPU idle or not.
+Prepare and unprepare along with enable and disable, and let system
+sleep use the same callbacks.
+
+---
+--- a/drivers/iommu/arm/arm-smmu/arm-smmu.c
++++ b/drivers/iommu/arm/arm-smmu/arm-smmu.c
+@@ -2269,9 +2269,7 @@
+ 	if (pm_runtime_enabled(smmu->dev))
+ 		pm_runtime_force_suspend(smmu->dev);
+ 	else
+-		clk_bulk_disable(smmu->num_clks, smmu->clks);
+-
+-	clk_bulk_unprepare(smmu->num_clks, smmu->clks);
++		clk_bulk_disable_unprepare(smmu->num_clks, smmu->clks);
+ }
+ 
+ static void arm_smmu_device_remove(struct platform_device *pdev)
+@@ -2284,12 +2282,17 @@
+ 	arm_smmu_device_shutdown(pdev);
+ }
+ 
++/*
++ * Runtime PM prepares and unprepares the clocks too: a clock left prepared
++ * keeps its controller runtime-active (and its rail votes up) while the
++ * SMMU sleeps, as the GPU clock controller's SMMU clock did on SM8750.
++ */
+ static int __maybe_unused arm_smmu_runtime_resume(struct device *dev)
+ {
+ 	struct arm_smmu_device *smmu = dev_get_drvdata(dev);
+ 	int ret;
+ 
+-	ret = clk_bulk_enable(smmu->num_clks, smmu->clks);
++	ret = clk_bulk_prepare_enable(smmu->num_clks, smmu->clks);
+ 	if (ret)
+ 		return ret;
+ 
+@@ -2302,45 +2305,25 @@
+ {
+ 	struct arm_smmu_device *smmu = dev_get_drvdata(dev);
+ 
+-	clk_bulk_disable(smmu->num_clks, smmu->clks);
++	clk_bulk_disable_unprepare(smmu->num_clks, smmu->clks);
+ 
+ 	return 0;
+ }
+ 
+ static int __maybe_unused arm_smmu_pm_resume(struct device *dev)
+ {
+-	int ret;
+-	struct arm_smmu_device *smmu = dev_get_drvdata(dev);
+-
+-	ret = clk_bulk_prepare(smmu->num_clks, smmu->clks);
+-	if (ret)
+-		return ret;
+-
+ 	if (pm_runtime_suspended(dev))
+ 		return 0;
+ 
+-	ret = arm_smmu_runtime_resume(dev);
+-	if (ret)
+-		clk_bulk_unprepare(smmu->num_clks, smmu->clks);
+-
+-	return ret;
++	return arm_smmu_runtime_resume(dev);
+ }
+ 
+ static int __maybe_unused arm_smmu_pm_suspend(struct device *dev)
+ {
+-	int ret = 0;
+-	struct arm_smmu_device *smmu = dev_get_drvdata(dev);
+-
+ 	if (pm_runtime_suspended(dev))
+-		goto clk_unprepare;
+-
+-	ret = arm_smmu_runtime_suspend(dev);
+-	if (ret)
+-		return ret;
++		return 0;
+ 
+-clk_unprepare:
+-	clk_bulk_unprepare(smmu->num_clks, smmu->clks);
+-	return ret;
++	return arm_smmu_runtime_suspend(dev);
+ }
+ 
+ static const struct dev_pm_ops arm_smmu_pm_ops = {

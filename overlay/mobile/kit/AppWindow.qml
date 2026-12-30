@@ -22,8 +22,8 @@ FloatingWindow {
     implicitWidth: 480
     implicitHeight: 840
     color: MobileTheme.background
-    onClosed: Qt.quit()
-    onBackingWindowVisibleChanged: if (!backingWindowVisible) Qt.quit()
+    onClosed: AppExit.quit()
+    onBackingWindowVisibleChanged: if (!backingWindowVisible) AppExit.quit()
     ColumnLayout {
         anchors.fill: parent
         anchors.margins: win.pageMargin

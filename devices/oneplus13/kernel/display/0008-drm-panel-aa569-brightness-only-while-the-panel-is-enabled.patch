@@ -1,0 +1,82 @@
+Subject: [PATCH] drm/panel: aa569: brightness only while the panel is enabled
+
+[omarchy] The backlight wrote DCS 0x51 whenever the always-on mode was off,
+also as the display turned off: a brightness write after drm_panel_disable()
+(the DSI host stopping, or stopped) timed out ("dsi_cmds2buf_tx: cmd dma tx
+failed, type=0x39, data0=0x51, ret=-110") and left the PHY's PLL and the
+pixel clock on ("Turning OFF PHY while PLL is on", "disp_cc_mdss_pclk0_clk
+status stuck at 'on'", a WARNING from clk_branch_toggle). Seen with the
+screen turned off a moment after it lit (the function soak, October 16).
+The panel now tracks .enable/.disable and writes brightness only between
+them; drm_panel_disable() writes the off level before .disable and
+drm_panel_enable() the current level after .enable.
+
+---
+--- a/drivers/gpu/drm/panel/panel-oneplus-aa569.c
++++ b/drivers/gpu/drm/panel/panel-oneplus-aa569.c
+@@ -41,9 +41,11 @@
+ 	struct gpio_desc *reset_gpio;
+ 	struct regulator *vddio, *ic, *vci;
+ 	bool powered;
+-	/* Under lock: lit between prepare and unprepare; always-on level. */
++	/* Under lock: lit between prepare and unprepare; enabled between
++	 * enable and disable (the DSI host running); always-on level. */
+ 	struct mutex lock;
+ 	bool lit;
++	bool enabled;
+ 	int ambient;
+ 	/* Full refresh for a moment after a brightness change (see below). */
+ 	bool fps_boosted;
+@@ -174,6 +176,34 @@
+ 	return 0;
+ }
+ 
++/*
++ * Brightness goes to the panel only while it is enabled: a write as the
++ * display turned off (the host stopping, or stopped) timed out and left the
++ * DSI PHY's PLL and pixel clock on ("Turning OFF PHY while PLL is on",
++ * "disp_cc_mdss_pclk0_clk status stuck at 'on'"). drm_panel_disable() writes
++ * the backlight's off level before .disable; drm_panel_enable() writes the
++ * level after .enable.
++ */
++static int aa569_enable(struct drm_panel *panel)
++{
++	struct aa569 *ctx = to_aa569(panel);
++
++	mutex_lock(&ctx->lock);
++	ctx->enabled = true;
++	mutex_unlock(&ctx->lock);
++	return 0;
++}
++
++static int aa569_disable(struct drm_panel *panel)
++{
++	struct aa569 *ctx = to_aa569(panel);
++
++	mutex_lock(&ctx->lock);
++	ctx->enabled = false;
++	mutex_unlock(&ctx->lock);
++	return 0;
++}
++
+ static int aa569_unprepare(struct drm_panel *panel)
+ {
+ 	struct aa569 *ctx = to_aa569(panel);
+@@ -224,6 +254,8 @@
+ 
+ static const struct drm_panel_funcs aa569_panel_funcs = {
+ 	.prepare = aa569_prepare,
++	.enable = aa569_enable,
++	.disable = aa569_disable,
+ 	.unprepare = aa569_unprepare,
+ 	.get_modes = aa569_get_modes,
+ };
+@@ -254,7 +286,7 @@
+ 	int ret = 0;
+ 
+ 	mutex_lock(&ctx->lock);
+-	if (!ctx->ambient) {
++	if (ctx->enabled && !ctx->ambient) {
+ 		if (ctx->lit && min_fps < 60) {
+ 			if (!ctx->fps_boosted && !aa569_set_min_fps(ctx, 120))
+ 				ctx->fps_boosted = true;

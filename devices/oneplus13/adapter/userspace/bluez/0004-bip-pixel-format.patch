@@ -1,0 +1,23 @@
+Cover art properties: pixel sizes as WIDTH*HEIGHT (Omarchy Mobile)
+
+BIP writes an image's pixel size as "200*200". f564a39's image-properties
+said "200x200"; the car (October 21) read the properties, then
+disconnected without fetching the image.
+
+--- a/obexd/plugins/bip-avrcp.c
++++ b/obexd/plugins/bip-avrcp.c
+@@ -395,10 +395,13 @@
+ 		return NULL;
+ 	}
+ 
++	/* BIP writes pixel sizes as WIDTH*HEIGHT; a car reading "200x200"
++	 * took the properties for broken and fetched no image (Omarchy
++	 * Mobile). */
+ 	props = g_string_new("<image-properties version=\"1.0\" handle=\"");
+ 	g_string_append_printf(props, "%s\">\n", name);
+ 	g_string_append_printf(props,
+-		"<native encoding=\"JPEG\" pixel=\"%ux%u\" size=\"%zu\"/>\n",
++		"<native encoding=\"JPEG\" pixel=\"%u*%u\" size=\"%zu\"/>\n",
+ 		width, height, obj->size);
+ 	g_string_append(props, "</image-properties>\n");
+ 

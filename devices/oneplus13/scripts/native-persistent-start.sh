@@ -37,11 +37,16 @@ echo 'Verified native root mounted; beginning hardware startup'
 sh /bin/set-probe-cpu-policy
 insmod /oneplus13-tcm.ko input_enabled=1
 insmod /dispcc-sm8750.ko
-insmod /oneplus13-display-probe.ko
-insmod /drm_dma_helper.ko
 insmod /backlight.ko
-# panel=1: DSI brightness (backlight class) and panel sleep while the screen is off.
-insmod /oneplus13-scanout.ko enable=1 early_flip=1 panel=1
+# The bootloader-retained scanout, unless the image runs mainline's display
+# (msm DPU and DSI, kernel/sm8750-oneplus13-dpu.dts; its panel driver loads
+# from the native root's module tree).
+if grep -q oneplus13-display-probe /sys/firmware/devicetree/base/soc@0/display-subsystem@ae00000/compatible; then
+    insmod /oneplus13-display-probe.ko
+    insmod /drm_dma_helper.ko
+    # panel=1: DSI brightness (backlight class) and panel sleep while the screen is off.
+    insmod /oneplus13-scanout.ko enable=1 early_flip=1 panel=1
+fi
 mkdir -p /dev/shm /sys/kernel/debug
 mount -t tmpfs -o mode=1777 tmpfs /dev/shm
 mount -t debugfs debugfs /sys/kernel/debug

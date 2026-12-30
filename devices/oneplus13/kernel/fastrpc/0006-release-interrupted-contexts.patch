@@ -1,0 +1,38 @@
+Subject: [PATCH] misc: fastrpc: release interrupted caller references on last close
+
+Completed interrupted calls retain a caller reference and a user reference.
+The user destructor cannot break that cycle because it never runs. Drain the
+pending caller references at last close; outstanding DSP references still
+protect buffers until their completion worker runs.
+
+--- a/drivers/misc/fastrpc.c
++++ b/drivers/misc/fastrpc.c
+@@ -1842,10 +1842,28 @@
+ {
+ 	struct fastrpc_user *fl = (struct fastrpc_user *)file->private_data;
+ 	struct fastrpc_channel_ctx *cctx = fl->cctx;
++	struct fastrpc_invoke_ctx *ctx, *next;
++	LIST_HEAD(pending);
+ 	unsigned long flags;
+ 
+ 	if (fl->sctx)
+ 		fastrpc_release_current_dsp_process(fl);
++
++	/*
++	 * Last close means no syscall can resume an interrupted invocation.
++	 * Drop each pending call's caller reference while the file still owns
++	 * fl. An outstanding DSP response retains its separate context
++	 * reference, so its DMA buffers remain alive until completion.
++	 * Otherwise context -> user -> pending context forms a reference cycle
++	 * and completed interrupted calls retain the entire process forever.
++	 */
++	spin_lock(&fl->lock);
++	list_splice_init(&fl->pending, &pending);
++	spin_unlock(&fl->lock);
++	list_for_each_entry_safe(ctx, next, &pending, node) {
++		list_del_init(&ctx->node);
++		fastrpc_context_put(ctx);
++	}
+ 
+ 	spin_lock_irqsave(&cctx->lock, flags);
+ 	list_del(&fl->user);

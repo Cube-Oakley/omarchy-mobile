@@ -1,0 +1,11 @@
+// omalauncher's example app from its widgets/README.md (MIT, Copyright (c) 2026 Simon Schubert and contributors).
+app "photos" {
+  meta { owl: 8 }
+  edge: true
+  Column {
+    scroll: true
+    padding: [12, 0]
+    for p in range(40) { Text { text: "photo ${p}" } }
+    Spacer { height: screenInset }   // the last row scrolls up clear of the bar
+  }
+}

@@ -1,0 +1,69 @@
+Subject: [PATCH] media: i2c: lyt808: run from the 19.2 MHz crystal clock
+
+[omarchy] As for the LYT-600 (0011): the 24 MHz camera clock from the BIST
+MCLK PLL runs about 5% fast and disturbs the readout. At high gain the main
+camera showed about 28 single rows a frame some 6 levels dark, about 290
+rows apart and drifting. From the 19.2 MHz crystal, as stock clocks it,
+there are none at the same exposure time and gain. OPPO's PLL is kept (the
+line timing follows INCK at its ratios), EXCK_FREQ says 19.2 MHz and the
+pixel rates are 0.8x; 4096x3072 runs at 24 fps. Applies after 0003 and 0007.
+
+---
+--- a/drivers/media/i2c/lyt808.c
++++ b/drivers/media/i2c/lyt808.c
+@@ -1,8 +1,9 @@
+ // SPDX-License-Identifier: GPL-2.0
+ /*
+  * Sony LYT-808 sensor driver (50 MP quad Bayer, chip ID 0x9186) on three
+- * C-PHY trios at 2058 Msps from a 24 MHz INCK: 2x2 binned 4096x3072 and
+- * 4x4 binned 2048x1536 RAW10, both at 30 fps.
++ * C-PHY trios from the 19.2 MHz crystal clock (as stock): 2x2 binned
++ * 4096x3072 and 4x4 binned 2048x1536 RAW10, at 0.8x the rates of OPPO's
++ * 24 MHz tables (24 fps).
+  *
+  * Register tables from OPPO's MT6989 kernel modules (nvwamain_mipi_raw,
+  * GPL-2.0): its init, capture and custom14 modes. The driver structure
+@@ -56,13 +57,19 @@
+ 
+ #define LYT808_REG_TEST_PATTERN		CCI_REG16(0x0600)
+ 
+-#define LYT808_XVCLK_RATE		24000000
++#define LYT808_XVCLK_RATE		19200000
+ #define LYT808_DATA_TRIOS		3
+-/* Pixel array clocks (VT PLL): 24 MHz / 4 * 366 and * 268 */
+-#define LYT808_PIXEL_RATE_FULL		2196000000LL
+-#define LYT808_PIXEL_RATE_BINNED	1608000000LL
++/*
++ * Pixel array clocks: OPPO's VT PLL ratios (/4 * 366 and * 268) at 19.2 MHz;
++ * the line timing follows INCK at those ratios, as on the LYT-600.
++ */
++#define LYT808_PIXEL_RATE_FULL		1756800000LL
++#define LYT808_PIXEL_RATE_BINNED	1286400000LL
+ 
+-/* C-PHY symbol rates (OP PLL: 24 MHz / 4 * 343, 24 MHz / 4 * 490 / 2) */
++/*
++ * C-PHY symbol rates (OP PLL: 24 MHz / 4 * 343, 24 MHz / 4 * 490 / 2) as the
++ * DT lists them; at 19.2 MHz the trios run at 0.8x, which the PHY accepts.
++ */
+ static const s64 lyt808_link_freqs[] = {
+ 	2058000000LL,
+ 	1470000000LL,
+@@ -91,10 +98,15 @@
+ 	u32 num_regs;
+ };
+ 
+-/* nvwamain_init_setting: OPPO's MT6989 kernel modules (GPL-2.0), 24 MHz INCK */
++/*
++ * nvwamain_init_setting: OPPO's MT6989 kernel modules (GPL-2.0), with
++ * EXCK_FREQ for a 19.2 MHz INCK: the board's 24 MHz camera clock (BIST MCLK
++ * PLL) runs about 5% fast and disturbs the readout (dark or clipped rows at
++ * high gain); stock clocks the sensor from the crystal.
++ */
+ static const struct cci_reg_sequence lyt808_init_regs[] = {
+-	{ CCI_REG8(0x0136), 0x18 },
+-	{ CCI_REG8(0x0137), 0x00 },
++	{ CCI_REG8(0x0136), 0x13 },
++	{ CCI_REG8(0x0137), 0x33 },
+ 	{ CCI_REG8(0xf800), 0x19 },
+ 	{ CCI_REG8(0xf801), 0x19 },
+ 	{ CCI_REG8(0xf802), 0x92 },

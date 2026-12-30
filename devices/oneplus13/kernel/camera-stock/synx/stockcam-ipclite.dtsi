@@ -1,0 +1,71 @@
+// SPDX-License-Identifier: BSD-3-Clause
+/*
+ * IPCLite, the shared memory synx's global fences live in, as stock's tree
+ * has it: global_sync_mem with TCSR mutex 11 for IPCLite and 10 for synx's
+ * table, and the compute IPCC (0x443000) for the doorbells between the APSS,
+ * the CDSP, EVA (cvp) and the camera ICP (cam). The EVA and ICP firmwares
+ * map the same memory and mutexes (msm-eva's ipclite_mappings and
+ * hwmutex_mappings; the ICP's global_sync and synx_hwmutex regions) and
+ * refuse to run sessions until the APSS has set the memory up.
+ */
+#include <dt-bindings/interrupt-controller/arm-gic.h>
+#include <dt-bindings/interrupt-controller/irq.h>
+
+&soc {
+	ipcc_compute_l0: mailbox@443000 {
+		compatible = "qcom,sm8750-ipcc", "qcom,ipcc";
+		reg = <0x0 0x00443000 0x0 0x1000>;
+		interrupts = <GIC_SPI 230 IRQ_TYPE_LEVEL_HIGH>;
+		interrupt-controller;
+		#interrupt-cells = <3>;
+		#mbox-cells = <2>;
+	};
+};
+
+/*
+ * One host's six signals: message, memory init, version, test, SSR, debug.
+ * The APSS's memory-init signal goes to client 0xf000, IPCC's broadcast.
+ */
+#define IPCLITE_SIGNAL(_n, _client)						\
+	ipclite_signal_##_n {							\
+		index = <_n>;							\
+		interrupts-extended = <&ipcc_compute_l0 _client _n IRQ_TYPE_EDGE_RISING>; \
+		mboxes = <&ipcc_compute_l0 _client _n>;				\
+	}
+#define IPCLITE_HOST(_name, _host, _client)					\
+	_name {									\
+		label = #_name;							\
+		qcom,remote-pid = <_host>;					\
+		IPCLITE_SIGNAL(0, _client);					\
+		IPCLITE_SIGNAL(1, _client);					\
+		IPCLITE_SIGNAL(2, _client);					\
+		IPCLITE_SIGNAL(3, _client);					\
+		IPCLITE_SIGNAL(4, _client);					\
+		IPCLITE_SIGNAL(5, _client);					\
+	}
+
+/ {
+	ipclite {
+		compatible = "qcom,ipclite";
+		memory-region = <&global_sync_mem>;
+		hwlocks = <&tcsr_mutex 11>;
+		major_version = <1>;
+		minor_version = <0>;
+		feature_mask_low = <0x3>;
+		feature_mask_high = <0x0>;
+
+		apss {
+			label = "apss";
+			qcom,remote-pid = <0>;
+			IPCLITE_SIGNAL(0, 8);
+			IPCLITE_SIGNAL(1, 0xf000);
+			IPCLITE_SIGNAL(2, 8);
+			IPCLITE_SIGNAL(3, 8);
+			IPCLITE_SIGNAL(4, 8);
+			IPCLITE_SIGNAL(5, 8);
+		};
+		IPCLITE_HOST(cdsp, 5, 6);
+		IPCLITE_HOST(cvp, 6, 10);
+		IPCLITE_HOST(cam, 7, 11);
+	};
+};

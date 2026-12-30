@@ -1,0 +1,77 @@
+Guard the lab RPMB listener: opt-in authenticated writes only, no key provisioning.
+Based on quic/minkipc e5e4e7c; apply with patch -p1 in its root.
+Reads are bounded to one UFS batch (39 frames <= this device's limit of 64).
+This is an experimental credential-lab transport, not a general RPMB driver.
+
+--- a/listeners/librpmbservice/rpmb.c
++++ b/listeners/librpmbservice/rpmb.c
+@@ -207,6 +207,14 @@
+ 		RPMB_LOG_ERROR("rpmb_read: no active device\n");
+ 		return -1;
+ 	}
++	/* Diagnostic build: permit only read/counter request frames. */
++	if (!rpmb.info.rel_wr_count || !blk_cnt || blk_cnt > 39) return -EINVAL;
++	unsigned frames = (blk_cnt + rpmb.info.rel_wr_count - 1) / rpmb.info.rel_wr_count;
++	for (unsigned i = 0; i < frames; i++) {
++		unsigned char *f = (unsigned char *)req_buf + i * 512;
++		unsigned type = (unsigned)f[510] * 256 + f[511];
++		if (type != 2 && type != 4) return -EPERM;
++	}
+ 	return g_active_ops->read(req_buf, blk_cnt, resp_buf, resp_len);
+ }
+ 
+@@ -218,6 +226,21 @@
+ 		RPMB_LOG_ERROR("rpmb_write: no active device\n");
+ 		return -1;
+ 	}
+-	return g_active_ops->write(req_buf, blk_cnt, resp_buf, resp_len,
+-				   frames_per_op);
+-}
++	/* Never provision keys. Only forward authenticated data writes from QTEE,
++	 * one complete MAC batch at a time. The storage device verifies the MAC. */
++	*resp_len = 0;
++	if (!getenv("RPMB_ALLOW_AUTH_WRITE") || strcmp(getenv("RPMB_ALLOW_AUTH_WRITE"), "1"))
++		return -EROFS;
++	if (!blk_cnt || blk_cnt > 39 || frames_per_op != blk_cnt ||
++	    frames_per_op > rpmb.info.rel_wr_count) return -EINVAL;
++	for (unsigned i = 0; i < blk_cnt; i++) {
++		unsigned char *f = (unsigned char *)req_buf + i * 512;
++		if (f[510] != 0 || f[511] != AUTH_WRITE) return -EPERM;
++	}
++	int ret = g_active_ops->write(req_buf, blk_cnt, resp_buf, resp_len, frames_per_op);
++	if (ret) return ret;
++	unsigned char *f = (unsigned char *)resp_buf;
++	if (*resp_len != 512 || f[510] != AUTH_WRITE || f[511] || f[508] || f[509])
++		return -EIO;
++	return 0;
++}
+--- a/listeners/librpmbservice/rpmb_service.c
++++ b/listeners/librpmbservice/rpmb_service.c
+@@ -151,7 +151,9 @@
+ 
+ int smci_dispatch(void *buf, size_t buf_len)
+ {
+-	uint32_t cmd_id = *(uint32_t *)buf;
++	uint32_t cmd_id;
++	if (!buf || buf_len < sizeof(cmd_id)) return -1;
++	memcpy(&cmd_id, buf, sizeof(cmd_id));
+ 
+ 	RPMB_LOG_INFO("RPMB dispatch: cmd_id=%u (0x%x) buf_len=%zu\n",
+ 		      cmd_id, cmd_id, buf_len);
+@@ -162,6 +164,16 @@
+ 		return -1;
+ 	}
+ 
++	if (cmd_id == TZ_CM_CMD_RPMB_READ || cmd_id == TZ_CM_CMD_RPMB_WRITE) {
++		tz_rpmb_rw_req_t rq;
++		memcpy(&rq, buf, sizeof(rq));
++		if (!rq.num_sectors || rq.num_sectors > 39 ||
++		    rq.req_buff_offset < sizeof(rq) || rq.req_buff_offset > buf_len ||
++		    rq.req_buff_len < 512 || rq.req_buff_len > buf_len - rq.req_buff_offset ||
++		    rq.num_sectors * 512 > buf_len - sizeof(tz_rpmb_rw_res_t) ||
++		    (cmd_id == TZ_CM_CMD_RPMB_WRITE && rq.req_buff_len != rq.num_sectors * 512))
++			return -1;
++	}
+ 	switch ((tz_rpmb_cmd_id_t)cmd_id) {
+ 	case TZ_CM_CMD_RPMB_INIT:
+ 		return rpmb_handle_init(buf, buf);

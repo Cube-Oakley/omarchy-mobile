@@ -1,0 +1,63 @@
+Keep wake-enabled BR/EDR links through suspend too (Omarchy Mobile)
+
+On top of bluetooth-suspend-keep-wake-le.patch (same module parameter,
+suspend_keep_wake_le): an established ACL link whose device is in the
+accept list with HCI_CONN_FLAG_REMOTE_WAKEUP stays up while the host
+sleeps. BlueZ gives that flag to bonded A2DP sinks (cars, headsets,
+bluez 0003). Before, suspend tore the car's audio link down ("terminated
+by local host for suspend", October 21 capture) and the car showed the
+phone disconnected. SCO and pending links still go.
+
+--- a/net/bluetooth/hci_sync.c
++++ b/net/bluetooth/hci_sync.c
+@@ -25,7 +25,7 @@
+ static bool suspend_keep_wake_le;
+ module_param(suspend_keep_wake_le, bool, 0644);
+ MODULE_PARM_DESC(suspend_keep_wake_le,
+-		 "Keep connected remote-wakeup LE devices during system suspend");
++		 "Keep connected remote-wakeup LE and BR/EDR devices during system suspend");
+ 
+ static void hci_cmd_sync_complete(struct hci_dev *hdev, u8 result, u16 opcode,
+ 				  struct sk_buff *skb)
+@@ -6023,19 +6023,35 @@
+ 	return err;
+ }
+ 
+-/* Caller holds hdev->lock. Keep only established LE connections whose
+- * owner explicitly allowed remote wakeup. Pending connects and other links
+- * still follow the normal suspend teardown. Power-off never retains a link.
++/* Caller holds hdev->lock. Keep only established LE and BR/EDR (ACL)
++ * connections whose owner explicitly allowed remote wakeup: a phone key's
++ * LE link, a car's or headset's audio link (BlueZ allows wake for A2DP
++ * sinks), whose AVRCP, HFP or stream start then wakes the host. Pending
++ * connects, SCO and other links still follow the normal suspend teardown.
++ * Power-off never retains a link.
+  */
+ static bool hci_keep_wake_conn(struct hci_dev *hdev, struct hci_conn *conn)
+ {
+ 	struct hci_conn_params *params;
++	struct bdaddr_list_with_flags *entry;
+ 
+-	if (conn->type != LE_LINK || conn->state != BT_CONNECTED)
++	if (conn->state != BT_CONNECTED)
+ 		return false;
+ 
+-	params = hci_conn_params_lookup(hdev, &conn->dst, conn->dst_type);
+-	return params && (READ_ONCE(params->flags) & HCI_CONN_FLAG_REMOTE_WAKEUP);
++	switch (conn->type) {
++	case LE_LINK:
++		params = hci_conn_params_lookup(hdev, &conn->dst, conn->dst_type);
++		return params &&
++		       (READ_ONCE(params->flags) & HCI_CONN_FLAG_REMOTE_WAKEUP);
++	case ACL_LINK:
++		entry = hci_bdaddr_list_lookup_with_flags(&hdev->accept_list,
++							  &conn->dst,
++							  BDADDR_BREDR);
++		return entry &&
++		       (READ_ONCE(entry->flags) & HCI_CONN_FLAG_REMOTE_WAKEUP);
++	default:
++		return false;
++	}
+ }
+ 
+ static int hci_disconnect_all_sync(struct hci_dev *hdev, u8 reason,

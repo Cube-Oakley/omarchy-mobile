@@ -1,0 +1,46 @@
+// SPDX-License-Identifier: BSD-3-Clause
+/*
+ * The under-display fingerprint sensor's board side (stock fingerprint_dev,
+ * "oplus,fp_spi"): TLMM 83 switches its supply (stock gpio-power, on
+ * high), TLMM 78 is its reset (low holds it in reset), TLMM 99 its
+ * interrupt (rising). Its SPI bus is TrustZone's and is not described.
+ * kernel/fingerprint/oneplus13-fp.c drives it for stock's HAL.
+ */
+#include "sm8750-oneplus13-dpu.dts"
+
+/ {
+	fingerprint {
+		compatible = "oplus,fp_spi";
+		reset-gpios = <&tlmm 78 GPIO_ACTIVE_HIGH>;
+		power-gpios = <&tlmm 83 GPIO_ACTIVE_HIGH>;
+		irq-gpios = <&tlmm 99 GPIO_ACTIVE_HIGH>;
+		pinctrl-0 = <&fp_irq_default>, <&fp_reset_default>, <&fp_power_default>;
+		pinctrl-names = "default";
+	};
+};
+
+&tlmm {
+	/* Stock's fp_irq_gpio_default and fp_reset_gpio_default */
+	fp_irq_default: fp-irq-default-state {
+		pins = "gpio99";
+		function = "gpio";
+		drive-strength = <2>;
+		bias-disable;
+	};
+
+	fp_reset_default: fp-reset-default-state {
+		pins = "gpio78";
+		function = "gpio";
+		drive-strength = <2>;
+		bias-disable;
+		output-low;
+	};
+
+	fp_power_default: fp-power-default-state {
+		pins = "gpio83";
+		function = "gpio";
+		drive-strength = <2>;
+		bias-disable;
+		output-low;
+	};
+};

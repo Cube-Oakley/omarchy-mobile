@@ -13,6 +13,16 @@ Flickable {
     property bool alwaysOn: false
     // The weather under that clock (prefs ambientWeather), from Weather's location.
     property bool ambientWeather: false
+    // Two quick presses of the power key open the camera (prefs powerCamera).
+    property bool powerCamera: true
+    // Apps opening from and closing into their icons (prefs animations).
+    property string animations: "normal"
+    readonly property var animationChoices: [
+        {value: "normal", label: "Normal"}, {value: "fast", label: "Fast"}, {value: "off", label: "Off"}]
+    function animationName(value) {
+        const choice = animationChoices.find(c => c.value === value);
+        return choice ? choice.label : "Normal";
+    }
     // Seconds without input before the screen goes off (prefs screenTimeout; 0 never).
     property int screenTimeout: 60
     readonly property var timeouts: [15, 30, 60, 120, 300, 600, 0]
@@ -27,6 +37,8 @@ Flickable {
             if (prefs.error) return;
             page.alwaysOn = prefs.alwaysOn === true;
             page.ambientWeather = prefs.ambientWeather === true;
+            page.powerCamera = prefs.powerCamera !== false;
+            if (typeof prefs.animations === "string") page.animations = prefs.animations;
             if (typeof prefs.screenTimeout === "number") page.screenTimeout = prefs.screenTimeout;
         } catch (e) {}
     }
@@ -42,6 +54,16 @@ Flickable {
     function setAlwaysOn(on) {
         alwaysOn = on;
         prefsSave.payload = JSON.stringify({alwaysOn: on}) + "\n";
+        prefsSave.running = true;
+    }
+    function setAnimations(value) {
+        animations = value;
+        prefsSave.payload = JSON.stringify({animations: value}) + "\n";
+        prefsSave.running = true;
+    }
+    function setPowerCamera(on) {
+        powerCamera = on;
+        prefsSave.payload = JSON.stringify({powerCamera: on}) + "\n";
         prefsSave.running = true;
     }
     function setAmbientWeather(on) {
@@ -126,6 +148,21 @@ Flickable {
         }
         SettingsRow {
             width: parent.width
+            label: "App animations"
+            value: page.animationName(page.animations)
+            enabled: !prefsSave.running
+            onClicked: animationPicker.open = true
+        }
+        SettingsRow {
+            width: parent.width
+            label: "Press power twice for camera"
+            value: page.powerCamera ? "On" : "Off"
+            selected: page.powerCamera
+            enabled: !prefsSave.running
+            onClicked: page.setPowerCamera(!page.powerCamera)
+        }
+        SettingsRow {
+            width: parent.width
             label: "Screen timeout"
             value: page.timeoutName(page.screenTimeout)
             enabled: !prefsSave.running
@@ -173,5 +210,13 @@ Flickable {
         current: page.screenTimeout
         options: page.timeouts.map(seconds => ({value: seconds, label: page.timeoutName(seconds)}))
         onChosen: value => page.setScreenTimeout(value)
+    }
+    ChoicePicker {
+        id: animationPicker
+        parent: page
+        title: "App animations"
+        current: page.animations
+        options: page.animationChoices
+        onChosen: value => page.setAnimations(value)
     }
 }

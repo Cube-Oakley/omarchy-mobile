@@ -1,0 +1,52 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!--
+  omarchy-mobile: the external camera provider's configuration for Android in
+  Waydroid on the OnePlus 13 (README.md here). Replaces the vendor image's
+  copy (BlissOS's, for USB webcams) through Waydroid's vendor overlay.
+
+  The cameras are the stock camera's two webcams (adapter/webcam): YUYV
+  720x1280, upright as the phone is held, 30 fps, on v4l2loopback nodes with
+  two buffers each.
+-->
+<ExternalCamera>
+    <Provider>
+        <!-- Our addition: only these nodes are used, with these camera ids,
+             facings and sensor orientations. The orientations are the stock
+             sensors' own: the bridge turned their frames upright by them, the
+             provider turns the frames back into landscape sensor frames, and
+             Android turns them upright again, as on any phone. Id 0 is the
+             back camera, as apps using the old camera API expect. -->
+        <Camera node="/dev/video21" id="0" facing="back" orientation="90"/>
+        <Camera node="/dev/video20" id="1" facing="front" orientation="270"/>
+        <!-- Kept: the parser stops reading the file where this is missing. -->
+        <ignore>
+        </ignore>
+    </Provider>
+    <Device>
+        <!-- A 1280x720 JPEG is far below this. -->
+        <MaxJpegBufferSize bytes="3145728"/>
+        <!-- v4l2loopback was loaded with max_buffers=2 and gives no more;
+             asking for more fails the stream. -->
+        <NumVideoBuffers count="2"/>
+        <NumStillBuffers count="2"/>
+        <!-- Up to 1080p at the webcams' 30 fps. -->
+        <FpsList>
+            <Limit width="1920" height="1080" fpsBound="30.0"/>
+        </FpsList>
+        <!-- Our addition: sizes cropped and scaled from the 1280x720 sensor
+             frame, for apps that ask for 4:3 or smaller frames (video calls).
+             Widths are multiples of 64, so gralloc's row strides cannot
+             differ from the width. -->
+        <ExtraSizes>
+            <Size width="960" height="720"/>
+            <Size width="640" height="480"/>
+            <Size width="640" height="360"/>
+            <Size width="320" height="240"/>
+        </ExtraSizes>
+        <!-- Our addition: previews and video encoder inputs
+             (IMPLEMENTATION_DEFINED streams) as RGBA_8888, which Waydroid's
+             grallocs allocate, map and display; YUV buffers they may not
+             (waydroid issue #2339). YCBCR_420_888 is AOSP's choice. -->
+        <PrivateFormat format="RGBA_8888"/>
+    </Device>
+</ExternalCamera>

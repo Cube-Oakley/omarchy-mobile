@@ -21,6 +21,7 @@ struct RawFrame {
     float contrast = 1.0f;
     float gamma = 2.2f;
     int blackLevel16 = 4096;     // on a 16-bit scale, as libcamera reports it
+    unsigned int colourTemperature = 0;   // kelvin, from the image processor's balance
 };
 
 // How the raw bytes are laid out, from the libcamera pixel format name.
@@ -49,9 +50,10 @@ struct MergeReport {
 namespace RawMerge {
 
 // Aligns frames to the sharpest, averages what matches, and renders the
-// result. Runs off the GUI thread.
+// result, with the lens shading table installed for the camera model if there
+// is one. Runs off the GUI thread.
 QImage process(const std::vector<RawFrame> &frames, const RawLayout &layout,
-               MergeReport *report);
+               const QString &model, MergeReport *report);
 
 // How many frames to merge for a scene at this total gain: one in good
 // light, more as noise rises.

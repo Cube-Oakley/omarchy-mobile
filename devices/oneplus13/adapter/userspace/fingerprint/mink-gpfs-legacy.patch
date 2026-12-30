@@ -1,0 +1,23 @@
+Call the confined legacy handler for Goodix absolute-path GPFS requests.
+Compile fp-gpfs-legacy.c into libgpfsservice; set FP_GPFS_ROOT to the lab root.
+
+--- a/listeners/libfsservice/gpfs/gpfs_main.c
++++ b/listeners/libfsservice/gpfs/gpfs_main.c
+@@ -21,6 +21,7 @@
+ void deinit(void);
+ 
+ int smci_dispatch(void *buf, size_t buf_len);
++int fp_gpfs_legacy(void *buf, size_t buf_len);
+ 
+ static Object register_obj = Object_NULL;
+ static Object cbo = Object_NULL;
+@@ -133,6 +134,9 @@
+ 	}
+ 
+ 	gpfs_cmd_id = *((tz_gpfs_msg_cmd_type *)buf);
++	/* Goodix uses the legacy absolute-path GPFS ABI (commands 0..3). */
++	if ((uint32_t)gpfs_cmd_id <= 3)
++		return fp_gpfs_legacy(buf, buf_len);
+ 	MSGD("gpfs_cmd_id = 0x%x\n", gpfs_cmd_id);
+ 
+ 	/* Make sure that partition is mounted before proceeding */

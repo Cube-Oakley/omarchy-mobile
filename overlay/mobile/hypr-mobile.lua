@@ -26,15 +26,24 @@ for key, name in pairs({ XF86AudioRaiseVolume = "volume-up", XF86AudioLowerVolum
     hl.bind(key, hl.dsp.global("omarchy-mobile:" .. name), { locked = true, description = "Phone " .. name })
 end
 
+-- A touch chip's gestures in the dark (oneplus13-tcm under the always-on
+-- clock): a finger held on the fingerprint sensor is F24, a double tap the
+-- wake key. The shell takes both (shell.qml).
+hl.unbind("F24")
+hl.bind("F24", hl.dsp.global("omarchy-mobile:fingerprint"), { locked = true, description = "Finger on the fingerprint sensor" })
+hl.unbind("XF86WakeUp")
+hl.bind("XF86WakeUp", hl.dsp.global("omarchy-mobile:wake"), { locked = true, description = "Double tap on the dark screen" })
+
 -- The lock screen (LockScreen.qml) holds the session lock; Hyprland shows
 -- nothing else but these: as pictures (1), or with touch (2) for the
 -- always-on display (double tap, the fingerprint sensor), the call screens,
--- the alarm screen, the power menu and the keyboard for a password.
+-- the alarm screen, the power menu, the keyboard for a password and the
+-- camera opened from the power key while locked (its secure mode).
 for namespace, mode in pairs({
     ["omarchy-mobile-ambient"] = 2, ["omarchy-mobile-crt"] = 1, ["omarchy-mobile-volume"] = 1,
     ["omarchy-mobile-status"] = 1, ["omarchy-mobile-call"] = 2, ["omarchy-mobile-call-cover"] = 2,
     ["omarchy-mobile-power-menu"] = 2, ["omarchy-mobile-alarm"] = 2, ["wvkbd"] = 2,
-    ["omarchy-mobile-keyboard"] = 2,
+    ["omarchy-mobile-keyboard"] = 2, ["omarchy-mobile-secure-camera"] = 2,
 }) do
     hl.layer_rule({ match = { namespace = "^" .. namespace .. "$" }, above_lock = mode })
 end

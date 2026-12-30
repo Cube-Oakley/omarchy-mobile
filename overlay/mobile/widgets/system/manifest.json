@@ -1,0 +1,7 @@
+{
+  "id": "system",
+  "name": "System",
+  "description": "The phone at a glance, as fastfetch shows it: the system, kernel, uptime, packages, memory, battery and theme.",
+  "sizes": [[4, 2], [2, 2]],
+  "minSize": [2, 1]
+}

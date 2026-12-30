@@ -1,0 +1,74 @@
+Subject: [PATCH] misc: fastrpc: allow unsigned PD heap growth from dma-bufs
+
+Stock QNN on SM8750 requests ADD_PAGES with a userspace DMA-heap buffer.
+Match the stock unsigned-process restriction and preserve its mapping flags.
+Reuse the existing fd-backed MMAP/MUNMAP lifecycle; reject zero size and
+ambiguous cached mappings on this new path. No capability values are changed.
+
+---
+--- a/drivers/misc/fastrpc.c
++++ b/drivers/misc/fastrpc.c
+@@ -353,6 +353,7 @@
+ 	bool is_secure_dev;
+ 	bool init_attempted;
+ 	bool pd_ready;
++	bool unsigned_pd;
+ 	/* Flags poll mode state */
+ 	bool poll_mode;
+ 	/* Lock for lists */
+@@ -1737,6 +1738,7 @@
+ 	if (err)
+ 		goto err_invoke;
+ 
++	fl->unsigned_pd = unsigned_module;
+ 	kfree(args);
+ 
+ 	return 0;
+@@ -2127,8 +2129,8 @@
+ }
+ 
+ /*
+- * A dma-buf the caller shares with the DSP, mapped through MMAP with no
+- * flags (fastrpc_req_mmap_fd()): unmapped on the DSP, then released here.
++ * A dma-buf shared through MMAP (fastrpc_req_mmap_fd()): unmapped on the
++ * DSP, then released here, including an unsigned PD ADD_PAGES allocation.
+  */
+ static int fastrpc_req_munmap_fd(struct fastrpc_user *fl, struct fastrpc_req_munmap *req)
+ {
+@@ -2201,7 +2203,7 @@
+ }
+ 
+ /*
+- * MMAP with no flags maps a dma-buf the caller shares with the DSP (its own
++ * MMAP with no flags, or ADD_PAGES for an unsigned PD, maps a dma-buf (its own
+  * allocation, at the caller's address vaddrin), as downstream's driver does:
+  * Qualcomm's FastRPC library shares its rpcmem buffers so. MEM_MAP is the
+  * mainline way to the same end.
+@@ -2222,6 +2224,13 @@
+ 	if (err) {
+ 		dev_err(dev, "failed to map buffer, fd = %d\n", req->fd);
+ 		return err;
++	}
++
++	/* A cached attachment must describe this exact mapping request. */
++	if (req->flags == ADSP_MMAP_ADD_PAGES &&
++	    (map->len != req->size || map->raddr)) {
++		fastrpc_map_put(map);
++		return -EINVAL;
+ 	}
+ 
+ 	req_msg.client_id = fl->client_id;
+@@ -2274,6 +2283,13 @@
+ 
+ 	if (!req.flags && req.fd >= 0)
+ 		return fastrpc_req_mmap_fd(fl, &req, argp);
++
++	/* Stock unsigned PDs grow their heap with userspace dma-bufs. */
++	if (req.flags == ADSP_MMAP_ADD_PAGES && req.vaddrin) {
++		if (!fl->unsigned_pd || req.fd < 0 || !req.size)
++			return -EINVAL;
++		return fastrpc_req_mmap_fd(fl, &req, argp);
++	}
+ 
+ 	if (req.flags != ADSP_MMAP_ADD_PAGES && req.flags != ADSP_MMAP_REMOTE_HEAP_ADDR) {
+ 		dev_err(dev, "flag not supported 0x%x\n", req.flags);

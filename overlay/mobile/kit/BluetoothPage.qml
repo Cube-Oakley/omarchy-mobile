@@ -20,6 +20,11 @@ Flickable {
     property var pairRequest: null
     property var pairDisplay: null
     property string pairName: ""
+    // Visible and pairable to other devices (a car's search) while this
+    // page is open, as on Android, for up to 5 minutes each time it opens
+    // (the helper's "visible"); a tap on the row turns it on or off.
+    property bool visibleWanted: true
+    readonly property bool shownToOthers: visibility.running && visibility.announced
     readonly property bool powered: radio.available === true && radio.powered === true
     readonly property var paired: (radio.devices || []).filter(d => d.paired)
     readonly property var nearby: (radio.devices || []).filter(d => !d.paired && d.named)
@@ -59,6 +64,13 @@ Flickable {
         } else if (data.event === "cancelled") {
             pairRequest = null;
             pairDisplay = null;
+        } else if (data.event === "paired") {
+            pairRequest = null;
+            pairDisplay = null;
+            message = (data.name || "The device") + " is paired.";
+            refresh();
+        } else if (data.event === "visible") {
+            visibility.announced = true;
         } else if (data.event === undefined) {
             message = data.message || "";
             delete data.ok;
@@ -69,14 +81,19 @@ Flickable {
     function respond(answer) {
         pairRequest = null;
         if (pairing.running) pairing.write(answer + "\n");
+        else if (visibility.running) visibility.write(answer + "\n");
     }
     function cancelPairing() {
         pairRequest = null;
         pairDisplay = null;
         if (pairing.running) pairing.write("cancel\n");
+        else if (visibility.running) visibility.write("cancel\n");
     }
     function spaced(code) { return code.length === 6 ? code.slice(0, 3) + " " + code.slice(3) : code; }
-    onVisibleChanged: if (!visible) cancelPairing()
+    onVisibleChanged: {
+        if (!visible) cancelPairing();
+        else visibleWanted = true;
+    }
     function describe(device) {
         if (busy === device.address) return pairing.running ? "Pairing…" : "Working…";
         if (device.connected)
@@ -107,6 +124,24 @@ Flickable {
                 page.message = "Bluetooth did not answer.";
             }
             page.busy = "";
+        }
+    }
+    // The phone visible and pairable while the page is open (not while it
+    // pairs a device itself: that pairing has its own agent).
+    Process {
+        id: visibility
+        property bool announced: false
+        command: [page.helper, "visible"]
+        running: page.visible && page.powered && page.visibleWanted && !pairing.running
+        stdinEnabled: true
+        stdout: SplitParser { onRead: line => page.pairingLine(line) }
+        onRunningChanged: if (!running) announced = false
+        onExited: {
+            // Its 5 minutes are up (or Bluetooth went off): stays hidden
+            // until the page opens again or the row is tapped.
+            if (page.visible && page.powered && !pairing.running) page.visibleWanted = false;
+            page.pairRequest = null;
+            page.pairDisplay = null;
         }
     }
     Process {
@@ -150,7 +185,19 @@ Flickable {
             enabled: (page.radio.available === true || page.radio.startable === true) && !action.running && !pairing.running
             onClicked: page.run(["power", page.powered ? "off" : "on"], "power")
         }
-        DetailRow { width: parent.width; visible: page.radio.available === true; label: "Visible as"; value: page.radio.name || "—" }
+        DetailRow { width: parent.width; visible: page.radio.available === true; label: "Name"; value: page.radio.name || "—" }
+        SettingsRow {
+            width: parent.width
+            visible: page.powered
+            label: "Visible to other devices"
+            value: page.shownToOthers ? "On while this page is open" : "Off"
+            selected: page.shownToOthers
+            enabled: !pairing.running
+            onClicked: {
+                if (visibility.running) { page.visibleWanted = false; visibility.write("stop\n"); }
+                else page.visibleWanted = true;
+            }
+        }
         // The pairing's question: a code to compare, a yes, a code to type
         // here, or digits to type on the device.
         Rectangle {
@@ -317,7 +364,7 @@ Flickable {
             wrapMode: Text.WordWrap
             topPadding: 8
             text: page.radio.available || page.radio.startable
-                ? "Put a device in pairing mode, scan, then tap it. Watches and phones show a code to compare; keyboards ask you to type one."
+                ? "Put a device in pairing mode, scan, then tap it. Watches and phones show a code to compare; keyboards ask you to type one. A car searches for the phone instead: keep this page open (it is visible meanwhile) and compare the code."
                 : page.radio.reason || "Bluetooth is not available."
             color: MobileTheme.secondary
             font.family: MobileTheme.fontFamily

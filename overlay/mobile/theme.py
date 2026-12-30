@@ -236,11 +236,19 @@ def sync():
     devicefile = CONFIG / "omarchy-mobile/device.json"
     device = json.loads(devicefile.read_text()) if devicefile.exists() else {}
     font = "JetBrainsMono Nerd Font"
+    home_style, home_icons = "classic", "color"
     try:
         prefs = json.loads((CONFIG / "omarchy-mobile/prefs.json").read_text())
         candidate = prefs.get("fontFamily")
         if isinstance(candidate, str) and re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9 +._-]{0,78}", candidate):
             font = candidate
+        # The home screen's look: "classic" (icons on the wallpaper) or
+        # "framed" (omalauncher's glass tiles and prompt bar), icons in
+        # colour or in the accent.
+        if prefs.get("homeStyle") in ("classic", "framed"):
+            home_style = prefs["homeStyle"]
+        if prefs.get("homeIcons") in ("color", "mono"):
+            home_icons = prefs["homeIcons"]
     except (OSError, ValueError):
         pass
     chosen = corner_radius()
@@ -255,7 +263,8 @@ def sync():
     result = {"name": selected, "colors": colors, "themes": sorted(available), "device": device,
               "wallpaper": wallpaper_state(selected, current), "fontFamily": font,
               "themePreviews": theme_previews(available),
-              "corners": "round" if radius else "square", "radius": radius}
+              "corners": "round" if radius else "square", "radius": radius,
+              "homeStyle": home_style, "homeIcons": home_icons}
     border = 'hl.config({general={col={active_border={colors={"rgba(' + colors['accent'][1:] + 'ff)"},angle=0},inactive_border="rgba(' + colors['muted'][1:] + 'ff)"}}})'
     rounding = "hl.config({decoration={rounding=" + str(radius) + "}})"
     lua = 'dofile(' + json.dumps(str(DATA / 'omarchy-mobile/hypr-mobile.lua')) + ')\n'

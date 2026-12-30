@@ -1,30 +1,25 @@
 # Stock camera baseline
 
-The owner wants the stock camera's readable distant text, including at 120x,
-to survive the move to Omarchy Mobile. Evaluate actual recovered detail, focus,
-stability, exposure and capture latency, not merely whether the zoom UI says 120x.
+Compare readable text at long zoom, including 120×, by measuring recovered
+detail, focus, stability, exposure and latency against a reference target.
+See [the camera guide](camera.md) for the later implementation.
 
 [OnePlus specifications](https://www.oneplus.com/us/13/specs) describe a 50 MP
 LYT-808 main camera, 50 MP LYT-600 3x optical telephoto, 50 MP ultrawide and
 32 MP front camera. The advertised 120x is digital zoom. Matching stock output
 requires evaluating its processing as well as bringing up sensors and lenses.
 
-## Preserved references
+## Stock reference
 
-On October 11, 2026, the six initial JPEGs and seven additional samples were
-saved with original metadata, without re-encoding. The owner took the requested
-zoom sequence as well as possible. EXIF for the seven additional shots reports
+A controlled series of original, unmodified JPEGs had EXIF showing
 35mm-equivalent focal lengths 23, 74, 148, 247, 730, 1450 and 2912 mm, consistent
 with the nominal 1x, 3x, 6x, 10x, 30x, 60x and 120x sequence. EXIF digital zoom
 is relative to the selected physical lens; it is not the camera UI's total zoom.
 The earlier telephoto sample reports 599 mm equivalent. A close-up ground-truth
 image of the distant text has not been confirmed.
 
-The files are in `out/stock-*/photos/DCIM/Camera/`. Manifests include independent
-phone SHA256 checksums. The final completed sequence contains 13 originals,
-60,496,792 bytes. EXIF may contain private information; never publish originals
-or raw diagnostic dumps by default. Keep these long-term reference files out of
-build-output cleanup despite their location under `out/`.
+Create your own reference set and keep it local. Original photos, EXIF
+and camera service dumps can reveal locations and device identifiers.
 
 The camera-assets snapshot includes `/odm/etc/camera`, `/vendor/lib64/camera`,
 `/odm/lib64/camera`, and `/product/app/OplusCamera`. It contains tuning, model

@@ -79,7 +79,11 @@
 
 &pcieport0 {
 	reset-gpios = <&tlmm 102 GPIO_ACTIVE_LOW>;
-	wake-gpios = <&tlmm 104 GPIO_ACTIVE_HIGH>;
+	/* WAKE# is active low (it idles high on its pull-up); as active high
+	 * the PCI core's level wake interrupt fired at once and aborted every
+	 * suspend with PCI wakeup enabled.
+	 */
+	wake-gpios = <&tlmm 104 GPIO_ACTIVE_LOW>;
 	wifi@0 {
 		compatible = "pci17cb,110e";
 		reg = <0x10000 0 0 0 0>;

@@ -10,13 +10,16 @@ import sys
 CONFIG = Path(os.environ.get('XDG_CONFIG_HOME', str(Path.home() / '.config'))) / 'omarchy-mobile/prefs.json'
 ALLOWED = {'dnd', 'fontFamily', 'corners', 'alwaysOn', 'sleep', 'sleepCheck', 'sleepCheckNetwork',
            'screenTimeout', 'fingerprintUnlock', 'fingerprintHaptics', 'fingerprintAmbient',
-           'ambientWeather'}
+           'ambientWeather', 'homeStyle', 'homeIcons', 'androidBackground', 'powerCamera', 'animations'}
 # The lock screen (Settings → Security): unlocking with a fingerprint and a
 # vibration with its result, both on by default, and the sensor in the
 # always-on display, off by default (it keeps the touch controller on there).
 # The weather under the always-on clock (Settings → Display), off by default.
+# Android started with the desktop (Settings → Apps), so its messengers get
+# their messages without an app opened first; off by default. Two quick
+# presses of the power key open the camera (Settings → Display), on by default.
 SWITCHES = {'fingerprintUnlock': True, 'fingerprintHaptics': True, 'fingerprintAmbient': False,
-            'ambientWeather': False}
+            'ambientWeather': False, 'androidBackground': False, 'powerCamera': True}
 # Minutes between background wakes while asleep (0: only calls, texts and the
 # power key wake it), and seconds of inactivity before the screen goes off
 # (0: never).
@@ -25,6 +28,13 @@ SLEEP_CHECKS = (0, 5, 15, 30, 60)
 # (no Wi-Fi reload, a shorter wake; costs data).
 SLEEP_CHECK_NETWORKS = ('wifi', 'data')
 SCREEN_TIMEOUTS = (0, 15, 30, 60, 120, 300, 600)
+# The home screen's look (Settings → Appearance): icons on the wallpaper, or
+# framed glass tiles with a prompt bar (after omalauncher); icons in colour or
+# in the theme's accent. Apps opening from and closing into their icons
+# (Settings → Display): as on Android, quicker, or at once. The first choice
+# is the default.
+CHOICES = {'homeStyle': ('classic', 'framed'), 'homeIcons': ('color', 'mono'),
+           'animations': ('normal', 'fast', 'off')}
 DEFAULT_FONT = 'JetBrainsMono Nerd Font'
 FONT_NAME = re.compile(r'^[A-Za-z0-9][A-Za-z0-9 +._-]{0,78}$')
 
@@ -48,7 +58,9 @@ def read(path=CONFIG):
             'sleepCheckNetwork': network if network in SLEEP_CHECK_NETWORKS else 'wifi',
             'screenTimeout': timeout if timeout in SCREEN_TIMEOUTS and type(timeout) is int else 60,
             **{key: data[key] if isinstance(data.get(key), bool) else default
-               for key, default in SWITCHES.items()}}
+               for key, default in SWITCHES.items()},
+            **{key: data[key] if data.get(key) in choices else choices[0]
+               for key, choices in CHOICES.items()}}
 
 
 def save(data, path=CONFIG):
@@ -60,7 +72,9 @@ def save(data, path=CONFIG):
               'sleepCheckNetwork': data.get('sleepCheckNetwork', 'wifi'),
               'screenTimeout': data.get('screenTimeout', 60),
               **{key: data.get(key) if isinstance(data.get(key), bool) else default
-                 for key, default in SWITCHES.items()}}
+                 for key, default in SWITCHES.items()},
+              **{key: data.get(key) if data.get(key) in choices else choices[0]
+                 for key, choices in CHOICES.items()}}
     if data.get('corners') in ('round', 'square'):
         stored['corners'] = data['corners']
     temp.write_text(json.dumps(stored))
@@ -118,6 +132,11 @@ def main(argv=None, stdin=None, path=CONFIG):
             if incoming['sleepCheckNetwork'] not in SLEEP_CHECK_NETWORKS:
                 raise ValueError(f'sleepCheckNetwork must be one of {SLEEP_CHECK_NETWORKS}')
             prefs['sleepCheckNetwork'] = incoming['sleepCheckNetwork']
+        for key, choices in CHOICES.items():
+            if key in incoming:
+                if incoming[key] not in choices:
+                    raise ValueError(f'{key} must be one of {choices}')
+                prefs[key] = incoming[key]
         if 'corners' in incoming:
             choice = incoming['corners']
             if choice not in ('round', 'square'):

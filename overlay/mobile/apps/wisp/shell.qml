@@ -103,7 +103,7 @@ ShellRoot {
             refresh();
             return;
         }
-        Qt.quit();
+        AppExit.quit();
     }
     function startComposing() {
         composing = true;
@@ -220,6 +220,24 @@ ShellRoot {
         refresh();
         refreshStatus();
         run("grants", [bin("omarchy-mobile-app"), "status", "wisp"]);
+    }
+
+    // A question from the home screen's bar: the shell leaves it here and
+    // opens Wisp, which starts a new chat with it, open already or not.
+    FileView {
+        id: handoff
+        path: (Quickshell.env("XDG_CACHE_HOME") || root.home + "/.cache") + "/omarchy-mobile/wisp-ask.txt"
+        watchChanges: true
+        printErrors: false
+        onFileChanged: reload()
+        onLoaded: root.takeQuestion()
+    }
+    function takeQuestion() {
+        const text = handoff.text().trim();
+        if (!text || busy) return;
+        handoff.setText("");
+        newChat();
+        send(text);
     }
 
     // One-shot commands: one JSON object each.
@@ -624,6 +642,7 @@ ShellRoot {
                         width: parent.width
                         spacing: 4
                         Image {
+                            autoTransform: true
                             visible: bubbleRow.modelData.image !== undefined && bubbleRow.modelData.image !== ""
                             x: bubbleRow.mine ? parent.width - width : 0
                             width: parent.width * 0.6
@@ -721,6 +740,7 @@ ShellRoot {
                     color: MobileTheme.surface
                     clip: true
                     Image {
+                        autoTransform: true
                         anchors.fill: parent
                         visible: root.picture !== ""
                         source: root.picture ? "file://" + root.picture : ""
@@ -1081,6 +1101,7 @@ ShellRoot {
                         width: photoGrid.cellWidth
                         height: photoGrid.cellHeight
                         Image {
+                            autoTransform: true
                             anchors.fill: parent
                             anchors.margins: 3
                             source: "file://" + parent.modelData

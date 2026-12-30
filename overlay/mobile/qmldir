@@ -22,6 +22,7 @@ NotificationShade 1.0 NotificationShade.qml
 TouchTextField 1.0 TouchTextField.qml
 KeyboardDismiss 1.0 KeyboardDismiss.qml
 VolumeOsd 1.0 VolumeOsd.qml
+SliderOsd 1.0 SliderOsd.qml
 PowerMenu 1.0 PowerMenu.qml
 RotateButton 1.0 RotateButton.qml
 AmbientDisplay 1.0 AmbientDisplay.qml
@@ -44,3 +45,5 @@ NotificationIcon 1.0 NotificationIcon.qml
 AppIcon 1.0 AppIcon.qml
 MediaCard 1.0 MediaCard.qml
 ShareSheet 1.0 ShareSheet.qml
+AppMorph 1.0 AppMorph.qml
+CarResume 1.0 CarResume.qml

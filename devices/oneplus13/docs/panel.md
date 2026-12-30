@@ -66,3 +66,18 @@ zero transfer failures, zero DSI faults.
 Sources: `kernel/display-probe/oneplus13-scanout.c`,
 `kernel/display-probe/aa569-on-120.h` (generated from the captured stock DT),
 `kernel/display-probe/dsi-peek.c` and `dsi-cmd-test.c` (one-shot test modules).
+
+## Always-on display (October 13)
+
+Stock's `lp1`/`nolp` commands: page 0x1E `81 00`, page 0, DCS idle mode on
+(0x39, 12 ms) and a 4-byte AOD brightness (`51 00 00 00 03` low, about
+10 nit; `51 00 00 0c d4` high, about 50 nit); leaving is idle mode off
+(0x38) and the normal brightness again. In idle mode the panel shows its
+frame memory at a low refresh. `oneplus13_scanout.ambient` (0 off, 1 low,
+2 high) switches it; the backlight leaves the panel alone meanwhile, and
+sleep or wake returns it to normal mode. The OnePlus display hook enters AOD
+(low) 0.6 s after the shell's clock appears and leaves it on `on`,
+`ambient-exit` and `off`. Verified: the panel's power mode reads 0xDC (idle
+mode) in AOD and 0x9C after; five AOD/on/off cycles without faults. The
+owner has not yet looked at it, and its power is still to be measured
+unplugged.

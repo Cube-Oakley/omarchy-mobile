@@ -1,6 +1,9 @@
 import importlib.util
 from pathlib import Path
+import subprocess
+import tempfile
 import unittest
+from unittest import mock
 
 SOURCE = Path(__file__).resolve().parents[1] / 'overlay/mobile/ambient.py'
 spec = importlib.util.spec_from_file_location('ambient', SOURCE)
@@ -59,6 +62,28 @@ class PocketTests(unittest.TestCase):
         self.assertEqual(parse('=== Has ambient light sensor (value: 12.000000, unit: lux)'), (None, '12.000000', None))
         self.assertEqual(parse('    Proximity value changed: 1'), (None, None, '1'))
         self.assertEqual(parse('=== Has proximity sensor (near: 0)'), (None, None, '0'))
+
+
+class PauseTests(unittest.TestCase):
+    """A suspend adapter's pause file lets the sensors go."""
+
+    def test_a_pause_ends_the_readings_and_lets_the_sensors_go(self):
+        with tempfile.TemporaryDirectory() as run:
+            pause = Path(run) / 'omarchy-mobile-sensors-paused'
+            started = []
+
+            def monitor(*sensors):
+                # A sensor stream that says nothing until killed.
+                process = subprocess.Popen(['sleep', '30'], stdout=subprocess.PIPE)
+                started.append(process)
+                pause.write_text('1\n')  # the adapter pauses meanwhile
+                return process
+            with mock.patch.object(ambient, 'PAUSE', pause), \
+                    mock.patch.object(ambient, 'monitor', monitor):
+                self.assertTrue(ambient.follow(ambient.Pocket()))
+            self.assertEqual(len(started), 1)
+            started[0].wait(timeout=5)  # terminated on the way out
+            self.assertIsNotNone(started[0].returncode)
 
 
 if __name__ == '__main__':

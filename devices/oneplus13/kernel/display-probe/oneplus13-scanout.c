@@ -5,6 +5,7 @@
 #include <linux/completion.h>
 #include <linux/delay.h>
 #include <linux/dma-mapping.h>
+#include <linux/interconnect.h>
 #include <linux/interrupt.h>
 #include <linux/io.h>
 #include <linux/iopoll.h>
@@ -63,6 +64,11 @@
 #define BL_NORMAL_MAX	3515
 #define BL_DEFAULT	1433
 
+/* Scanout memory bandwidth (kB/s): 120 full frames a second average, each
+ * transfer finishing within about 5 ms of the 8.3 ms frame. */
+#define BUS_AVG_KBPS	2400000
+#define BUS_PEAK_KBPS	4000000
+
 struct op13_timing {
 	u64 start, armed, finished, last_te;
 };
@@ -76,6 +82,9 @@ MODULE_PARM_DESC(early_flip, "RAM-test flip notification after TE and address la
 static bool panel;
 module_param(panel, bool, 0444);
 MODULE_PARM_DESC(panel, "Panel commands over DSI0: backlight device, sleep while the screen is off");
+static bool bus_vote;
+module_param(bus_vote, bool, 0444);
+MODULE_PARM_DESC(bus_vote, "Read-only: the scanout holds its own memory bandwidth vote while enabled");
 
 struct op13_scanout {
 	struct drm_device drm;
@@ -100,9 +109,24 @@ struct op13_scanout {
 	dma_addr_t cmd_dma;
 	bool dsi_ready, dsi_faulted, asleep;
 	u16 level;
+	int ambient;		/* always-on display: 0 off, 1 low, 2 high */
 	atomic64_t dsi_cmds, sleeps, wakes;
 	int power_mode;
+	/* MDSS "mdp0-mem": without it the scanout relied on the bootloader's
+	 * maximum interconnect votes, which pinned DDR at its top frequency. */
+	struct icc_path *bus;
 };
+
+static void op13_bus_put(void *path)
+{
+	icc_put(path);
+}
+
+static void op13_bus(struct op13_scanout *p, bool on)
+{
+	if (p->bus && icc_set_bw(p->bus, on ? BUS_AVG_KBPS : 0, on ? BUS_PEAK_KBPS : 0))
+		drm_warn(&p->drm, "memory bandwidth vote failed\n");
+}
 
 static struct op13_scanout *to_op13(struct drm_device *drm)
 {
@@ -152,6 +176,9 @@ static int op13_transfer(struct op13_scanout *p, u32 address,
 	struct op13_timing timing = { .start = ktime_get_ns() };
 	unsigned long flags;
 	u32 line, sequence;
+	/* An early flip waits for a TE after kickoff: hold vblank (TE unmasked)
+	 * through this transfer. Without it the event completes at PP done. */
+	bool te = early_flip && event && !drm_crtc_vblank_get(&p->pipe.crtc);
 	int ret;
 	ret = readl_poll_timeout(p->regs + 0x362b0, line,
 		!(line & 0xffff) || (line & 0xffff) >= HEIGHT, 100, 50000);
@@ -168,7 +195,7 @@ static int op13_transfer(struct op13_scanout *p, u32 address,
 	writel(1, p->regs + 0x1601c);
 	timing.armed = ktime_get_ns();
 	timing.last_te = atomic64_read(&p->last_te_ns);
-	if (early_flip && event) {
+	if (te) {
 		/* Flip notification can overlap userspace rendering with this DMA.
 		 * Require both address latch and a processed TE after kickoff; an
 		 * idle TE or an unlatched flush must never complete the event.
@@ -199,6 +226,8 @@ failed:
 		atomic64_inc(&p->flips);
 	}
 	op13_complete_event(p, event);
+	if (te)
+		drm_crtc_vblank_put(&p->pipe.crtc);
 	return ret;
 }
 
@@ -325,29 +354,112 @@ static void op13_panel_sleep(struct op13_scanout *p)
 		return;
 	msleep(120);
 	p->asleep = true;
+	p->ambient = 0;
 	atomic64_inc(&p->sleeps);
 	op13_panel_power_mode(p);
+}
+
+/* A command sequence as records of type, delay (ms), length, payload. */
+static int op13_run(struct op13_scanout *p, const u8 *seq, size_t size)
+{
+	const u8 *r = seq;
+	int ret;
+	while (r < seq + size) {
+		ret = op13_dsi_write(p, r[0], r + 3, r[2], true);
+		if (ret)
+			return ret;
+		if (r[1])
+			msleep(r[1]);
+		r += 3 + r[2];
+	}
+	return 0;
 }
 
 /* The stock 120 Hz on sequence (sleep out, its 120 ms wait, configuration,
  * display on) restores the panel from sleep in without a power cycle. */
 static void op13_panel_wake(struct op13_scanout *p)
 {
-	const u8 *r = aa569_on_120;
 	if (!p->dsi_ready || !p->asleep)
 		return;
-	while (r < aa569_on_120 + sizeof(aa569_on_120)) {
-		if (op13_dsi_write(p, r[0], r + 3, r[2], true))
-			return;
-		if (r[1])
-			msleep(r[1]);
-		r += 3 + r[2];
-	}
+	if (op13_run(p, aa569_on_120, sizeof(aa569_on_120)))
+		return;
+	p->ambient = 0;
 	op13_panel_level(p);
 	p->asleep = false;
 	atomic64_inc(&p->wakes);
 	op13_panel_power_mode(p);
 }
+
+/* Always-on display, stock's lp1/nolp: in idle mode (DCS 0x39) the panel
+ * shows its frame memory at a low refresh, with an AOD brightness (stock
+ * aod-low-mode 10 nit, aod-high-mode 50 nit). The compositor may still send
+ * frames (the clock). */
+static const u8 aod_enter[] = {
+	0x39, 0, 4, 0xff, 0x5a, 0xa5, 0x1e,
+	0x39, 0, 2, 0x81, 0x00,
+	0x39, 0, 4, 0xff, 0x5a, 0xa5, 0x00,
+	0x15, 12, 2, 0x39, 0x00,
+};
+static const u8 aod_exit[] = {
+	0x39, 0, 4, 0xff, 0x5a, 0xa5, 0x1e,
+	0x15, 0, 2, 0x81, 0x00,
+	0x39, 0, 4, 0xff, 0x5a, 0xa5, 0x00,
+	0x15, 0, 2, 0x38, 0x00,
+};
+
+static int op13_panel_ambient(struct op13_scanout *p, int level)
+{
+	static const u8 page0[] = { 0xff, 0x5a, 0xa5, 0x00 };
+	u8 dbv[5] = { 0x51, 0, 0, level == 1 ? 0x00 : 0x0c, level == 1 ? 0x03 : 0xd4 };
+	int ret = 0;
+	if (!p->dsi_ready)
+		return -ENODEV;
+	if (p->asleep) {
+		/* Nothing lit to show; the screen wakes in normal mode. */
+		p->ambient = 0;
+		return level ? -EAGAIN : 0;
+	}
+	if (level && !p->ambient)
+		ret = op13_run(p, aod_enter, sizeof(aod_enter));
+	if (!ret && level)
+		ret = op13_dsi_write(p, 0x39, page0, sizeof(page0), true) ?:
+		      op13_dsi_write(p, 0x39, dbv, sizeof(dbv), true);
+	if (!ret && !level && p->ambient)
+		ret = op13_run(p, aod_exit, sizeof(aod_exit)) ?: op13_panel_level(p);
+	if (!ret)
+		p->ambient = level;
+	op13_panel_power_mode(p);
+	return ret;
+}
+
+static struct op13_scanout *op13_panel_owner;
+
+static int ambient_set(const char *val, const struct kernel_param *kp)
+{
+	struct op13_scanout *p = READ_ONCE(op13_panel_owner);
+	unsigned int level;
+	int ret = kstrtouint(val, 0, &level);
+	if (ret)
+		return ret;
+	if (level > 2)
+		return -EINVAL;
+	if (!p)
+		return -ENODEV;
+	mutex_lock(&p->hw_lock);
+	ret = op13_panel_ambient(p, level);
+	mutex_unlock(&p->hw_lock);
+	return ret;
+}
+
+static int ambient_get(char *buf, const struct kernel_param *kp)
+{
+	struct op13_scanout *p = READ_ONCE(op13_panel_owner);
+	return sysfs_emit(buf, "%d\n", p ? p->ambient : 0);
+}
+
+static const struct kernel_param_ops ambient_ops = { .set = ambient_set, .get = ambient_get };
+module_param_cb(ambient, &ambient_ops, NULL, 0644);
+MODULE_PARM_DESC(ambient, "Always-on display: 0 off, 1 low (10 nit), 2 high (50 nit)");
 
 static int op13_bl_update(struct backlight_device *bd)
 {
@@ -355,7 +467,7 @@ static int op13_bl_update(struct backlight_device *bd)
 	int ret = 0;
 	mutex_lock(&p->hw_lock);
 	p->level = clamp(backlight_get_brightness(bd), 1, BL_NORMAL_MAX);
-	if (!p->asleep)
+	if (!p->asleep && !p->ambient)
 		ret = op13_panel_level(p);
 	mutex_unlock(&p->hw_lock);
 	return ret;
@@ -477,18 +589,32 @@ event:
 	op13_send_event(&pipe->crtc);
 }
 
-static int op13_enable_vblank(struct drm_simple_display_pipe *pipe) { return 0; }
+/* TE interrupts only while DRM has vblank users (the compositor's frames,
+ * early flips); DRM masks them again 5 s after the last one, so an idle
+ * screen no longer wakes a CPU 120 times a second. */
+static int op13_enable_vblank(struct drm_simple_display_pipe *pipe)
+{
+	struct op13_scanout *p = to_op13(pipe->crtc.dev);
+	writel(BIT(2), p->regs + 0x36808);
+	writel(BIT(2), p->regs + 0x36800);
+	return 0;
+}
+
+static void op13_disable_vblank(struct drm_simple_display_pipe *pipe)
+{
+	struct op13_scanout *p = to_op13(pipe->crtc.dev);
+	writel(0, p->regs + 0x36800);
+}
 
 static void op13_enable(struct drm_simple_display_pipe *pipe,
 			struct drm_crtc_state *cs, struct drm_plane_state *ps)
 {
 	struct op13_scanout *p = to_op13(pipe->crtc.dev);
+	op13_bus(p, true);
 	mutex_lock(&p->hw_lock);
 	op13_panel_wake(p);
 	mutex_unlock(&p->hw_lock);
 	drm_crtc_vblank_on(&pipe->crtc);
-	if (drm_crtc_vblank_get(&pipe->crtc))
-		drm_warn(pipe->crtc.dev, "completion counting unavailable\n");
 	WRITE_ONCE(p->running, true);
 }
 
@@ -510,8 +636,8 @@ static void op13_disable(struct drm_simple_display_pipe *pipe)
 	mutex_unlock(&p->hw_lock);
 	op13_send_event(&pipe->crtc);
 	WRITE_ONCE(p->running, false);
-	drm_crtc_vblank_put(&pipe->crtc);
 	drm_crtc_vblank_off(&pipe->crtc);
+	op13_bus(p, false);
 }
 
 static enum drm_mode_status op13_mode_valid(struct drm_simple_display_pipe *pipe,
@@ -523,6 +649,7 @@ static enum drm_mode_status op13_mode_valid(struct drm_simple_display_pipe *pipe
 static const struct drm_simple_display_pipe_funcs op13_pipe_funcs = {
 	.mode_valid = op13_mode_valid, .check = op13_check, .update = op13_update,
 	.enable = op13_enable, .disable = op13_disable, .enable_vblank = op13_enable_vblank,
+	.disable_vblank = op13_disable_vblank,
 };
 
 static int op13_get_modes(struct drm_connector *connector)
@@ -579,7 +706,7 @@ static int op13_stats(struct seq_file *m, void *unused)
 	struct op13_timing *timing;
 	unsigned long flags;
 	u64 count, i;
-	seq_puts(m, "Continuous TE vblank and independent on-demand DMA completion.\n");
+	seq_puts(m, "On-demand TE vblank and independent on-demand DMA completion.\n");
 	seq_printf(m, "te %lld\ndones %lld\ncompleted_transfers %lld\nfailures %lld\n",
 		atomic64_read(&p->te), atomic64_read(&p->dones),
 		atomic64_read(&p->flips), atomic64_read(&p->failures));
@@ -665,6 +792,19 @@ static int op13_probe(struct platform_device *pdev)
 		ret = -EINVAL;
 		goto module_put_owner;
 	}
+	/* The retained display is running: vote before anything relies on it. */
+	p->bus = of_icc_get(&owner->dev, "mdp0-mem");
+	if (IS_ERR(p->bus)) {
+		drm_warn(&p->drm, "no memory bandwidth path (%ld)\n", PTR_ERR(p->bus));
+		p->bus = NULL;
+	}
+	if (p->bus) {
+		ret = devm_add_action_or_reset(&pdev->dev, op13_bus_put, p->bus);
+		if (ret)
+			goto module_put_owner;
+	}
+	op13_bus(p, true);
+	bus_vote = p->bus;
 	blank = dmam_alloc_coherent(&pdev->dev, PITCH * HEIGHT, &p->blank_dma, GFP_KERNEL);
 	if (!blank) {
 		ret = -ENOMEM;
@@ -724,7 +864,6 @@ static int op13_probe(struct platform_device *pdev)
 		goto restore_auto;
 	writel(FRAME_DONE, p->regs + 0x1018);
 	writel(BIT(2), p->regs + 0x36808);
-	writel(BIT(2), p->regs + 0x36800);
 	writel(FRAME_DONE, p->regs + 0x1010);
 	ret = op13_transfer(p, ORIGINAL_FB, NULL);
 	if (ret)
@@ -734,6 +873,8 @@ static int op13_probe(struct platform_device *pdev)
 		goto restore_auto;
 	if (panel && op13_dsi_init(p, &pdev->dev))
 		drm_warn(&p->drm, "panel control unavailable; retained panel only\n");
+	else if (panel)
+		WRITE_ONCE(op13_panel_owner, p);
 	drm_debugfs_add_file(&p->drm, "oneplus13_scanout", op13_stats, NULL);
 	ret = drm_dev_register(&p->drm, 0);
 	if (ret)

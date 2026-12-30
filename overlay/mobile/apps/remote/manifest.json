@@ -1,0 +1,8 @@
+{
+  "id": "remote",
+  "name": "Remote",
+  "comment": "A TV remote through the infrared transmitter",
+  "icon": "omarchy-remote",
+  "requires": "/dev/lirc0",
+  "permissions": []
+}

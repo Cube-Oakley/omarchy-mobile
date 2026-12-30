@@ -1,0 +1,7 @@
+{
+  "id": "bugs",
+  "name": "Bugs",
+  "comment": "Note what went wrong; the phone's state is kept with it",
+  "icon": "dialog-warning",
+  "permissions": []
+}

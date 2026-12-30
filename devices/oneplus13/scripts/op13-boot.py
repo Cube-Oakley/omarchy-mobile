@@ -6,7 +6,7 @@
   op13-boot.py flash IMAGE SHA256    (Linux or fastboot) -> flash boot_a only, boot it
   op13-boot.py linux                 fastboot -> normal boot from boot_a, wait for SSH
   op13-boot.py wait                  no restart: wait for SSH (re-activates host USB)
-  op13-boot.py status                fastboot identity and slot A state
+  op13-boot.py status                no restart: Linux release, or fastboot identity and slot A state
 
 Every fastboot action first checks the private serial, product `sun`, unlocked
 state and active slot A. Flashing writes only `boot_a`, refuses images that are
@@ -15,6 +15,7 @@ VBMeta, slots or the slot-success flag (see mark-boot-successful.py).
 """
 import argparse
 import hashlib
+import json
 import os
 from pathlib import Path
 import re
@@ -25,8 +26,8 @@ import time
 
 ROOT = Path(__file__).resolve().parent.parent
 SSH = ROOT / 'out/native-probe17/arch-session/ssh'
-NM_PROFILE = 'd83e85f0-b43f-4a26-a597-26efa606b885'
-HOST_IFACE = 'enp198s0f0u2'
+SESSION = SSH.with_name('session.json')
+HOST_MAC = '02:70:13:00:00:02'  # Fixed gadget MAC set by the probe, not a workstation NIC.
 BOOT_SIZE = 100663296
 
 
@@ -55,8 +56,9 @@ def getvar(name):
 
 
 def in_fastboot():
+    target = serial()  # Validate the selection even if fastboot lists no devices.
     r = subprocess.run(['fastboot', 'devices'], text=True, capture_output=True, timeout=15)
-    return any(line.split()[:1] == [serial()] for line in r.stdout.splitlines())
+    return any(line.split()[:1] == [target] for line in r.stdout.splitlines())
 
 
 def check_identity():
@@ -90,13 +92,41 @@ def to_fastboot():
     wait_fastboot()
 
 
+def host_link():
+    """Load the private link created by start-native-arch.py, with explicit overrides."""
+    try:
+        metadata = json.loads(SESSION.read_text())
+    except FileNotFoundError:
+        metadata = {}
+    except (OSError, ValueError) as exc:
+        raise SystemExit(f'Cannot read USB session metadata: {exc}') from exc
+    if not isinstance(metadata, dict):
+        raise SystemExit('Invalid USB session metadata')
+    profile = os.environ.get('OP13_NM_PROFILE', metadata.get('network_profile_uuid'))
+    iface = os.environ.get('OP13_HOST_IFACE', metadata.get('interface'))
+    if not isinstance(profile, str) or not re.fullmatch(
+            r'[0-9a-fA-F]{8}(?:-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}', profile):
+        raise SystemExit('Provide OP13_NM_PROFILE or the NetworkManager UUID in session.json')
+    if not isinstance(iface, str) or not re.fullmatch(r'[a-zA-Z0-9_][a-zA-Z0-9_.-]{0,14}', iface):
+        raise SystemExit('Provide OP13_HOST_IFACE or the gadget interface in session.json')
+    return profile, iface
+
+
+def gadget_present(iface):
+    try:
+        return (Path('/sys/class/net') / iface / 'address').read_text().strip().lower() == HOST_MAC
+    except OSError:
+        return False
+
+
 def wait_linux(seconds=180):
     """Re-activate the host profile once the gadget re-enumerates, then wait for SSH."""
+    profile, iface = host_link()
     end = time.monotonic() + seconds
     activated = False
     while time.monotonic() < end:
-        if Path(f'/sys/class/net/{HOST_IFACE}').exists() and not activated:
-            r = subprocess.run(['nmcli', 'connection', 'up', 'uuid', NM_PROFILE, 'ifname', HOST_IFACE],
+        if not activated and gadget_present(iface):
+            r = subprocess.run(['nmcli', 'connection', 'up', 'uuid', profile, 'ifname', iface],
                                capture_output=True, text=True, timeout=30)
             activated = r.returncode == 0
         if activated:
@@ -128,10 +158,20 @@ def main():
         if not (a.image and a.sha256):
             ap.error(f'{a.action} needs IMAGE and SHA256')
         image = checked_image(a.image, a.sha256)
+    if a.action in ('ram', 'flash', 'linux'):
+        # Refuse a missing local connection setup before any restart or write.
+        host_link()
+        if not os.access(SSH, os.X_OK):
+            ap.error('Missing USB SSH helper from start-native-arch.py')
     if a.action == 'wait':
         wait_linux()
         return
-    to_fastboot()
+    if a.action == 'status' and not in_fastboot():
+        r = ssh('cat /proc/sys/kernel/random/boot_id; uname -r', timeout=15)
+        print('linux:', ' '.join(r.stdout.split()) if r.returncode == 0 else 'unreachable (not in fastboot either)')
+        return
+    if a.action != 'status':
+        to_fastboot()
     state = check_identity()
     print('fastboot:', state)
     if a.action in ('fastboot', 'status'):

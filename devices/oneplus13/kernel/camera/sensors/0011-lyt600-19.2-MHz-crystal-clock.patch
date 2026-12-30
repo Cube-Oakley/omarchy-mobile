@@ -1,0 +1,93 @@
+Subject: [PATCH] media: i2c: lyt600: run from the 19.2 MHz crystal clock
+
+[omarchy] At high gain the tele's raw frames lost about 46 rows a frame to
+full-scale clipping, one every 49.95 lines at a stable ~2.45 kHz drifting
+through the frame (faint bands in the binned preview). The 24 MHz camera
+clock comes from the BIST MCLK PLL, and every sensor on it runs about 5%
+fast (the clock is really ~25.3 MHz). From the 19.2 MHz crystal, as stock
+clocks it, the rows are clean. The line timing follows INCK with OPPO's PLL
+ratios (rewriting the PLL registers changed nothing), so the modes keep
+OPPO's PLL and report 0.8x the 24 MHz pixel rates. The 2048x1536 frame
+length shrinks to keep 25 fps; 4096x3072 runs at 24 fps. Applies after 0004
+and 0007.
+
+---
+--- a/drivers/media/i2c/lyt600.c
++++ b/drivers/media/i2c/lyt600.c
+@@ -1,8 +1,9 @@
+ // SPDX-License-Identifier: GPL-2.0
+ /*
+  * Sony LYT-600 sensor driver (50 MP quad Bayer, chip ID 0x8202) on three
+- * C-PHY trios from a 24 MHz INCK: 4x4 binned 2048x1536 at 24 fps
+- * (1440 Msps) and 2x2 binned 4096x3072 at 30 fps (2004 Msps), RAW10.
++ * C-PHY trios from the 19.2 MHz crystal clock (as stock): 4x4 binned
++ * 2048x1536 at 25 fps (1152 Msps) and 2x2 binned 4096x3072 at 24 fps
++ * (1603 Msps), RAW10.
+  *
+  * Register tables from OPPO's MT6989 kernel modules (omegas2main_mipi_raw,
+  * GPL-2.0, which accepts chip IDs 0x8202 and 0x8206): its init, custom10
+@@ -57,10 +58,13 @@
+ 
+ #define LYT600_REG_TEST_PATTERN		CCI_REG16(0x0600)
+ 
+-#define LYT600_XVCLK_RATE		24000000
++#define LYT600_XVCLK_RATE		19200000
+ #define LYT600_DATA_TRIOS		3
+ 
+-/* C-PHY symbol rates (OP PLL) */
++/*
++ * C-PHY symbol rates (OP PLL) at 24 MHz, as the DT lists them; at 19.2 MHz
++ * the trios run at 0.8x (1152 and 1603.2 Msps), which the PHY accepts.
++ */
+ static const s64 lyt600_link_freqs[] = {
+ 	1440000000LL,
+ 	2004000000LL,
+@@ -86,10 +90,19 @@
+ 	u32 num_regs;
+ };
+ 
+-/* omegas2main_init_setting: OPPO's MT6989 kernel modules (GPL-2.0), 24 MHz INCK */
++/*
++ * omegas2main_init_setting: OPPO's MT6989 kernel modules (GPL-2.0), with
++ * EXCK_FREQ for a 19.2 MHz INCK. OPPO's tables are for 24 MHz, but this
++ * board's 24 MHz camera clock (the BIST MCLK PLL) runs about 5% fast and
++ * puts a ~2.45 kHz disturbance into the readout: at high gain whole rows
++ * clip to full scale. Stock clocks the sensor from the crystal. The line
++ * timing follows INCK with OPPO's PLL ratios (rewriting the PLL registers
++ * changed nothing), so the modes keep OPPO's PLL and run at 0.8x their
++ * 24 MHz pixel and link rates.
++ */
+ static const struct cci_reg_sequence lyt600_init_regs[] = {
+-	{ CCI_REG8(0x0136), 0x18 },
+-	{ CCI_REG8(0x0137), 0x00 },
++	{ CCI_REG8(0x0136), 0x13 },
++	{ CCI_REG8(0x0137), 0x33 },
+ 	{ CCI_REG8(0x961c), 0x04 },
+ 	{ CCI_REG8(0xf800), 0x18 },
+ 	{ CCI_REG8(0xf801), 0x18 },
+@@ -1302,10 +1315,10 @@
+ 		.width		= 2048,
+ 		.height		= 1536,
+ 		.hts		= 4024,
+-		.vts_min	= 6024,
++		.vts_min	= 4638,		/* 25 fps */
+ 		.exposure_margin = 56,
+ 		.link_freq_index = 0,
+-		.pixel_rate	= 583200000,
++		.pixel_rate	= 466560000,
+ 		.regs		= lyt600_2048x1536_regs,
+ 		.num_regs	= ARRAY_SIZE(lyt600_2048x1536_regs),
+ 	},
+@@ -1313,10 +1326,10 @@
+ 		.width		= 4096,
+ 		.height		= 3072,
+ 		.hts		= 7500,
+-		.vts_min	= 3900,
++		.vts_min	= 3900,		/* 24 fps */
+ 		.exposure_margin = 56,
+ 		.link_freq_index = 1,
+-		.pixel_rate	= 878400000,
++		.pixel_rate	= 702720000,
+ 		.regs		= lyt600_4096x3072_regs,
+ 		.num_regs	= ARRAY_SIZE(lyt600_4096x3072_regs),
+ 	},

@@ -34,20 +34,52 @@ ShellRoot {
             } catch (e) { root.hotspotMessage = "The hotspot did not answer"; }
         }
     }
-    // VPNs (omarchy-mobile-vpn) and the one being given its password.
+    // VPNs (omarchy-mobile-vpn): the one being given its username and
+    // password (vpnFocus: which field), the files one can be added from, and
+    // the file of the one just added (it may go once the VPN has its copy).
     property var vpns: []
+    property string vpnWifi: ""
     property string vpnEditing: ""
+    property bool vpnEditLogin: false
+    property bool vpnEditSaved: false
+    property string vpnFocus: ""
     property string vpnMessage: ""
+    property string vpnRemoving: ""
+    property bool vpnPicking: false
+    property var vpnProfiles: []
+    property string vpnAdded: ""
     function vpnRun(args, input) {
         if (vpnTool.running) return;
-        vpnMessage = args[0] === "status" ? vpnMessage : args[0] === "on" ? "Connecting…" : "Working…";
+        vpnMessage = args[0] === "status" ? vpnMessage : args[0] === "on" ? "Connecting…"
+                   : args[0] === "import" ? "Adding…" : args[0] === "profiles" ? "" : "Working…";
+        vpnTool.args = args;
         vpnTool.payload = input || "";
         vpnTool.stdinEnabled = !!input;
         vpnTool.command = [Quickshell.env("HOME") + "/.local/bin/omarchy-mobile-vpn"].concat(args);
         vpnTool.running = true;
     }
+    function vpnEdit(vpn) {
+        vpnRemoving = "";
+        vpnEditLogin = vpn.login;
+        vpnEditSaved = vpn.saved;
+        vpnUserField.text = vpn.username || "";
+        vpnField.text = "";
+        vpnFocus = vpn.login && !vpn.username ? "user" : "password";
+        vpnEditing = vpn.name;
+        // Typing goes straight to the field the form starts on.
+        Qt.callLater(() => (vpnFocus === "user" ? vpnUserField : vpnField).forceActiveFocus());
+    }
+    function vpnDone(done) {
+        return done === "turned on" ? "Connected."
+             : done === "off at home" || done === "turned off at home" ? "Off for now: the phone is on a home Wi-Fi."
+             : done === "needs its username and password" ? "It comes on by itself once its username and password are saved."
+             : done === "offline" ? "It comes on with the next network."
+             : done.startsWith("reconnected") ? "Connected."
+             : done.startsWith("failed: ") ? "Could not connect: " + done.slice(8) : "";
+    }
     Process {
         id: vpnTool
+        property var args: []
         property string payload: ""
         stdout: StdioCollector {}
         onStarted: {
@@ -58,8 +90,17 @@ ShellRoot {
             stdinEnabled = false;
             try {
                 const result = JSON.parse(stdout.text);
-                if (result.ok) { root.vpns = result.vpns || []; root.vpnMessage = ""; }
-                else { root.vpnMessage = result.error || "The VPN did not answer"; root.vpnRun(["status"]); }
+                if (!result.ok) { root.vpnMessage = result.error || "The VPN did not answer"; root.vpnRun(["status"]); return; }
+                if (result.vpns) root.vpns = result.vpns;
+                if (result.wifi !== undefined) root.vpnWifi = result.wifi || "";
+                if (result.profiles) root.vpnProfiles = result.profiles;
+                root.vpnMessage = result.added ? "Added " + result.added + "." : root.vpnDone(result.done || "");
+                if (args[0] === "import") {
+                    root.vpnPicking = false;
+                    root.vpnAdded = args[1];
+                    const added = root.vpns.find(v => v.name === result.added);
+                    if (added && !added.saved) root.vpnEdit(added);
+                } else if (args[0] === "discard") root.vpnAdded = "";
             } catch (e) { root.vpnMessage = "The VPN did not answer"; }
         }
     }
@@ -72,6 +113,16 @@ ShellRoot {
     }
     property var wifi: ({available: false})
     property var networks: []
+    // The device's own Wi-Fi switches (omarchy-mobile-wifi device, from its
+    // adapter): the OnePlus 13's known places and private scanning.
+    property var wifiDevice: ({supported: false})
+    function wifiDeviceRun(args) {
+        if (wifiDeviceRequest.running) return;
+        wifiDeviceRequest.payload = args.length ? JSON.stringify({args: args}) + "\n" : "";
+        wifiDeviceRequest.command = [Quickshell.env("HOME") + "/.local/bin/omarchy-mobile-wifi",
+                                     args.length ? "device-set" : "device"];
+        wifiDeviceRequest.running = true;
+    }
     property string networkMessage: ""
     function goBack() {
         if (speedOpen) { speedOpen = false; return; }
@@ -87,15 +138,16 @@ ShellRoot {
         }
         dnsEditing = false;
         ipEditing = "";
-        panel = panel === "wifi" ? "network" : "home";
+        panel = panel === "wifi" || panel === "data" ? "network" : "home";
     }
     function openPanel(name) {
-        if (["home", "appearance", "clipboard", "network", "wifi", "sound", "battery", "about", "bluetooth", "display", "storage", "apps", "security", "activity", "keyboard"].indexOf(name) >= 0) {
+        if (["home", "appearance", "clipboard", "network", "wifi", "sound", "battery", "about", "bluetooth", "display", "storage", "apps", "security", "activity", "keyboard", "data"].indexOf(name) >= 0) {
             speedOpen = false;
             dnsEditing = false;
             panel = name;
         }
         if (name === "wifi" || name === "network") net.run("status");
+        if (name === "wifi") wifiDeviceRun([]);
         if (name === "network") { hotspotRun(["status"]); vpnRun(["status"]); }
     }
     function setDnd(enabled) {
@@ -185,6 +237,7 @@ ShellRoot {
     function panelOpened() {
         if (panel === "clipboard") clipRequest.run("history");
         if (panel === "wifi" || panel === "network") net.run("status");
+        if (panel === "wifi") wifiDeviceRun([]);
         if (panel === "network") { hotspotRun(["status"]); vpnRun(["status"]); }
     }
     Connections {
@@ -192,6 +245,22 @@ ShellRoot {
         function onPanelChanged() { root.panelOpened(); }
     }
     Component.onCompleted: Qt.callLater(panelOpened)
+    Process {
+        id: wifiDeviceRequest
+        stdinEnabled: true
+        property string payload: ""
+        command: [Quickshell.env("HOME") + "/.local/bin/omarchy-mobile-wifi", "device"]
+        stdout: StdioCollector {}
+        onStarted: { if (payload) write(payload); payload = ""; stdinEnabled = false; }
+        onExited: {
+            stdinEnabled = true;
+            try {
+                const result = JSON.parse(stdout.text);
+                if (result.supported !== undefined) root.wifiDevice = result;
+                if (result.error) root.networkMessage = result.error;
+            } catch (e) {}
+        }
+    }
     Process {
         id: net
         stdinEnabled: true
@@ -250,8 +319,8 @@ ShellRoot {
         implicitWidth: 480
         implicitHeight: 840
         color: MobileTheme.background
-        onClosed: Qt.quit()
-        onBackingWindowVisibleChanged: if (!backingWindowVisible) Qt.quit()
+        onClosed: AppExit.quit()
+        onBackingWindowVisibleChanged: if (!backingWindowVisible) AppExit.quit()
         function fieldWantsKeyboard() {
             return (root.dnsEditing && root.panel === "wifi" && !root.dnsAuto)
                 || (root.ipEditing !== "" && root.panel === "wifi" && !root.ipAuto)
@@ -271,6 +340,23 @@ ShellRoot {
         Process {
             id: hideKb
             command: [Quickshell.env("HOME") + "/.local/bin/omarchy-mobile-keyboard", "hide"]
+        }
+        // A field taking focus shows no keyboard by itself (text-input-v3
+        // only tells the keyboard which field it is): only the keyboard's own
+        // command shows it. The Network page's VPN login, hotspot, address and DNS fields
+        // and Security's password never could (October 21).
+        readonly property bool keyboardWanted: fieldWantsKeyboard()
+        onKeyboardWantedChanged: {
+            if (keyboardWanted) {
+                hideAgain.stop();
+                showKb.running = true;
+            } else {
+                suppressKeyboard();
+            }
+        }
+        Process {
+            id: showKb
+            command: [Quickshell.env("HOME") + "/.local/bin/omarchy-mobile-keyboard", "show"]
         }
         Timer {
             id: hideAgain
@@ -322,7 +408,7 @@ ShellRoot {
             PageHeader {
                 Layout.fillWidth: true
                 kicker: root.panel === "home" ? "OMARCHY" : "SETTINGS"
-                title: root.speedOpen ? "Speed test" : root.panel === "battery" && batteryPage.detailsOpen ? "Battery details" : ({home: "Settings", appearance: "Appearance", clipboard: "Clipboard", network: "Network", wifi: "Wi-Fi", sound: "Sound", battery: "Battery", about: "About", bluetooth: "Bluetooth", display: "Display", storage: "Storage", apps: "Apps", weather: "Weather", security: "Security", activity: "Activity", keyboard: "Keyboard"})[root.panel] || "Settings"
+                title: root.speedOpen ? "Speed test" : root.panel === "battery" && batteryPage.detailsOpen ? "Battery details" : ({home: "Settings", appearance: "Appearance", clipboard: "Clipboard", network: "Network", wifi: "Wi-Fi", sound: "Sound", battery: "Battery", about: "About", bluetooth: "Bluetooth", display: "Display", storage: "Storage", data: "Data usage", apps: "Apps", weather: "Weather", security: "Security", activity: "Activity", keyboard: "Keyboard"})[root.panel] || "Settings"
                 backVisible: root.panel !== "home" || root.speedOpen
                 onBackClicked: root.goBack()
             }
@@ -411,6 +497,11 @@ ShellRoot {
                 Layout.fillWidth: true
                 Layout.fillHeight: true
                 onAppearanceRequested: root.panel = "appearance"
+            }
+            DataUsagePage {
+                visible: root.panel === "data"
+                Layout.fillWidth: true
+                Layout.fillHeight: true
             }
             StoragePage {
                 visible: root.panel === "storage"
@@ -508,6 +599,12 @@ ShellRoot {
                         value: root.wifi.radio === false ? "Off" : root.wifi.connected ? (root.wifi.ssid || root.wifi.connection || "Connected") : "Not connected"
                         onClicked: root.openPanel("wifi")
                     }
+                    SettingsRow {
+                        width: parent.width
+                        label: "Data usage"
+                        value: "Mobile data"
+                        onClicked: root.openPanel("data")
+                    }
                     // Mobile data shared over Wi-Fi.
                     Text { width: parent.width; topPadding: 12; text: "Hotspot"; color: MobileTheme.foreground; font.family: MobileTheme.fontFamily; font.pixelSize: 19; font.bold: true }
                     SettingsRow {
@@ -557,44 +654,117 @@ ShellRoot {
                         font.family: MobileTheme.fontFamily
                         font.pixelSize: 13
                     }
-                    Text { width: parent.width; topPadding: 12; visible: root.vpns.length > 0; text: "VPN"; color: MobileTheme.foreground; font.family: MobileTheme.fontFamily; font.pixelSize: 19; font.bold: true }
+                    Text { width: parent.width; topPadding: 12; text: "VPN"; color: MobileTheme.foreground; font.family: MobileTheme.fontFamily; font.pixelSize: 19; font.bold: true }
                     Repeater {
                         model: root.vpns
                         delegate: Column {
+                            id: vpnItem
                             required property var modelData
                             width: parent.width
                             spacing: 10
                             SettingsRow {
                                 width: parent.width
-                                label: modelData.name
+                                label: vpnItem.modelData.name
                                 value: vpnTool.running ? "…"
-                                     : modelData.state === "on" ? "On" + (modelData.address ? " · " + modelData.address : "")
-                                     : modelData.state === "connecting" ? "Connecting"
-                                     : modelData.saved ? "Off" : "Needs its password"
-                                selected: modelData.state === "on"
+                                     : vpnItem.modelData.state === "on" ? "On" + (vpnItem.modelData.address ? " · " + vpnItem.modelData.address : "")
+                                     : vpnItem.modelData.state === "connecting" ? "Connecting"
+                                     : vpnItem.modelData.saved ? "Off" : "Needs its sign-in"
+                                selected: vpnItem.modelData.state === "on"
                                 onClicked: {
-                                    if (modelData.state !== "off") root.vpnRun(["off", modelData.name]);
-                                    else if (!modelData.saved) { vpnField.text = ""; root.vpnEditing = modelData.name; }
-                                    else root.vpnRun(["on", modelData.name]);
+                                    if (vpnItem.modelData.state !== "off") root.vpnRun(["off", vpnItem.modelData.name]);
+                                    else if (!vpnItem.modelData.saved) root.vpnEdit(vpnItem.modelData);
+                                    else root.vpnRun(["on", vpnItem.modelData.name]);
+                                }
+                            }
+                            // On by itself away from home, like Android's
+                            // always-on VPN with a home exception.
+                            SettingsRow {
+                                width: parent.width
+                                visible: root.vpnEditing === ""
+                                label: "Always on"
+                                value: !vpnItem.modelData.always ? "Off" : vpnItem.modelData.home.length ? "Away from home" : "Everywhere"
+                                selected: vpnItem.modelData.always
+                                onClicked: root.vpnRun(["always", vpnItem.modelData.name, vpnItem.modelData.always ? "off" : "on"])
+                            }
+                            Text {
+                                width: parent.width
+                                visible: vpnItem.modelData.always && root.vpnEditing === ""
+                                wrapMode: Text.WordWrap
+                                text: vpnItem.modelData.home.length
+                                    ? "Comes on by itself on mobile data and every other Wi-Fi; off on these home networks:"
+                                    : "Comes on by itself over every network. Add your home Wi-Fi to keep it off there."
+                                color: MobileTheme.secondary
+                                font.family: MobileTheme.fontFamily
+                                font.pixelSize: 13
+                            }
+                            Repeater {
+                                model: vpnItem.modelData.always && root.vpnEditing === "" ? vpnItem.modelData.home : []
+                                delegate: RowLayout {
+                                    required property string modelData
+                                    width: vpnItem.width
+                                    spacing: 10
+                                    Text {
+                                        Layout.fillWidth: true
+                                        text: modelData
+                                        elide: Text.ElideRight
+                                        color: MobileTheme.foreground
+                                        font.family: MobileTheme.fontFamily
+                                        font.pixelSize: 16
+                                    }
+                                    TouchButton {
+                                        Layout.preferredWidth: 120
+                                        label: "Remove"
+                                        onClicked: root.vpnRun(["home", vpnItem.modelData.name, "remove", modelData])
+                                    }
+                                }
+                            }
+                            TouchButton {
+                                width: parent.width
+                                visible: vpnItem.modelData.always && root.vpnEditing === "" && root.vpnWifi !== ""
+                                         && vpnItem.modelData.home.indexOf(root.vpnWifi) < 0
+                                label: "Add " + root.vpnWifi + " as home"
+                                onClicked: root.vpnRun(["home", vpnItem.modelData.name, "add", root.vpnWifi])
+                            }
+                            RowLayout {
+                                width: parent.width
+                                visible: root.vpnEditing === "" && root.vpnRemoving !== vpnItem.modelData.name
+                                spacing: 10
+                                TouchButton {
+                                    Layout.fillWidth: true
+                                    visible: vpnItem.modelData.kind !== "wireguard"
+                                    label: !vpnItem.modelData.login ? "Password" : vpnItem.modelData.saved ? "Change sign-in" : "Sign in"
+                                    onClicked: root.vpnEdit(vpnItem.modelData)
+                                }
+                                TouchButton {
+                                    Layout.fillWidth: true
+                                    label: "Remove"
+                                    onClicked: root.vpnRemoving = vpnItem.modelData.name
                                 }
                             }
                             RowLayout {
                                 width: parent.width
-                                visible: root.vpnEditing === "" && modelData.kind !== "wireguard"
+                                visible: root.vpnEditing === "" && root.vpnRemoving === vpnItem.modelData.name
                                 spacing: 10
+                                TouchButton { Layout.fillWidth: true; label: "Keep"; onClicked: root.vpnRemoving = "" }
                                 TouchButton {
-                                    Layout.fillWidth: true
-                                    label: modelData.saved ? "Change password" : "Enter password"
-                                    onClicked: { vpnField.text = ""; root.vpnEditing = modelData.name; }
-                                }
-                                TouchButton {
-                                    Layout.fillWidth: true
-                                    visible: modelData.saved
-                                    label: "Forget password"
-                                    onClicked: root.vpnRun(["forget", modelData.name])
+                                    Layout.fillWidth: true; label: "Remove it"; selected: true
+                                    onClicked: { root.vpnRemoving = ""; root.vpnRun(["remove", vpnItem.modelData.name]); }
                                 }
                             }
                         }
+                    }
+                    TouchTextField {
+                        id: vpnUserField
+                        width: parent.width
+                        implicitHeight: 50
+                        visible: root.vpnEditing !== "" && root.vpnEditLogin
+                        placeholderText: "Username for " + root.vpnEditing
+                        inputMethodHints: Qt.ImhNoAutoUppercase | Qt.ImhNoPredictiveText
+                        color: MobileTheme.foreground
+                        placeholderTextColor: MobileTheme.secondary
+                        background: Rectangle { radius: MobileTheme.radius(10); color: MobileTheme.surface; border.color: MobileTheme.muted }
+                        editing: root.vpnEditing !== "" && root.vpnFocus === "user"
+                        onEditingRequested: { root.vpnFocus = "user"; forceActiveFocus(); }
                     }
                     TouchTextField {
                         id: vpnField
@@ -602,33 +772,80 @@ ShellRoot {
                         implicitHeight: 50
                         visible: root.vpnEditing !== ""
                         echoMode: TextInput.Password
-                        placeholderText: "Password for " + root.vpnEditing
+                        placeholderText: root.vpnEditSaved ? "Password (empty keeps the saved one)" : "Password for " + root.vpnEditing
                         color: MobileTheme.foreground
                         placeholderTextColor: MobileTheme.secondary
                         background: Rectangle { radius: MobileTheme.radius(10); color: MobileTheme.surface; border.color: MobileTheme.muted }
-                        editing: root.vpnEditing !== ""
-                        onEditingRequested: forceActiveFocus()
+                        editing: root.vpnEditing !== "" && root.vpnFocus === "password"
+                        onEditingRequested: { root.vpnFocus = "password"; forceActiveFocus(); }
                     }
                     RowLayout {
                         width: parent.width
                         visible: root.vpnEditing !== ""
                         spacing: 10
-                        TouchButton { Layout.fillWidth: true; label: "Cancel"; onClicked: { vpnField.text = ""; root.vpnEditing = ""; } }
+                        TouchButton {
+                            Layout.fillWidth: true; label: "Cancel"
+                            onClicked: { vpnField.text = ""; vpnUserField.text = ""; root.vpnEditing = ""; }
+                        }
                         TouchButton {
                             Layout.fillWidth: true; label: "Save"; selected: true
                             onClicked: {
-                                if (!vpnField.text) return;
-                                root.vpnRun(["password", root.vpnEditing], vpnField.text + "\n");
+                                if (root.vpnEditLogin) {
+                                    if (!vpnUserField.text.trim() || (!vpnField.text && !root.vpnEditSaved)) return;
+                                    root.vpnRun(["login", root.vpnEditing], vpnUserField.text.trim() + "\n" + vpnField.text + "\n");
+                                } else {
+                                    if (!vpnField.text) return;
+                                    root.vpnRun(["password", root.vpnEditing], vpnField.text + "\n");
+                                }
                                 vpnField.text = "";
+                                vpnUserField.text = "";
                                 root.vpnEditing = "";
                             }
                         }
                     }
+                    // Adding one: the OpenVPN profiles and WireGuard files in
+                    // Downloads, Documents and the home folder.
+                    TouchButton {
+                        width: parent.width
+                        visible: root.vpnEditing === "" && !root.vpnPicking
+                        label: "Add a VPN from a file"
+                        onClicked: { root.vpnPicking = true; root.vpnProfiles = []; root.vpnRun(["profiles"]); }
+                    }
+                    Repeater {
+                        model: root.vpnPicking ? root.vpnProfiles : []
+                        delegate: SettingsRow {
+                            required property var modelData
+                            width: parent.width
+                            label: modelData.name
+                            value: modelData.folder + " · " + (modelData.kind === "wireguard" ? "WireGuard" : "OpenVPN")
+                            onClicked: root.vpnRun(["import", modelData.path])
+                        }
+                    }
                     Text {
                         width: parent.width
-                        visible: root.vpns.length > 0
+                        visible: root.vpnPicking && root.vpnProfiles.length === 0 && !vpnTool.running
                         wrapMode: Text.WordWrap
-                        text: root.vpnMessage || "The password stays on the phone, readable by the system only."
+                        text: "No OpenVPN profile (.ovpn) or WireGuard file (.conf) in Downloads, Documents or the home folder. Save one there first, from the browser or sent from a computer."
+                        color: MobileTheme.secondary
+                        font.family: MobileTheme.fontFamily
+                        font.pixelSize: 13
+                    }
+                    TouchButton {
+                        width: parent.width
+                        visible: root.vpnPicking
+                        label: "Cancel"
+                        onClicked: root.vpnPicking = false
+                    }
+                    TouchButton {
+                        width: parent.width
+                        visible: root.vpnAdded !== "" && !root.vpnPicking && root.vpnEditing === ""
+                        label: "Delete " + root.vpnAdded.split("/").pop() + " (the VPN kept a copy)"
+                        onClicked: root.vpnRun(["discard", root.vpnAdded])
+                    }
+                    Text {
+                        width: parent.width
+                        wrapMode: Text.WordWrap
+                        text: root.vpnMessage || "Usernames, passwords and keys stay on the phone, readable by the system only."
                         color: MobileTheme.secondary
                         font.family: MobileTheme.fontFamily
                         font.pixelSize: 13
@@ -652,6 +869,54 @@ ShellRoot {
                         value: root.wifi.radio === false ? "Off" : "On"
                         selected: root.wifi.radio !== false
                         onClicked: net.run("radio", {enabled: root.wifi.radio === false})
+                    }
+                    SettingsRow {
+                        width: parent.width
+                        visible: root.wifiDevice.supported === true
+                        label: "Only at known places"
+                        value: root.wifiDevice.known_places_only !== true ? "Off"
+                            : root.wifiDevice.places > 0 ? "On · " + root.wifiDevice.places + (root.wifiDevice.places === 1 ? " tower" : " towers")
+                            : "On"
+                        selected: root.wifiDevice.known_places_only === true
+                        enabled: !wifiDeviceRequest.running
+                        onClicked: root.wifiDeviceRun(["known-places", root.wifiDevice.known_places_only === true ? "off" : "on"])
+                    }
+                    Text {
+                        width: parent.width
+                        visible: root.wifiDevice.known_places_only === true
+                        wrapMode: Text.WordWrap
+                        text: "Wi-Fi stays off with no scanning away from places where the phone was on a saved network, known by their cell towers. Turn Wi-Fi on to join somewhere new; it is learned once connected."
+                            + (root.wifiDevice.here === true ? " Here is a known place." : root.wifiDevice.here === false ? " Here is not a known place yet." : "")
+                        color: MobileTheme.secondary
+                        font.family: MobileTheme.fontFamily
+                        font.pixelSize: 13
+                    }
+                    TouchButton {
+                        width: parent.width
+                        visible: root.wifiDevice.supported === true && root.wifiDevice.places > 0
+                        label: "Forget known places"
+                        enabled: !wifiDeviceRequest.running
+                        onClicked: root.wifiDeviceRun(["forget-places"])
+                    }
+                    SettingsRow {
+                        width: parent.width
+                        visible: root.wifiDevice.supported === true
+                        label: "Private scanning"
+                        value: root.wifiDevice.scan_privacy === true ? "On" : "Off"
+                        selected: root.wifiDevice.scan_privacy === true
+                        enabled: !wifiDeviceRequest.running
+                        onClicked: root.wifiDeviceRun(["scan-privacy", root.wifiDevice.scan_privacy === true ? "off" : "on"])
+                    }
+                    Text {
+                        width: parent.width
+                        visible: root.wifiDevice.supported === true
+                        wrapMode: Text.WordWrap
+                        text: root.wifiDevice.scan_privacy === true
+                            ? "Scans use a random address, so networks around cannot follow the phone. Joining takes a few seconds longer."
+                            : "Scans use the phone's own address, for the fastest join. Turn on for public places."
+                        color: MobileTheme.secondary
+                        font.family: MobileTheme.fontFamily
+                        font.pixelSize: 13
                     }
                     Text {
                         width: parent.width

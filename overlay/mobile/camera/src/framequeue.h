@@ -23,6 +23,14 @@ struct CameraFrame {
     quint32 stride = 0;
     quint32 fourcc = 0; // DRM fourcc of the buffer
     quint64 sequence = 0;
+    // Two-plane YUV (NV21, NV12): the chroma plane's offset in the buffer,
+    // at the same stride.
+    quint32 uvOffset = 0;
+    // The camera bridge's number for the buffer, the token for giving it back.
+    int buffer = -1;
+    // The zoom ratio the frame was taken at, when the camera says (0 if not):
+    // the viewfinder scales it toward the zoom asked for since.
+    float zoom = 0;
 };
 
 // Hands the newest frame from the camera thread to the render thread, and
@@ -47,6 +55,15 @@ public:
         }
         if (dropped)
             release_(*dropped);
+    }
+
+    // Another thread's look at the newest frame, without taking it: its
+    // buffer may go back to the camera at any moment (a reader of its
+    // pixels gets the next picture at worst).
+    std::optional<CameraFrame> peek()
+    {
+        QMutexLocker lock(&mutex_);
+        return pending_ ? pending_ : shown_[0];
     }
 
     // Render thread: take the newest frame, if a new one arrived.

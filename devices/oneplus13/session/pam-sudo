@@ -1,0 +1,13 @@
+#%PAM-1.0
+# Omarchy Mobile on the OnePlus 13 (/etc/pam.d/sudo): the session's person
+# answers with the lock screen's PIN or password, which the fingerprint
+# service checks with stock's Gatekeeper in the TEE (lock-secret-auth, the
+# Pixel's: devices/pixel7pro/session/lock-secret-auth.py). Gatekeeper slows
+# wrong guesses, and system-auth's faillock counts them. Anyone else, or a
+# wrong answer, goes on to the system's check with the same answer; the
+# session's account has no password there.
+auth		[success=done default=ignore]	pam_exec.so quiet stdout seteuid expose_authtok /usr/local/lib/omarchy-mobile/lock-secret-auth
+auth		include		system-auth
+account		include		system-auth
+session		include		system-auth
+session		optional	pam_systemd.so class=none

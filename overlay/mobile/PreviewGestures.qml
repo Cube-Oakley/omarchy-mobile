@@ -45,7 +45,12 @@ MouseArea {
         velocity = (up - distance) * 1000 / Math.max(1, now - lastMove);
         lastMove = now; distance = up;
         samples = samples.filter(sample => now - sample[0] <= 60).concat([[now, up]]);
-        swipeMoved(Math.max(0, up));
+        // A frame ahead (16 ms at the recent upward speed, 32 px at most), as
+        // Android predicts the finger: the card no longer trails it by the
+        // time a frame takes to reach the screen.
+        const first = samples[0];
+        const speed = now - first[0] >= 8 ? (up - first[1]) / (now - first[0]) : 0;
+        swipeMoved(Math.max(0, up + Math.max(0, Math.min(32, speed * 16))));
     }
     function releaseVelocity() {
         if (Date.now() - lastMove >= 100 || samples.length < 2) return 0;

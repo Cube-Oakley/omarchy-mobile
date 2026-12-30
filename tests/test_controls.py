@@ -119,6 +119,19 @@ class ControlsTests(unittest.TestCase):
         bright.light(301.0, 1.0, 100, now=0.0)
         self.assertEqual(dim.target(), bright.target())
 
+    def test_auto_brightness_shapes_a_nonlinear_panel_light(self):
+        # OnePlus 13 bench: 34 lux room, +11 at 24 % backlight, +82 at full.
+        dim, bright = (self.controls.AutoBrightness(offset=0, panel_lux=82.0, panel_exponent=1.45)
+                       for _ in range(2))
+        dim.light(45.0, 0.24, 49, now=0.0)
+        bright.light(116.0, 1.0, 100, now=0.0)
+        self.assertAlmostEqual(dim.level, math.log10(34.0 + 1), delta=0.05)
+        self.assertAlmostEqual(bright.level, math.log10(34.0 + 1), delta=0.05)
+        write(self.root / 'config/omarchy-mobile/device.json', '{"panelLuxExponent": 1.45}')
+        self.assertEqual(self.controls.panel_lux_exponent(), 1.45)
+        write(self.root / 'config/omarchy-mobile/device.json', '{"panelLuxExponent": -2}')
+        self.assertEqual(self.controls.panel_lux_exponent(), 1.0)
+
     def test_panel_light_comes_from_the_device_profile(self):
         self.assertEqual(self.controls.panel_lux(), 0.0)
         write(self.root / 'config/omarchy-mobile/device.json', '{"panelLux": 190}')
@@ -163,14 +176,49 @@ class ControlsTests(unittest.TestCase):
         self.assertEqual(auto.target(), 60)
         self.assertGreater(auto.target(), before)
 
-    def test_ramp_fades_a_point_at_a_time_within_a_second(self):
-        ramp = self.controls.ramp
-        self.assertEqual(ramp(30, 34), [31, 32, 33, 34])
-        self.assertEqual(ramp(34, 30), [33, 32, 31, 30])
-        long = ramp(10, 90)
-        self.assertEqual(len(long), 25)  # a second at 40 ms a step
-        self.assertEqual(long[-1], 90)
-        self.assertEqual(ramp(50, 50), [50])
+    def test_fade_eases_over_its_time(self):
+        fade = self.controls.fade
+        steps = fade(30, 40, 3.0)
+        self.assertEqual(len(steps), 75)  # 3 s at 40 ms a step
+        self.assertEqual(steps[-1], 40)
+        self.assertTrue(all(a <= b for a, b in zip(steps, steps[1:])))
+        # Eased: the first and last steps are the smallest.
+        self.assertLess(steps[0] - 30, steps[37] - steps[36])
+        self.assertEqual(fade(50, 50, 1.5)[-1], 50)
+
+    def test_auto_brightness_holds_on_a_desk_despite_a_dark_screen(self):
+        # OnePlus 13, October 19: a 35 lux desk; the dark shell adds 16 lux
+        # at full output, where the profile says 82 * share ** 1.45 (a bright
+        # screen). With the profile alone it dimmed and brightened by turns.
+        auto = self.controls.AutoBrightness(offset=44, panel_lux=82.0, panel_exponent=1.45)
+        panel, changes = [53], []
+        for second in range(120):
+            share = (panel[0] / 100) ** 2
+            level = auto.light(35.0 + 16 * share + (0.4 if second % 2 else -0.4), share, panel[0],
+                               now=float(second))
+            if level is not None:
+                changes.append(level)
+                panel[0] = level
+        self.assertLessEqual(len(changes), 2)
+        self.assertLess(auto.panel_scale, 0.5)
+        # The room really dims: it follows (and may correct once, as the
+        # panel's share is measured again).
+        before, held = len(changes), panel[0]
+        for second in range(120, 240):
+            share = (panel[0] / 100) ** 2
+            level = auto.light(8.0 + 16 * share, share, panel[0], now=float(second))
+            if level is not None:
+                changes.append(level)
+                panel[0] = level
+        self.assertIn(len(changes) - before, (1, 2))
+        self.assertLess(panel[0], held)
+
+    def test_auto_brightness_ignores_small_changes_in_the_room(self):
+        auto = self.controls.AutoBrightness(offset=0)
+        auto.light(100.0, 0.25, 50, now=0.0)
+        auto.user_set(50)
+        # 20 % brighter for a minute: inside the band, nothing changes.
+        self.assertFalse([t for t in range(1, 60) if auto.light(120.0, 0.25, 50, now=float(t)) is not None])
 
     def test_auto_toggle_is_remembered(self):
         self.assertFalse(self.controls.status()['auto'])

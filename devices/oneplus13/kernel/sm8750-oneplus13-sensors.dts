@@ -1,16 +1,18 @@
 // SPDX-License-Identifier: BSD-3-Clause
-/* Manual sensor-only FastRPC test, using the stock sensor PD context bank. */
+/* Stock-matched root, sensor and audio FastRPC contexts. */
 #include "sm8750-oneplus13-idle.dts"
 
 &remoteproc_adsp {
     glink-edge {
         fastrpc {
             status = "okay";
-            /* Stock pd-type 2 (sensors) uses SID 5. Upstream chooses the first
-             * free context bank, so expose only that bank in this profile.
-             * Do not use this profile for audio/compute/OIS RPC clients. */
-            /delete-node/ compute-cb@3;
-            /delete-node/ compute-cb@4;
+            /* Requires fastrpc/0001. DT process types are not wire PD IDs. */
+            qcom,static-pd-contexts;
+            compute-cb@3 { pd-type = <1>; }; /* Root */
+            /* Sensors: eight clients, as stock (the sensor daemon, and the
+             * camera HAL's direct channel for gyro and colour data). */
+            compute-cb@4 { pd-type = <3>; qcom,nsessions = <8>; };
+            compute-cb@5 { pd-type = <2>; }; /* Audio */
             /delete-node/ compute-cb@6;
             /delete-node/ compute-cb@7;
             /delete-node/ compute-cb@8;

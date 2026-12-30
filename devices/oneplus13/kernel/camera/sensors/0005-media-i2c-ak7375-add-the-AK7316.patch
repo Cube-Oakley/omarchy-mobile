@@ -1,0 +1,73 @@
+Subject: [PATCH] media: i2c: ak7375: add the AK7316
+
+[omarchy] The OnePlus 13 main and telephoto lenses (CCI 0x0c and 0x2d):
+10-bit positions at register 0x00 (shifted by 6), standby 0x40 and active
+0x00 at register 0x02, as OPPO's MT6989 driver (vendor/oplus/kernel/
+camera/lens/vcm/v4l2/ak7316, GPL-2.0) programs it, including the PID
+setting (0x16 = 0x20) it writes in standby before every activation.
+
+---
+--- a/drivers/media/i2c/ak7375.c
++++ b/drivers/media/i2c/ak7375.c
+@@ -36,6 +36,9 @@
+ 	 * I2C messages.
+ 	 */
+ 	u16 power_delay_us;
++	/* A setting written in standby before going active (0: none) */
++	u8 reg_init;
++	u8 val_init;
+ };
+ 
+ static const struct ak73xx_chipdef ak7345_cdef = {
+@@ -65,6 +68,23 @@
+ 	.power_delay_us	= 10000,
+ };
+ 
++static const struct ak73xx_chipdef ak7316_cdef = {
++	.reg_position	= 0x0,
++	.reg_cont	= 0x2,
++	.shift_pos	= 6,	/* 10 bits position values, need to << 6 */
++	.mode_active	= 0x0,
++	.mode_standby	= 0x40,
++	.has_standby	= true,
++	.focus_pos_max	= 1023,
++	.focus_steps	= 1,
++	.ctrl_steps	= 16,
++	.ctrl_delay_us	= 1000,
++	.power_delay_us	= 7000,
++	/* The PID setting OPPO's driver writes before every activation */
++	.reg_init	= 0x16,
++	.val_init	= 0x20,
++};
++
+ static const char * const ak7375_supply_names[] = {
+ 	"vdd",
+ 	"vio",
+@@ -305,6 +325,19 @@
+ 	/* Wait for vcm to become ready */
+ 	usleep_range(cdef->power_delay_us, cdef->power_delay_us + 500);
+ 
++	if (cdef->reg_init) {
++		ret = ak7375_i2c_write(ak7375_dev, cdef->reg_cont,
++				       cdef->mode_standby, 1);
++		usleep_range(3000, 3500);
++		if (!ret)
++			ret = ak7375_i2c_write(ak7375_dev, cdef->reg_init,
++					       cdef->val_init, 1);
++		if (ret) {
++			dev_err(dev, "%s I2C failure: %d\n", __func__, ret);
++			return ret;
++		}
++	}
++
+ 	ret = ak7375_i2c_write(ak7375_dev, cdef->reg_cont,
+ 			       cdef->mode_active, 1);
+ 	if (ret) {
+@@ -329,6 +362,7 @@
+ }
+ 
+ static const struct of_device_id ak7375_of_table[] = {
++	{ .compatible = "asahi-kasei,ak7316", .data = &ak7316_cdef, },
+ 	{ .compatible = "asahi-kasei,ak7345", .data = &ak7345_cdef, },
+ 	{ .compatible = "asahi-kasei,ak7375", .data = &ak7375_cdef, },
+ 	{ /* sentinel */ }

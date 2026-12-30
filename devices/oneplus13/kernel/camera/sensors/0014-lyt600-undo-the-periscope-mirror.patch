@@ -1,0 +1,66 @@
+Subject: [PATCH] media: i2c: lyt600: undo the periscope's mirror
+
+[omarchy] The tele's periscope prism mirrors the image left to right
+(owner-checked once the DT rotation was right). Set the sensor's horizontal
+mirror (IMAGE_ORIENTATION 0x0101 bit 0) before streaming: a write while
+streaming does not take effect. Mirrored, the readout starts one column over
+(raw frames: the image matches the old one flipped best at a one-column
+shift, and the green pair moves to the other diagonal), so the bus format is
+SGBRG10 instead of SBGGR10. Applies after 0011.
+
+--- a/drivers/media/i2c/lyt600.c
++++ b/drivers/media/i2c/lyt600.c
+@@ -30,6 +30,9 @@
+ #define LYT600_STREAMING_ON		0x01
+ #define LYT600_STREAMING_OFF		0x00
+ 
++#define LYT600_REG_ORIENTATION		CCI_REG8(0x0101)
++#define LYT600_ORIENTATION_HMIRROR	BIT(0)
++
+ #define LYT600_REG_FRAME_COUNT		CCI_REG8(0x0005)
+ #define LYT600_FRAME_COUNT_STANDBY	0xff
+ #define LYT600_STANDBY_POLL_ITERS	20
+@@ -1658,6 +1661,16 @@
+ 	if (ret)
+ 		goto err_pm;
+ 
++	/*
++	 * The periscope's prism mirrors the image left to right; undo it in
++	 * the sensor. The sensor takes this only in standby, and the readout then
++	 * starts one column over: GBRG instead of BGGR.
++	 */
++	ret = cci_write(lyt600->regmap, LYT600_REG_ORIENTATION,
++			LYT600_ORIENTATION_HMIRROR, NULL);
++	if (ret)
++		goto err_pm;
++
+ 	ret = cci_write(lyt600->regmap, LYT600_REG_STREAMING,
+ 			LYT600_STREAMING_ON, NULL);
+ 	if (ret) {
+@@ -1710,7 +1723,7 @@
+ 	if (code->index != 0)
+ 		return -EINVAL;
+ 
+-	code->code = MEDIA_BUS_FMT_SBGGR10_1X10;
++	code->code = MEDIA_BUS_FMT_SGBRG10_1X10;
+ 
+ 	return 0;
+ }
+@@ -1719,7 +1732,7 @@
+ 				  struct v4l2_subdev_state *state,
+ 				  struct v4l2_subdev_frame_size_enum *fse)
+ {
+-	if (fse->code != MEDIA_BUS_FMT_SBGGR10_1X10 ||
++	if (fse->code != MEDIA_BUS_FMT_SGBRG10_1X10 ||
+ 	    fse->index >= ARRAY_SIZE(lyt600_modes))
+ 		return -EINVAL;
+ 
+@@ -1736,7 +1749,7 @@
+ {
+ 	fmt->width	= mode->width;
+ 	fmt->height	= mode->height;
+-	fmt->code	= MEDIA_BUS_FMT_SBGGR10_1X10;
++	fmt->code	= MEDIA_BUS_FMT_SGBRG10_1X10;
+ 	fmt->field	= V4L2_FIELD_NONE;
+ 	fmt->colorspace	= V4L2_COLORSPACE_RAW;
+ 	fmt->ycbcr_enc	= V4L2_YCBCR_ENC_DEFAULT;

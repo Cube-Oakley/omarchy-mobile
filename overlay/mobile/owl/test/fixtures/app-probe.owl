@@ -1,0 +1,24 @@
+// An app for the app harness (test/qml/app.sh): views with back/onBack, edge, a field and close().
+app "probe" {
+  meta { owl: 10 }
+  edge: true
+  icon: """<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 48 48" fill="none" stroke="currentColor" stroke-width="3.5"><circle cx="24" cy="24" r="16"/></svg>"""
+  state view = "list"
+  source r = android.recent
+  title: view == "list" ? "probe" : view
+  back: view != "list"
+  onBack: view = "list"
+  Column {
+    padding: [12, 0]
+    gap: 8
+    if view == "list" {
+      for v in ["one", "two"] { Button { text: v; onTap: view = v } }
+      Text { text: "inset ${screenInset}" }
+    } else {
+      Text { text: "in ${view}" }
+      Input { placeholder: "type"; focus: true }
+      Button { text: "close"; onTap: close() }
+    }
+    Spacer { height: screenInset }
+  }
+}

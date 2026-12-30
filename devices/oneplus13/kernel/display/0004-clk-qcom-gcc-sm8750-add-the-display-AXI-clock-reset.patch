@@ -1,0 +1,27 @@
+Subject: [PATCH] clk: qcom: gcc-sm8750: add the display AXI clock reset
+
+[omarchy] GCC_DISP_HF_AXI_CLK's branch has the usual async reset (CBCR bit
+2), as the video and EVA AXI branches already listed do. The display needs
+it to reset its AXI port into the multimedia NoC after an MDSS power
+collapse (see the msm_mdss patch that follows).
+
+---
+--- a/include/dt-bindings/clock/qcom,sm8750-gcc.h
++++ b/include/dt-bindings/clock/qcom,sm8750-gcc.h
+@@ -222,5 +222,6 @@
+ #define GCC_VIDEO_BCR						31
+ #define GCC_EVA_AXI0_CLK_ARES					32
+ #define GCC_EVA_AXI0C_CLK_ARES					33
++#define GCC_DISP_HF_AXI_CLK_ARES				34
+ 
+ #endif
+--- a/drivers/clk/qcom/gcc-sm8750.c
++++ b/drivers/clk/qcom/gcc-sm8750.c
+@@ -3126,6 +3126,7 @@
+ static const struct qcom_reset_map gcc_sm8750_resets[] = {
+ 	[GCC_CAMERA_BCR] = { 0x26000 },
+ 	[GCC_DISPLAY_BCR] = { 0x27000 },
++	[GCC_DISP_HF_AXI_CLK_ARES] = { 0x27008, 2 },
+ 	[GCC_EVA_BCR] = { 0x9f000 },
+ 	[GCC_EVA_AXI0_CLK_ARES] = { 0x9f008, 2 },
+ 	[GCC_EVA_AXI0C_CLK_ARES] = { 0x9f018, 2 },

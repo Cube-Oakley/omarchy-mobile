@@ -12,6 +12,11 @@
 # left alone.
 set -uo pipefail
 runtime=${XDG_RUNTIME_DIR:-/run/user/$(id -u)}
+# Waits and checks without a process each time: read on a pipe nothing
+# writes is a sleep, and the processes it knows are looked up by PID; two
+# pgreps and a sleep every 3 s were a process a second (October 21).
+exec {pause}<> <(:)
+nap() { read -r -t "$1" -u "$pause" || true; }
 exec 9>"$runtime/omarchy-mobile-shell-watchdog.lock"
 flock -n 9 || exit 0
 # Nothing this starts may keep the lock (9>&- below): a shell started here
@@ -24,12 +29,21 @@ stop_helpers() {
         [[ $s == "$sid" && $args =~ $helpers ]] && kill "$pid" 2>/dev/null && echo "  stopped $pid: $args"
     done < <(ps -eo pid=,sid=,args= 9>&-)
 }
+is_hyprland() {
+    local comm
+    [[ -n $1 ]] && read -r comm 2>/dev/null < "/proc/$1/comm" && [[ $comm == Hyprland ]]
+}
+is_shell() {
+    local args
+    [[ -n $1 ]] && mapfile -d '' args 2>/dev/null < "/proc/$1/cmdline" &&
+        [[ "${args[*]}" == "quickshell -n -d -p $config" ]]
+}
 missing=0
 shell=
-while sleep 3 9>&-; do
-    pgrep -x Hyprland >/dev/null 9>&- || exit 0
-    if pid=$(pgrep -f "^quickshell -n -d -p $config\$" 9>&-); then
-        shell=$pid
+hyprland=
+while nap 3; do
+    is_hyprland "$hyprland" || hyprland=$(pgrep -o -x Hyprland 9>&-) || exit 0
+    if is_shell "$shell" || { pid=$(pgrep -o -f "^quickshell -n -d -p $config\$" 9>&-) && shell=$pid; }; then
         missing=0
         continue
     fi

@@ -1,0 +1,89 @@
+Subject: [PATCH] iio: adc: qcom-spmi-adc5-gen3: ADC5 Gen4 channels
+
+PMIH0108's thermistor channels (USB connector, battery connector,
+SUPERVOOC MOSFET and wireless coil on the OnePlus 13) follow the ADC5 Gen4
+conventions, which Qualcomm's downstream driver selects with the channel
+property "qcom,adc5-gen4": decimation index 1 by default, 0x8000 is a
+valid code, and ratiometric codes have a 0xffff full scale where Gen3's
+have 0x4000. Mainline read them with the Gen3 scale, so the thermistor
+table rejected every code (EINVAL). Honour the property, and a gen4_sids
+module parameter for device trees that do not carry it, and rescale Gen4
+ratiometric codes to the shared thermistor scaling.
+
+---
+--- a/drivers/iio/adc/qcom-spmi-adc5-gen3.c
++++ b/drivers/iio/adc/qcom-spmi-adc5-gen3.c
+@@ -66,8 +66,21 @@
+ 	struct mutex lock;
+ 	const struct adc5_data *data;
+ 	unsigned int n_tm_channels;
++	u32 gen4_sids;
+ };
+ 
++/*
++ * PMICs whose channels follow the ADC5 Gen4 conventions (Qualcomm's
++ * downstream "qcom,adc5-gen4" channel property, e.g. PMIH0108 on SM8750):
++ * decimation index 1 by default, 0x8000 is a valid code and ratiometric
++ * codes have a 0xffff full scale. A bit per SID, for device trees that do
++ * not mark the channels.
++ */
++static uint gen4_sids;
++module_param(gen4_sids, uint, 0444);
++MODULE_PARM_DESC(gen4_sids, "Bitmap of PMIC SIDs whose channels are ADC5 Gen4");
++#define ADC5_GEN4_DECIMATION_DEFAULT	1
++
+ int adc5_gen3_read(struct adc5_device_data *adc, unsigned int sdam_index,
+ 		   u16 offset, u8 *data, int len)
+ {
+@@ -86,7 +99,8 @@
+ }
+ EXPORT_SYMBOL_NS_GPL(adc5_gen3_write, "QCOM_SPMI_ADC5_GEN3");
+ 
+-static int adc5_gen3_read_voltage_data(struct adc5_chip *adc, u16 *data)
++static int adc5_gen3_read_voltage_data(struct adc5_chip *adc, u16 *data,
++				       bool gen4)
+ {
+ 	u8 rslt[2];
+ 	int ret;
+@@ -98,7 +112,7 @@
+ 
+ 	*data = get_unaligned_le16(rslt);
+ 
+-	if (*data == ADC5_USR_DATA_CHECK) {
++	if (*data == ADC5_USR_DATA_CHECK && !gen4) {
+ 		dev_err(adc->dev, "Invalid data:%#x\n", *data);
+ 		return -EINVAL;
+ 	}
+@@ -268,10 +282,18 @@
+ 		return -ETIMEDOUT;
+ 	}
+ 
+-	ret = adc5_gen3_read_voltage_data(adc, data_volt);
++	ret = adc5_gen3_read_voltage_data(adc, data_volt,
++					  adc->gen4_sids & BIT(prop->sid));
+ 	if (ret)
+ 		return ret;
+ 
++	/*
++	 * Gen4 ratiometric codes span 0xffff where Gen3's span 0x4000 (Qualcomm's
++	 * full_scale_code_raw), which the shared thermistor scaling assumes.
++	 */
++	if ((adc->gen4_sids & BIT(prop->sid)) && prop->cal_method == ADC5_RATIOMETRIC_CAL)
++		*data_volt = DIV_ROUND_CLOSEST(*data_volt * 0x4000, 0xffff);
++
+ 	val = BIT(0);
+ 	return adc5_gen3_status_clear(&adc->dev_data, ADC5_GEN3_VADC_SDAM,
+ 				      ADC5_GEN3_EOC_CLR, &val, 1);
+@@ -472,7 +494,11 @@
+ 	fwnode_property_read_string(fwnode, "label", &channel_name);
+ 	prop->common_props.label = channel_name;
+ 
+-	value = data->decimation[ADC5_DECIMATION_DEFAULT];
++	if (fwnode_property_read_bool(fwnode, "qcom,adc5-gen4") ||
++	    (gen4_sids & BIT(sid)))
++		adc->gen4_sids |= BIT(sid);
++	value = data->decimation[adc->gen4_sids & BIT(sid) ?
++				 ADC5_GEN4_DECIMATION_DEFAULT : ADC5_DECIMATION_DEFAULT];
+ 	fwnode_property_read_u32(fwnode, "qcom,decimation", &value);
+ 	ret = qcom_adc5_decimation_from_dt(value, data->decimation);
+ 	if (ret < 0)

@@ -1,0 +1,28 @@
+// SPDX-License-Identifier: BSD-3-Clause
+/*
+ * Rail votes: every running block votes the CX/MMCX level its clocks need,
+ * the precondition for letting rpmhpd sync (until then it holds every rail
+ * at its boot-time maximum, active and sleep, so CX never collapses).
+ */
+#include "sm8750-oneplus13-camera.dts"
+
+/*
+ * GCC on CX. The GDSC driver makes a clock controller's power domains
+ * subdomains of its own, so the GCC GDSCs (UFS, USB, PCIe) become CX
+ * subdomains and their devices' votes (USB nominal; UFS and PCIe by OPP)
+ * reach CX.
+ */
+&gcc {
+	power-domains = <&rpmhpd RPMHPD_CX>;
+};
+
+/*
+ * The display runs on the bootloader's clocks, held for good by
+ * oneplus13-display-probe: MDP at 337 MHz (SVS in the MDP OPP table) and the
+ * DSI byte clock at 170.4 MHz (1363.2 Mbps a lane: low SVS in the DSI table).
+ * The probe device sits on MDSS_GDSC, an MMCX subdomain, so its default
+ * performance state is the display's MMCX vote while it holds them.
+ */
+&mdss {
+	required-opps = <&rpmhpd_opp_svs>;
+};

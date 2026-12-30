@@ -1,0 +1,40 @@
+Subject: [PATCH] clk: qcom: gcc-sm8750: keep the PCIe 0 GDSCs in retention
+
+[omarchy] pcie-qcom leaves the link in L1 (ASPM L1 enabled) through system
+suspend and keeps the controller set up, so its GDSCs must not lose power:
+SM8550 and SM8650 declare pcie_0_gdsc and pcie_0_phy_gdsc PWRSTS_RET_ON
+for that. SM8750 had PWRSTS_OFF_ON, so genpd switched them off in the
+noirq phase under the live link and the phone reset during every suspend
+to RAM unless another wakeup device (a connected USB host) kept the domain
+tree up. With ASPM off (link to L2 and a full power-down) or with these
+domains in retention, suspend and resume work.
+
+---
+--- a/drivers/clk/qcom/gcc-sm8750.c
++++ b/drivers/clk/qcom/gcc-sm8750.c
+@@ -2890,7 +2890,7 @@
+ 	.pd = {
+ 		.name = "gcc_pcie_0_gdsc",
+ 	},
+-	.pwrsts = PWRSTS_OFF_ON,
++	.pwrsts = PWRSTS_RET_ON,
+ 	.flags = POLL_CFG_GDSCR | RETAIN_FF_ENABLE | VOTABLE,
+ };
+ 
+@@ -2904,7 +2904,7 @@
+ 	.pd = {
+ 		.name = "gcc_pcie_0_phy_gdsc",
+ 	},
+-	.pwrsts = PWRSTS_OFF_ON,
++	.pwrsts = PWRSTS_RET_ON,
+ 	.flags = POLL_CFG_GDSCR | RETAIN_FF_ENABLE | VOTABLE,
+ };
+ 
+@@ -3126,6 +3126,7 @@
+ static const struct qcom_reset_map gcc_sm8750_resets[] = {
+ 	[GCC_CAMERA_BCR] = { 0x26000 },
+ 	[GCC_DISPLAY_BCR] = { 0x27000 },
++	[GCC_DISP_HF_AXI_CLK_ARES] = { 0x27008, 2 },
+ 	[GCC_EVA_BCR] = { 0x9f000 },
+ 	[GCC_EVA_AXI0_CLK_ARES] = { 0x9f008, 2 },
+ 	[GCC_EVA_AXI0C_CLK_ARES] = { 0x9f018, 2 },

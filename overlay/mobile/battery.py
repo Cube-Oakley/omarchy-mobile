@@ -3,7 +3,9 @@
 
   (no arguments)   battery and charger state as JSON
   limit PERCENT    charge only up to PERCENT (50-100, 100 = no limit) and
-                   remember it; any supply with charge_control_end_threshold
+                   remember it; any supply with charge_control_end_threshold,
+                   or a device service's file of that name in
+                   /run/omarchy-mobile/charge-limit/NAME/ (OnePlus 13)
   restore          apply the remembered limit (at boot, once the charger is up)
   usage [HOURS]    use over the last HOURS (default 24) for Settings → Battery,
                    from the sleep policy's battery history and sleep log
@@ -17,6 +19,22 @@ import sys
 import time
 
 THRESHOLD = 'charge_control_end_threshold'
+SYSFS = Path('/sys/class/power_supply')
+# A device whose charger has no such threshold may hold the limit in a
+# service of its own, which offers the same file here.
+SERVICES = Path('/run/omarchy-mobile/charge-limit')
+
+
+def current_sign():
+    """+1, or -1 where the device profile's batteryCurrentSign says its gauge
+    counts charging as negative (the OnePlus 13's battmgr does), so the
+    current reads + into the battery everywhere."""
+    base = os.environ.get('XDG_CONFIG_HOME')
+    path = (Path(base) if base else Path.home() / '.config') / 'omarchy-mobile/device.json'
+    try:
+        return -1 if json.loads(path.read_text()).get('batteryCurrentSign') == -1 else 1
+    except (OSError, ValueError, AttributeError):
+        return 1
 
 
 def limit_path():
@@ -25,7 +43,10 @@ def limit_path():
 
 
 def limit_supplies(root):
-    return [supply for supply in sorted(root.glob('*')) if (supply / THRESHOLD).exists()]
+    supplies = [supply for supply in sorted(root.glob('*')) if (supply / THRESHOLD).exists()]
+    if root == SYSFS:
+        supplies += [service for service in sorted(SERVICES.glob('*')) if (service / THRESHOLD).exists()]
+    return supplies
 
 
 def saved_limit():
@@ -51,6 +72,22 @@ def set_limit(percent, root=Path('/sys/class/power_supply')):
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text(json.dumps({'limit': percent}) + '\n')
     return {'ok': True, 'limit': percent, 'applied': applied}
+
+
+# What a USB port says it is (the bracketed entry of USB_TYPE).
+USB_KINDS = {'SDP': 'Computer USB port', 'CDP': 'Charging USB port', 'DCP': 'Wall charger',
+             'C': 'USB-C charger', 'PD': 'USB-C PD charger', 'PD_DRP': 'USB-C PD charger',
+             'PD_PPS': 'USB-C PPS charger', 'ACA': 'Accessory charger'}
+
+
+def charger_kind(data):
+    """A charger with no status of its own (USB and wireless supplies
+    usually have none) is described by what it is."""
+    if data.get('POWER_SUPPLY_TYPE') == 'Wireless':
+        return 'Wireless charger'
+    usb = data.get('POWER_SUPPLY_USB_TYPE', '')
+    active = usb[usb.find('[') + 1:usb.find(']')] if '[' in usb and ']' in usb else ''
+    return USB_KINDS.get(active, 'Connected')
 
 
 def read_battery(root=Path('/sys/class/power_supply')):
@@ -79,7 +116,14 @@ def read_battery(root=Path('/sys/class/power_supply')):
                 ('energy_wh', 'ENERGY_NOW', 1000000)):
             try: result[key] = int(fields['POWER_SUPPLY_' + field]) / scale
             except (KeyError, ValueError): result[key] = None
+        if result['current_ma'] is not None:
+            result['current_ma'] *= current_sign()
         result['health'] = fields.get('POWER_SUPPLY_HEALTH', 'Unknown')
+        # Wear, where the gauge reports it (OnePlus 13: no mAh figures, but
+        # cycles and a health percentage).
+        for key, field in (('cycles', 'CYCLE_COUNT'), ('health_percent', 'STATE_OF_HEALTH')):
+            try: result[key] = int(fields['POWER_SUPPLY_' + field])
+            except (KeyError, ValueError): result[key] = None
         # The charge limit, where a charger (or the battery) offers one.
         limiters = limit_supplies(root)
         result['limit_supported'] = bool(limiters)
@@ -90,15 +134,23 @@ def read_battery(root=Path('/sys/class/power_supply')):
             except (OSError, ValueError):
                 pass
         result['chargers'] = []
+        inputs = 0
         for other in sorted(root.glob('*')):
             try:
                 data = dict(line.split('=', 1) for line in (other / 'uevent').read_text().splitlines() if '=' in line)
+                if data.get('POWER_SUPPLY_TYPE') != 'Battery' and 'POWER_SUPPLY_ONLINE' in data: inputs += 1
                 if data.get('POWER_SUPPLY_ONLINE') != '1' or data.get('POWER_SUPPLY_TYPE') == 'Battery': continue
                 result['chargers'].append({'name': other.name,
-                    'status': data.get('POWER_SUPPLY_STATUS', 'Unknown'),
+                    'status': data.get('POWER_SUPPLY_STATUS') or charger_kind(data),
                     'type': data.get('POWER_SUPPLY_USB_TYPE', data.get('POWER_SUPPLY_TYPE', '')),
                     'input_limit_ma': int(data['POWER_SUPPLY_CURRENT_MAX']) / 1000 if 'POWER_SUPPLY_CURRENT_MAX' in data else None})
             except (OSError, ValueError): continue
+        # Charging with nothing plugged in: the OnePlus 13's gauge kept
+        # saying so after the charger left while the charge limit held its
+        # input at a trickle (October 21). Where the inputs report, one
+        # must be online to charge.
+        if result['charging'] and inputs and not result['chargers']:
+            result['status'], result['charging'] = 'Discharging', False
         return result
     return {'available': False}
 

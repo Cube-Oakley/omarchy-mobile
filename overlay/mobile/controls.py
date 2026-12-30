@@ -25,6 +25,7 @@ import re
 import select
 import shutil
 import signal
+import socket
 import struct
 import subprocess
 import sys
@@ -49,7 +50,12 @@ EV_ABS, EV_FF, FF_RUMBLE = 0x03, 0x15, 0x50
 # A light sensor under the panel may see the panel's own light: the device
 # profile's panelLux is what it adds at full output. The OnePlus 7 Pro's adds
 # about 190 lux (the room's 110 lux read 113 at 5%, 301 at 100%); the Pixel
-# 7 Pro's AoC leaves the panel out (0).
+# 7 Pro's AoC leaves the panel out (0). panelLuxExponent shapes it against the
+# backlight share where the panel's light is not linear in it (the OnePlus
+# 13's under-display sensor sees about 82 lux * share ** 1.45 over a bright
+# screen). An under-display sensor sees what the screen shows, so the profile
+# is only where it starts: each change it makes measures the panel's share
+# again (see AutoBrightness.panel_scale).
 
 
 class AutoBrightness:
@@ -58,19 +64,63 @@ class AutoBrightness:
     they set the slider. The preference is two shifts, one for ordinary light
     (about 9 lux and up) and one for the dark, blended between: a brighter
     choice indoors must not keep a dark room bright. A change is made only
-    when it is worth one, and then faded in (ramp)."""
+    when it is worth one, and then faded in (fade).
+
+    The room has to move out of a band around the light of the last change
+    first (as Android's hysteresis), so a phone on a desk holds its level.
+    And each change measures how much of the reading was the panel's: the
+    OnePlus 13's under-display sensor saw 82 lux from a bright screen at full
+    output but 16 from the dark shell (October 19), and the profile's figure
+    made every dimming look like a brighter room, so it dimmed and
+    brightened by turns."""
     STEP = 4          # slider points before a change is worth making
     INTERVAL = 2.0    # seconds between changes
     SETTLE = 5.0      # seconds a slider drag is left alone
+    BRIGHTER = 0.1    # log10(lux + 1) above the last change's light (~26 %)
+    DARKER = 0.15     # ... and below it (~30 %), as Android darkens later
+    MEASURE = 2.0     # seconds after a fade before its reading counts
 
-    def __init__(self, offset=None, panel_lux=0.0, dark_offset=None):
+    def __init__(self, offset=None, panel_lux=0.0, dark_offset=None, panel_exponent=1.0,
+                 panel_scale=None):
         self.offset = offset
         self.dark_offset = dark_offset or 0
         self.panel_lux = panel_lux
+        self.panel_exponent = panel_exponent
+        # The share of the profile's panel light this screen's content gives.
+        self.panel_scale = panel_scale if isinstance(panel_scale, (int, float)) else 1.0
         self.level = None      # filtered log10(lux + 1)
+        self.anchor = None     # the level of the last change or slider choice
         self.applied = None
         self.written = 0.0
         self.manual_since = None
+        self.change = None     # (lux, share, wanted share) of a change to measure
+        self.faded_at = None
+
+    def panel(self, share):
+        return self.panel_scale * self.panel_lux * share ** self.panel_exponent
+
+    def faded(self, now):
+        """The last change's fade is done: readings from MEASURE on show it."""
+        self.faded_at = now
+
+    def measure(self, lux, share, now, read_at):
+        """After a change, how much the reading moved is what the panel
+        added or took away (the room rarely moves in the same few seconds)."""
+        if self.change is None:
+            return
+        before, was, wanted = self.change
+        if abs(share - wanted) > 0.01 or now - self.faded_at > 10 * self.MEASURE:
+            self.change = None  # the slider moved meanwhile, or the sensor went quiet
+            return
+        if (now if read_at is None else read_at) < self.faded_at + self.MEASURE:
+            return
+        self.change = None
+        model = self.panel_lux * (share ** self.panel_exponent - was ** self.panel_exponent)
+        if abs(model) < 6:
+            return  # too small a change to tell the panel from noise
+        observed = min(1.5, max(0.05, (lux - before) / model))
+        self.panel_scale += 0.7 * (observed - self.panel_scale)
+        return True
 
     @staticmethod
     def base(level):
@@ -97,13 +147,21 @@ class AutoBrightness:
                 self.dark_offset = (wanted - w * self.offset) / (1 - w)
         self.applied = percent
         self.manual_since = None
+        self.anchor = self.level
+        self.change = None
 
-    def light(self, lux, share, current, now):
+    def light(self, lux, share, current, now, read_at=None):
         """A sensor reading: lux, the panel's current output share (0-1) and
-        slider percent. Returns a percent to apply, or None."""
-        ambient = max(0.0, lux - self.panel_lux * share)
+        slider percent, and when the sensor gave that lux (readings stand
+        until the next one). Returns a percent to apply, or None."""
+        measured = self.measure(lux, share, now, read_at)
+        if self.change is not None:
+            return None  # the panel's share is being measured
+        ambient = max(0.0, lux - self.panel(share))
         level = math.log10(ambient + 1)
-        if self.level is None:
+        if self.level is None or measured:
+            # The first reading, or the room seen again with the panel's
+            # share measured; the band still holds unless it was far off.
             self.level = level
         else:  # brighten quickly, darken slowly
             self.level += (0.35 if level > self.level else 0.12) * (level - self.level)
@@ -118,21 +176,25 @@ class AutoBrightness:
             if now - self.manual_since < self.SETTLE:
                 return None
             self.user_set(current)
+        if self.anchor is not None and -self.DARKER < self.level - self.anchor < self.BRIGHTER:
+            return None
         wanted = self.target()
         if abs(wanted - self.applied) < self.STEP or now - self.written < self.INTERVAL:
             return None
-        self.applied, self.written = wanted, now
+        self.applied, self.written, self.anchor = wanted, now, self.level
+        # Until faded() says when the fade ended.
+        self.change, self.faded_at = (lux, share, (wanted / 100) ** 2), now
         return wanted
 
 
-def ramp(start, end, seconds=1.0, step_time=0.04):
-    """The levels of a fade from start to end: a slider point per step, over
-    at most `seconds`. Needs kernel #194 or later, which keeps panel commands
-    out of frame transfers; before it, every step could flicker."""
-    if start == end:
-        return [end]
-    steps = min(abs(end - start), max(1, int(seconds / step_time)))
-    return [round(start + (end - start) * i / steps) for i in range(1, steps + 1)]
+def fade(start, end, seconds, step_time=0.04):
+    """Slider levels (fractional) of an eased fade from start to end over
+    `seconds`, for automatic changes: slow enough not to be noticed, where a
+    slider point per step had a ten-point change done in 0.4 s. Needs kernel
+    #194 or later on the Pixel, which keeps panel commands out of frame
+    transfers; before it, every step could flicker."""
+    steps = max(1, int(seconds / step_time))
+    return [start + (end - start) * (t * t * (3 - 2 * t)) for t in (i / steps for i in range(1, steps + 1))]
 
 
 def ioc(direction, number, size):
@@ -333,13 +395,45 @@ def panel_lux():
     return float(value) if isinstance(value, (int, float)) else 0.0
 
 
+def panel_lux_exponent():
+    """The device profile's panelLuxExponent (see AutoBrightness), 1 if none."""
+    try:
+        value = json.loads(DEVICE.read_text()).get('panelLuxExponent', 1)
+    except (OSError, ValueError, AttributeError):
+        return 1.0
+    return float(value) if isinstance(value, (int, float)) and 0 < value <= 4 else 1.0
+
+
+def hypr_monitors():
+    """Hyprland's monitors, asked on its socket (j/monitors): a hyprctl
+    process each time was one every few seconds while the screen was on
+    (October 21)."""
+    base = Path(os.environ.get('XDG_RUNTIME_DIR') or f'/run/user/{os.getuid()}') / 'hypr'
+    instance = os.environ.get('HYPRLAND_INSTANCE_SIGNATURE')
+    try:
+        found = [base / instance] if instance else sorted(base.iterdir(), key=lambda d: d.stat().st_mtime, reverse=True)
+    except OSError:
+        found = []
+    for folder in found:
+        try:
+            with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as sock:
+                sock.settimeout(5)
+                sock.connect(str(folder / '.socket.sock'))
+                sock.sendall(b'j/monitors')
+                reply = b''
+                while chunk := sock.recv(65536):
+                    reply += chunk
+            return json.loads(reply)
+        except (OSError, ValueError):
+            continue
+    raise OSError('Hyprland does not answer')
+
+
 def screen_on():
     """Whether Hyprland shows the screen (DPMS on); on if it cannot say."""
     try:
-        out = subprocess.run(['hyprctl', '-i', '0', '-j', 'monitors'],
-                             capture_output=True, text=True, timeout=10).stdout
-        return any(m.get('dpmsStatus', True) for m in json.loads(out or '[]'))
-    except (OSError, ValueError, AttributeError, subprocess.SubprocessError):
+        return any(m.get('dpmsStatus', True) for m in hypr_monitors() or [])
+    except (OSError, AttributeError):
         return True
 
 
@@ -371,7 +465,8 @@ def auto_run():
     state = load_state()
     if state.get('auto_brightness') is not True:
         return
-    auto = AutoBrightness(state.get('auto_offset'), panel_lux(), state.get('auto_dark_offset'))
+    auto = AutoBrightness(state.get('auto_offset'), panel_lux(), state.get('auto_dark_offset'),
+                          panel_lux_exponent(), state.get('auto_panel_scale'))
     remembered = state.get('brightness')
     # Only readings: the value monitor-sensor starts with may be the daemon's
     # placeholder, or stale from before the screen went off.
@@ -387,7 +482,7 @@ def auto_run():
         except OSError:
             time.sleep(30)
             continue
-        pending, lux, checked = b'', None, time.monotonic()
+        pending, lux, read_at, checked = b'', None, None, time.monotonic()
         try:
             while True:
                 if time.monotonic() - checked >= 3:
@@ -402,7 +497,7 @@ def auto_run():
                     for line in lines:
                         match = pattern.search(line.decode(errors='replace'))
                         if match:
-                            lux = float(match.group(1))
+                            lux, read_at = float(match.group(1)), time.monotonic()
                 light = backlight()
                 if lux is None or light is None:
                     continue
@@ -418,11 +513,21 @@ def auto_run():
                         state['auto_dark_offset'] = auto.dark_offset
                         save_state(state)
                 current = percent_for(raw, maximum)
-                wanted = auto.light(lux, raw / maximum, current, time.monotonic())
+                scale = auto.panel_scale
+                wanted = auto.light(lux, raw / maximum, current, time.monotonic(), read_at)
+                if auto.panel_scale != scale:
+                    state['auto_panel_scale'] = round(auto.panel_scale, 3)
+                    save_state(state)
                 if wanted is not None:
-                    for level in ramp(current, wanted):
-                        set_brightness(level, remember=False)
+                    device = light[0] / 'brightness'
+                    last = raw
+                    for level in fade(100 * (raw / maximum) ** 0.5, wanted, 1.5 if wanted > current else 3.0):
+                        value = raw_for(level, maximum)
+                        if value != last:
+                            device.write_text(str(value))
+                            last = value
                         time.sleep(0.04)
+                    auto.faded(time.monotonic())
                     print(json.dumps({'auto': {'lux': lux, 'percent': wanted}}), flush=True)
         finally:
             proc.terminate()
@@ -445,8 +550,17 @@ def main(args):
     if action == 'torch' and len(args) == 2 and args[1] in ('on', 'off', 'toggle'):
         set_torch(args[1])
         return status()
-    if action == 'vibrate' and len(args) in (2, 3) and all(a.isdigit() for a in args[1:]):
-        vibrate(int(args[1]), int(args[2]) if len(args) == 3 else 70)
+    # vibrate LENGTH [PERCENT], or a pattern of on and off times in ms:
+    # vibrate 220,140,220 100 (two pulses, as Android buzzes for a message).
+    if action == 'vibrate' and len(args) in (2, 3) and re.fullmatch(r'\d+(,\d+)*', args[1]) \
+            and (len(args) == 2 or args[2].isdigit()):
+        times = [int(t) for t in args[1].split(',')]
+        percent = int(args[2]) if len(args) == 3 else 70
+        for i, ms in enumerate(times[:9]):
+            if i % 2:
+                time.sleep(min(ms, 1000) / 1000)
+            else:
+                vibrate(ms, percent)
         return {'ok': True}
     if action == 'watch' and len(args) == 1:
         watch()

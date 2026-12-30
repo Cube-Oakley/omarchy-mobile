@@ -1,6 +1,6 @@
 diff -ruN a/Documentation/devicetree/bindings/sound/awinic,aw88395.yaml b/Documentation/devicetree/bindings/sound/awinic,aw88395.yaml
---- a/Documentation/devicetree/bindings/sound/awinic,aw88395.yaml	2026-10-12 14:26:51.667431744 -0700
-+++ b/Documentation/devicetree/bindings/sound/awinic,aw88395.yaml	2026-10-12 14:26:51.668328883 -0700
+--- a/Documentation/devicetree/bindings/sound/awinic,aw88395.yaml
++++ b/Documentation/devicetree/bindings/sound/awinic,aw88395.yaml
 @@ -23,6 +23,7 @@
        - awinic,aw88261
        - awinic,aw88395
@@ -29,8 +29,8 @@ diff -ruN a/Documentation/devicetree/bindings/sound/awinic,aw88395.yaml b/Docume
          dvdd-supply: false
  
 diff -ruN a/sound/soc/codecs/aw88461.c b/sound/soc/codecs/aw88461.c
---- a/sound/soc/codecs/aw88461.c	1969-12-31 16:00:00.000000000 -0800
-+++ b/sound/soc/codecs/aw88461.c	2026-10-12 14:26:51.677768658 -0700
+--- a/sound/soc/codecs/aw88461.c
++++ b/sound/soc/codecs/aw88461.c
 @@ -0,0 +1,1223 @@
 +// SPDX-License-Identifier: GPL-2.0-only
 +//
@@ -1256,8 +1256,8 @@ diff -ruN a/sound/soc/codecs/aw88461.c b/sound/soc/codecs/aw88461.c
 +MODULE_DESCRIPTION("ASoC AW88461 Smart PA Driver");
 +MODULE_LICENSE("GPL");
 diff -ruN a/sound/soc/codecs/aw88461.h b/sound/soc/codecs/aw88461.h
---- a/sound/soc/codecs/aw88461.h	1969-12-31 16:00:00.000000000 -0800
-+++ b/sound/soc/codecs/aw88461.h	2026-10-12 14:26:51.679866559 -0700
+--- a/sound/soc/codecs/aw88461.h
++++ b/sound/soc/codecs/aw88461.h
 @@ -0,0 +1,202 @@
 +/* SPDX-License-Identifier: GPL-2.0-only */
 +/*
@@ -1462,8 +1462,8 @@ diff -ruN a/sound/soc/codecs/aw88461.h b/sound/soc/codecs/aw88461.h
 +
 +#endif
 diff -ruN a/sound/soc/codecs/Kconfig b/sound/soc/codecs/Kconfig
---- a/sound/soc/codecs/Kconfig	2026-10-12 14:26:51.670282111 -0700
-+++ b/sound/soc/codecs/Kconfig	2026-10-12 14:26:51.672572354 -0700
+--- a/sound/soc/codecs/Kconfig
++++ b/sound/soc/codecs/Kconfig
 @@ -60,6 +60,7 @@
  	imply SND_SOC_AW88166
  	imply SND_SOC_AW88261
@@ -1492,8 +1492,8 @@ diff -ruN a/sound/soc/codecs/Kconfig b/sound/soc/codecs/Kconfig
  	tristate "Soc Audio for awinic aw88081/aw88083"
  	depends on I2C
 diff -ruN a/sound/soc/codecs/Makefile b/sound/soc/codecs/Makefile
---- a/sound/soc/codecs/Makefile	2026-10-12 14:26:51.674801982 -0700
-+++ b/sound/soc/codecs/Makefile	2026-10-12 14:26:51.675395520 -0700
+--- a/sound/soc/codecs/Makefile
++++ b/sound/soc/codecs/Makefile
 @@ -56,6 +56,7 @@
  snd-soc-aw88261-y := aw88261.o
  snd-soc-aw88399-y := aw88399.o

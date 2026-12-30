@@ -1,0 +1,252 @@
+Subject: [PATCH] clk: qcom: camcc-sm8750: vote MMCX and MXC per clock rate
+
+[omarchy] Replaces 0009's flat NOMINAL. Mainline's qcom clock drivers have
+no voltage per clock rate; stock's camcc-sun.c tables give each clock
+source the level its rates need (IPE: 475 MHz LOW_SVS, 575 SVS, 675 SVS_L1,
+825 NOMINAL). The 26 sources with a table get rcg2 shared ops wrapped in
+prepare, unprepare and set_rate hooks; MMCX and MXC (camcc's virtual genpd
+devices) get the highest level of the prepared sources, never below the
+device tree's LOW_SVS, raised before a faster rate and lowered after a
+slower one. All of it runs under the clock framework's prepare lock.
+
+On the OnePlus 13 with the display off: the vote sat at LOW_SVS through
+preview and rose to SVS, SVS_L1 and NOMINAL for captures; 12 of 12
+photos clean (with LOW_SVS throughout, IPE failed most of them).
+---
+--- a/drivers/clk/qcom/camcc-sm8750.c
++++ b/drivers/clk/qcom/camcc-sm8750.c
+@@ -11,6 +11,7 @@
+ #include <linux/regmap.h>
+ 
+ #include <dt-bindings/clock/qcom,sm8750-camcc.h>
++#include <dt-bindings/power/qcom,rpmhpd.h>
+ 
+ #include "clk-alpha-pll.h"
+ #include "clk-branch.h"
+@@ -2693,37 +2694,214 @@
+ MODULE_DEVICE_TABLE(of, cam_cc_sm8750_match_table);
+ 
+ /*
+- * Mainline sets no voltage per clock rate, and the device tree asks only
+- * LOW_SVS of MMCX and MXC. Stock's tables put IPE, OFE and TFE at up to
+- * NOMINAL; on LOW_SVS (the display off, so not holding MMCX higher) IPE
+- * failed its multi-frame blends at about 665 MHz, with SMMU faults and SoC
+- * resets. While the camera's clocks are in use, ask NOMINAL of both.
++ * Voltage per clock rate, which mainline's qcom clock drivers do not have:
++ * the device tree asks only LOW_SVS of MMCX and MXC, and with the display
++ * off (not holding MMCX higher) IPE failed its multi-frame blends at about
++ * 665 MHz, with SMMU faults and SoC resets. Stock's camcc-sun.c tables give
++ * each clock source the level its rates need; while a source is prepared,
++ * its level counts, and MMCX and MXC get the highest (never below LOW_SVS,
++ * the device tree's own).
+  */
+-static void cam_cc_sm8750_vote_nominal(struct device *dev)
++struct cam_cc_vdd {
++	struct clk_rcg2 *rcg;
++	struct {
++		u32 level;
++		unsigned long rate;
++	} max[8];
++};
++
++static const struct cam_cc_vdd cam_cc_sm8750_vdd[] = {
++	{ &cam_cc_camnoc_rt_axi_clk_src, { { RPMH_REGULATOR_LEVEL_LOW_SVS_D1, 200000000 }, { RPMH_REGULATOR_LEVEL_LOW_SVS, 300000000 }, { RPMH_REGULATOR_LEVEL_SVS, 400000000 } } },
++	{ &cam_cc_cci_0_clk_src, { { RPMH_REGULATOR_LEVEL_LOW_SVS_D1, 37500000 } } },
++	{ &cam_cc_cci_1_clk_src, { { RPMH_REGULATOR_LEVEL_LOW_SVS_D1, 37500000 } } },
++	{ &cam_cc_cci_2_clk_src, { { RPMH_REGULATOR_LEVEL_LOW_SVS_D1, 37500000 } } },
++	{ &cam_cc_cphy_rx_clk_src, { { RPMH_REGULATOR_LEVEL_LOW_SVS_D1, 266666667 }, { RPMH_REGULATOR_LEVEL_LOW_SVS, 400000000 }, { RPMH_REGULATOR_LEVEL_SVS, 480000000 } } },
++	{ &cam_cc_cre_clk_src, { { RPMH_REGULATOR_LEVEL_LOW_SVS_D1, 137142857 }, { RPMH_REGULATOR_LEVEL_LOW_SVS, 200000000 }, { RPMH_REGULATOR_LEVEL_SVS, 400000000 }, { RPMH_REGULATOR_LEVEL_SVS_L1, 480000000 }, { RPMH_REGULATOR_LEVEL_NOM, 600000000 } } },
++	{ &cam_cc_csi0phytimer_clk_src, { { RPMH_REGULATOR_LEVEL_LOW_SVS_D1, 400000000 } } },
++	{ &cam_cc_csi1phytimer_clk_src, { { RPMH_REGULATOR_LEVEL_LOW_SVS_D1, 400000000 } } },
++	{ &cam_cc_csi2phytimer_clk_src, { { RPMH_REGULATOR_LEVEL_LOW_SVS_D1, 400000000 } } },
++	{ &cam_cc_csi3phytimer_clk_src, { { RPMH_REGULATOR_LEVEL_LOW_SVS_D1, 400000000 } } },
++	{ &cam_cc_csi4phytimer_clk_src, { { RPMH_REGULATOR_LEVEL_LOW_SVS_D1, 400000000 } } },
++	{ &cam_cc_csi5phytimer_clk_src, { { RPMH_REGULATOR_LEVEL_LOW_SVS_D1, 400000000 } } },
++	{ &cam_cc_csid_clk_src, { { RPMH_REGULATOR_LEVEL_LOW_SVS_D1, 266666667 }, { RPMH_REGULATOR_LEVEL_LOW_SVS, 400000000 }, { RPMH_REGULATOR_LEVEL_SVS, 480000000 } } },
++	{ &cam_cc_fast_ahb_clk_src, { { RPMH_REGULATOR_LEVEL_LOW_SVS_D1, 213333333 }, { RPMH_REGULATOR_LEVEL_LOW_SVS, 300000000 }, { RPMH_REGULATOR_LEVEL_NOM, 400000000 } } },
++	{ &cam_cc_icp_0_clk_src, { { RPMH_REGULATOR_LEVEL_LOW_SVS_D1, 300000000 }, { RPMH_REGULATOR_LEVEL_LOW_SVS, 400000000 }, { RPMH_REGULATOR_LEVEL_SVS, 480000000 }, { RPMH_REGULATOR_LEVEL_SVS_L1, 600000000 } } },
++	{ &cam_cc_icp_1_clk_src, { { RPMH_REGULATOR_LEVEL_LOW_SVS_D1, 300000000 }, { RPMH_REGULATOR_LEVEL_LOW_SVS, 400000000 }, { RPMH_REGULATOR_LEVEL_SVS, 480000000 }, { RPMH_REGULATOR_LEVEL_SVS_L1, 600000000 } } },
++	{ &cam_cc_ife_lite_clk_src, { { RPMH_REGULATOR_LEVEL_LOW_SVS_D1, 266666667 }, { RPMH_REGULATOR_LEVEL_LOW_SVS, 400000000 }, { RPMH_REGULATOR_LEVEL_SVS, 480000000 } } },
++	{ &cam_cc_ife_lite_csid_clk_src, { { RPMH_REGULATOR_LEVEL_LOW_SVS_D1, 266666667 }, { RPMH_REGULATOR_LEVEL_LOW_SVS, 400000000 }, { RPMH_REGULATOR_LEVEL_SVS, 480000000 } } },
++	{ &cam_cc_ipe_nps_clk_src, { { RPMH_REGULATOR_LEVEL_LOW_SVS_D1, 332500000 }, { RPMH_REGULATOR_LEVEL_LOW_SVS, 475000000 }, { RPMH_REGULATOR_LEVEL_SVS, 575000000 }, { RPMH_REGULATOR_LEVEL_SVS_L1, 675000000 }, { RPMH_REGULATOR_LEVEL_NOM, 825000000 } } },
++	{ &cam_cc_jpeg_clk_src, { { RPMH_REGULATOR_LEVEL_LOW_SVS_D1, 137142857 }, { RPMH_REGULATOR_LEVEL_LOW_SVS, 200000000 }, { RPMH_REGULATOR_LEVEL_SVS, 400000000 }, { RPMH_REGULATOR_LEVEL_SVS_L1, 480000000 }, { RPMH_REGULATOR_LEVEL_NOM, 600000000 } } },
++	{ &cam_cc_ofe_clk_src, { { RPMH_REGULATOR_LEVEL_LOW_SVS_D1, 338800000 }, { RPMH_REGULATOR_LEVEL_LOW_SVS, 484000000 }, { RPMH_REGULATOR_LEVEL_SVS, 586000000 }, { RPMH_REGULATOR_LEVEL_SVS_L1, 688000000 }, { RPMH_REGULATOR_LEVEL_NOM, 841000000 } } },
++	{ &cam_cc_qdss_debug_clk_src, { { RPMH_REGULATOR_LEVEL_LOW_SVS_D1, 40000000 }, { RPMH_REGULATOR_LEVEL_LOW_SVS, 60000000 }, { RPMH_REGULATOR_LEVEL_SVS, 120000000 }, { RPMH_REGULATOR_LEVEL_SVS_L1, 240000000 } } },
++	{ &cam_cc_slow_ahb_clk_src, { { RPMH_REGULATOR_LEVEL_LOW_SVS_D1, 56470588 }, { RPMH_REGULATOR_LEVEL_LOW_SVS, 80000000 } } },
++	{ &cam_cc_tfe_0_clk_src, { { RPMH_REGULATOR_LEVEL_LOW_SVS_D1, 360280000 }, { RPMH_REGULATOR_LEVEL_LOW_SVS, 480000000 }, { RPMH_REGULATOR_LEVEL_SVS, 630000000 }, { RPMH_REGULATOR_LEVEL_SVS_L1, 716000000 }, { RPMH_REGULATOR_LEVEL_NOM, 833000000 } } },
++	{ &cam_cc_tfe_1_clk_src, { { RPMH_REGULATOR_LEVEL_LOW_SVS_D1, 360280000 }, { RPMH_REGULATOR_LEVEL_LOW_SVS, 480000000 }, { RPMH_REGULATOR_LEVEL_SVS, 630000000 }, { RPMH_REGULATOR_LEVEL_SVS_L1, 716000000 }, { RPMH_REGULATOR_LEVEL_NOM, 833000000 } } },
++	{ &cam_cc_tfe_2_clk_src, { { RPMH_REGULATOR_LEVEL_LOW_SVS_D1, 360280000 }, { RPMH_REGULATOR_LEVEL_LOW_SVS, 480000000 }, { RPMH_REGULATOR_LEVEL_SVS, 630000000 }, { RPMH_REGULATOR_LEVEL_SVS_L1, 716000000 }, { RPMH_REGULATOR_LEVEL_NOM, 833000000 } } },
++};
++
++static struct {
++	struct device *pd_devs[2];
++	int num_pd_devs;
++	u32 level[ARRAY_SIZE(cam_cc_sm8750_vdd)];	/* 0: not prepared */
++	unsigned long rate[ARRAY_SIZE(cam_cc_sm8750_vdd)];
++	bool prepared[ARRAY_SIZE(cam_cc_sm8750_vdd)];
++	u32 voted;
++} cam_cc_vdd_state;	/* under the clock framework's prepare lock */
++
++static int cam_cc_vdd_index(struct clk_hw *hw)
++{
++	int i;
++
++	for (i = 0; i < ARRAY_SIZE(cam_cc_sm8750_vdd); i++)
++		if (&cam_cc_sm8750_vdd[i].rcg->clkr.hw == hw)
++			return i;
++	return -1;
++}
++
++static u32 cam_cc_vdd_rate_level(int i, unsigned long rate)
++{
++	const struct cam_cc_vdd *v = &cam_cc_sm8750_vdd[i];
++	int k;
++
++	for (k = 0; k < ARRAY_SIZE(v->max) && v->max[k].rate; k++)
++		if (rate <= v->max[k].rate)
++			return v->max[k].level;
++	return RPMH_REGULATOR_LEVEL_TURBO;	/* above the table */
++}
++
++/* Vote the highest level of the prepared sources, at least @floor. */
++static void cam_cc_vdd_vote(u32 floor)
++{
++	u32 level = max_t(u32, floor, RPMH_REGULATOR_LEVEL_LOW_SVS);
++	int i;
++
++	for (i = 0; i < ARRAY_SIZE(cam_cc_sm8750_vdd); i++)
++		if (cam_cc_vdd_state.prepared[i])
++			level = max(level, cam_cc_vdd_state.level[i]);
++	if (level == cam_cc_vdd_state.voted)
++		return;
++	for (i = 0; i < cam_cc_vdd_state.num_pd_devs; i++)
++		dev_pm_genpd_set_performance_state(cam_cc_vdd_state.pd_devs[i], level);
++	cam_cc_vdd_state.voted = level;
++}
++
++static int cam_cc_vdd_prepare(struct clk_hw *hw)
++{
++	int i = cam_cc_vdd_index(hw);
++
++	if (i >= 0) {
++		cam_cc_vdd_state.level[i] = cam_cc_vdd_rate_level(i, clk_hw_get_rate(hw));
++		cam_cc_vdd_state.prepared[i] = true;
++		cam_cc_vdd_vote(0);
++	}
++	return 0;
++}
++
++static void cam_cc_vdd_unprepare(struct clk_hw *hw)
++{
++	int i = cam_cc_vdd_index(hw);
++
++	if (i >= 0) {
++		cam_cc_vdd_state.prepared[i] = false;
++		cam_cc_vdd_vote(0);
++	}
++}
++
++/* Raise the vote before a faster rate, lower it after a slower one. */
++static int cam_cc_vdd_set_rate(struct clk_hw *hw, unsigned long rate,
++			       unsigned long parent_rate)
++{
++	int i = cam_cc_vdd_index(hw), ret;
++	u32 level = i >= 0 ? cam_cc_vdd_rate_level(i, rate) : 0;
++
++	if (i >= 0 && cam_cc_vdd_state.prepared[i])
++		cam_cc_vdd_vote(level);
++	ret = clk_rcg2_shared_ops.set_rate(hw, rate, parent_rate);
++	if (i >= 0) {
++		if (!ret)
++			cam_cc_vdd_state.level[i] = level;
++		cam_cc_vdd_vote(0);
++	}
++	return ret;
++}
++
++static int cam_cc_vdd_set_rate_and_parent(struct clk_hw *hw, unsigned long rate,
++					  unsigned long parent_rate, u8 index)
++{
++	int i = cam_cc_vdd_index(hw), ret;
++	u32 level = i >= 0 ? cam_cc_vdd_rate_level(i, rate) : 0;
++
++	if (i >= 0 && cam_cc_vdd_state.prepared[i])
++		cam_cc_vdd_vote(level);
++	ret = clk_rcg2_shared_ops.set_rate_and_parent(hw, rate, parent_rate, index);
++	if (i >= 0) {
++		if (!ret)
++			cam_cc_vdd_state.level[i] = level;
++		cam_cc_vdd_vote(0);
++	}
++	return ret;
++}
++
++static struct clk_ops cam_cc_vdd_rcg_ops;
++
++/* Before registration: the sources with a table get the voting ops. */
++static int cam_cc_vdd_init(struct device *dev)
++{
++	int i;
++
++	cam_cc_vdd_rcg_ops = clk_rcg2_shared_ops;
++	cam_cc_vdd_rcg_ops.prepare = cam_cc_vdd_prepare;
++	cam_cc_vdd_rcg_ops.unprepare = cam_cc_vdd_unprepare;
++	cam_cc_vdd_rcg_ops.set_rate = cam_cc_vdd_set_rate;
++	cam_cc_vdd_rcg_ops.set_rate_and_parent = cam_cc_vdd_set_rate_and_parent;
++	for (i = 0; i < ARRAY_SIZE(cam_cc_sm8750_vdd); i++) {
++		struct clk_hw *hw = &cam_cc_sm8750_vdd[i].rcg->clkr.hw;
++		struct clk_init_data *init;
++
++		/* registration clears init: nothing to do on a second probe */
++		if (!hw->init || hw->init->ops != &clk_rcg2_shared_ops)
++			continue;
++		init = devm_kmemdup(dev, hw->init, sizeof(*init), GFP_KERNEL);
++		if (!init)
++			return -ENOMEM;
++		init->ops = &cam_cc_vdd_rcg_ops;
++		hw->init = init;
++	}
++	return 0;
++}
++
++/* After registration: MMCX's and MXC's virtual devices, "genpd:N:<dev>". */
++static void cam_cc_vdd_find_domains(struct device *dev)
+ {
+ 	struct device_link *link;
+ 
+ 	list_for_each_entry(link, &dev->links.suppliers, c_node) {
+ 		struct device *pd_dev = link->supplier;
+-
+-		/* "genpd:N:<this device>": MMCX's and MXC's virtual devices */
+ 		const char *name = strchr(dev_name(pd_dev), ':');
+ 
+ 		if (strncmp(dev_name(pd_dev), "genpd:", 6) || !name ||
+-		    !(name = strchr(name + 1, ':')) || strcmp(name + 1, dev_name(dev)))
++		    !(name = strchr(name + 1, ':')) || strcmp(name + 1, dev_name(dev)) ||
++		    cam_cc_vdd_state.num_pd_devs == ARRAY_SIZE(cam_cc_vdd_state.pd_devs))
+ 			continue;
+-		if (dev_pm_genpd_set_performance_state(pd_dev, 256))	/* NOM */
+-			dev_warn(dev, "%s: NOMINAL not set\n", dev_name(pd_dev));
++		cam_cc_vdd_state.pd_devs[cam_cc_vdd_state.num_pd_devs++] = pd_dev;
+ 	}
++	if (cam_cc_vdd_state.num_pd_devs != 2)
++		dev_warn(dev, "%d of MMCX and MXC found: no voltage per rate\n",
++			 cam_cc_vdd_state.num_pd_devs);
++	cam_cc_vdd_state.voted = 0;
++	cam_cc_vdd_vote(0);
+ }
+ 
+ static int cam_cc_sm8750_probe(struct platform_device *pdev)
+ {
+ 	int ret;
+ 
++	ret = cam_cc_vdd_init(&pdev->dev);
++	if (ret)
++		return ret;
+ 	ret = qcom_cc_probe(pdev, &cam_cc_sm8750_desc);
+ 	if (!ret)
+-		cam_cc_sm8750_vote_nominal(&pdev->dev);
++		cam_cc_vdd_find_domains(&pdev->dev);
+ 	return ret;
+ }
+ 

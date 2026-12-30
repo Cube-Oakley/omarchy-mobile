@@ -1,0 +1,42 @@
+// SPDX-License-Identifier: BSD-3-Clause
+/* SN220 NCI transport, matching CPH2655's captured stock wiring.
+ * No firmware-download pin is wired. CLKREQ (35) and VBAT monitor (174)
+ * are inputs; neither is a substitute for a firmware pin.
+ */
+#include "sm8750-oneplus13-video.dts"
+
+/ {
+	/delete-node/ nfc-power;
+};
+
+&i2c0 {
+	status = "okay";
+	clock-frequency = <400000>;
+
+	nfc@28 {
+		compatible = "nxp,nxp-nci-i2c";
+		reg = <0x28>;
+		interrupt-parent = <&tlmm>;
+		interrupts = <75 IRQ_TYPE_LEVEL_HIGH>;
+		enable-gpios = <&tlmm 34 GPIO_ACTIVE_HIGH>;
+		pinctrl-names = "default";
+		pinctrl-0 = <&nfc_irq_default &nfc_enable_default>;
+	};
+};
+
+&tlmm {
+	nfc_irq_default: nfc-irq-default-state {
+		pins = "gpio75";
+		function = "gpio";
+		drive-strength = <2>;
+		bias-pull-down;
+		input-enable;
+	};
+
+	nfc_enable_default: nfc-enable-default-state {
+		pins = "gpio34";
+		function = "gpio";
+		drive-strength = <2>;
+		bias-disable;
+	};
+};

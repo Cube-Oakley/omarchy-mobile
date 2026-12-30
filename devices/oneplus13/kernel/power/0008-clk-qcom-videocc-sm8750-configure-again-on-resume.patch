@@ -1,0 +1,73 @@
+Subject: [PATCH] clk: qcom: videocc-sm8750: configure again on resume
+
+[omarchy] As camcc (0007): the PLL, the always-on branches and the MVS0
+power domains' settings are written once, at probe, and a system suspend
+can power the video clock controller down. On system resume, write them
+again, giving each idle PLL back the rate the clock framework holds. The
+OnePlus 13's EVA clock controller (kernel/camera-stock/eva) is laid out as
+this one; with both resume hooks the camera's IPE stopped faulting through
+garbage addresses after a suspend.
+---
+--- a/drivers/clk/qcom/videocc-sm8750.c
++++ b/drivers/clk/qcom/videocc-sm8750.c
+@@ -6,6 +6,7 @@
+ #include <linux/clk-provider.h>
+ #include <linux/module.h>
+ #include <linux/platform_device.h>
++#include <linux/pm_runtime.h>
+ #include <linux/regmap.h>
+ 
+ #include <dt-bindings/clock/qcom,sm8750-videocc.h>
+@@ -437,11 +438,52 @@
+ 	return qcom_cc_probe(pdev, &video_cc_sm8750_desc);
+ }
+ 
++/*
++ * The PLLs and the power domains' settings are written once, at probe, and
++ * a system suspend can power the clock controller down. On resume, write
++ * them again: every PLL that is not running, with the rate the clock
++ * framework holds (which it would not set again), the always-on branches
++ * and the domains' settings.
++ */
++static int video_cc_sm8750_resume(struct device *dev)
++{
++	struct regmap *regmap = dev_get_regmap(dev, NULL);
++	int i, ret;
++
++	if (!regmap)
++		return 0;
++	ret = pm_runtime_resume_and_get(dev);
++	if (ret)
++		return ret;
++	for (i = 0; i < ARRAY_SIZE(video_cc_sm8750_plls); i++) {
++		struct clk_alpha_pll *pll = video_cc_sm8750_plls[i];
++		struct clk_hw *hw = &pll->clkr.hw;
++		struct clk_hw *parent = clk_hw_get_parent(hw);
++
++		if (clk_hw_is_enabled(hw))
++			continue;
++		qcom_clk_alpha_pll_configure(pll, regmap);
++		if (parent && clk_hw_get_rate(hw))
++			clk_alpha_pll_taycan_elu_ops.set_rate(hw, clk_hw_get_rate(hw),
++							      clk_hw_get_rate(parent));
++	}
++	for (i = 0; i < ARRAY_SIZE(video_cc_sm8750_critical_cbcrs); i++)
++		qcom_branch_set_clk_en(regmap, video_cc_sm8750_critical_cbcrs[i]);
++	clk_sm8750_regs_configure(dev, regmap);
++	pm_runtime_put(dev);
++	return 0;
++}
++
++static const struct dev_pm_ops video_cc_sm8750_pm_ops = {
++	SYSTEM_SLEEP_PM_OPS(NULL, video_cc_sm8750_resume)
++};
++
+ static struct platform_driver video_cc_sm8750_driver = {
+ 	.probe = video_cc_sm8750_probe,
+ 	.driver = {
+ 		.name = "video_cc-sm8750",
+ 		.of_match_table = video_cc_sm8750_match_table,
++		.pm = pm_sleep_ptr(&video_cc_sm8750_pm_ops),
+ 	},
+ };
+ 

@@ -1,0 +1,9 @@
+[Desktop Entry]
+Name=Bugs
+Comment=Note what went wrong; the phone's state is kept with it
+Exec=omarchy-mobile-app launch bugs
+Icon=dialog-warning
+Terminal=false
+Type=Application
+Categories=Utility;
+StartupNotify=true

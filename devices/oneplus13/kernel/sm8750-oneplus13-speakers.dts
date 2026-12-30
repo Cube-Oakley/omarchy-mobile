@@ -29,6 +29,23 @@
 			sound-dai = <&q6apm>;
 		};
 	};
+
+	/* Stock VI feedback: 48 kHz, two 32-bit words, secondary SD0. */
+	speaker-feedback-dai-link {
+		link-name = "Speaker Feedback";
+
+		cpu {
+			sound-dai = <&q6apmbedai SECONDARY_MI2S_TX>;
+		};
+
+		codec {
+			sound-dai = <&spk_amp_0>, <&spk_amp_1>;
+		};
+
+		platform {
+			sound-dai = <&q6apm>;
+		};
+	};
 };
 
 /* LPASS drives the secondary MI2S bit clock (and word select) for the amps. */
@@ -38,6 +55,12 @@
 
 	dai@12 {
 		reg = <SECONDARY_MI2S_RX>;
+		clocks = <&q6prmcc LPASS_CLK_ID_SEC_MI2S_IBIT LPASS_CLK_ATTRIBUTE_COUPLE_NO>;
+		clock-names = "bclk";
+	};
+
+	dai@13 {
+		reg = <SECONDARY_MI2S_TX>;
 		clocks = <&q6prmcc LPASS_CLK_ID_SEC_MI2S_IBIT LPASS_CLK_ATTRIBUTE_COUPLE_NO>;
 		clock-names = "bclk";
 	};

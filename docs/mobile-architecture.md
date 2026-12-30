@@ -154,7 +154,8 @@ omarchy-mobile-app launch <id>
 ```
 
 `launch` requires a Wayland session. It sets `QML_IMPORT_PATH` to the
-OmarchyMobile module, `QT_IM_MODULE=none`, and `OMARCHY_MOBILE_APP`. If that
+OmarchyMobile module and `OMARCHY_MOBILE_APP` (Qt's input method stays on: the
+keyboard learns the focused field through text-input-v3). If that
 app's window is already open, launch replaces it. It does not kill the shell
 or Settings.
 

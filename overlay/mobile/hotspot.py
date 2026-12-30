@@ -27,6 +27,7 @@ import sys
 
 NAME = 'omarchy-hotspot'
 ADAPTER = Path(os.environ.get('XDG_CONFIG_HOME') or Path.home() / '.config') / 'omarchy-mobile/hotspot-iface'
+WIFI_ADAPTER = ADAPTER.with_name('wifi')
 
 
 def adapter(action):
@@ -124,6 +125,9 @@ def turn(on):
     if not device:
         raise RuntimeError('No Wi-Fi')
     if on:
+        # The device's Wi-Fi adapter boots a powered-off chip with the radio.
+        if os.access(WIFI_ADAPTER, os.X_OK):
+            subprocess.run([str(WIFI_ADAPTER), 'on'], capture_output=True, timeout=45)
         nmcli('radio', 'wifi', 'on')
         device = adapter('create') or device
         if not exists():

@@ -1,0 +1,149 @@
+Subject: [PATCH] drm/msm/dpu: apply a device tree SPR configuration
+
+[omarchy] omarchy,spr-init on the DPU node holds register offset/value
+pairs for the SPR v2.0 block (a DSPP sub-block at pingpong + 0x400 on
+SM8750). When present, pipelines reserve DSPPs, and each modeset writes the
+pairs into every DSPP's SPR block and flushes its SPR bit (8, as
+downstream); msm.spr=0 skips it. With native 4:2:2 DSC (0003, 0006) this
+gives the OnePlus 13's PenTile panel a correct picture (owner-checked
+October 13).
+
+---
+--- a/drivers/gpu/drm/msm/disp/dpu1/dpu_hw_catalog.h
++++ b/drivers/gpu/drm/msm/disp/dpu1/dpu_hw_catalog.h
+@@ -78,10 +78,12 @@
+  * DSPP sub-blocks
+  * @DPU_DSPP_PCC             Panel color correction block
+  * @DPU_DSPP_GC              Gamma correction block
++ * @DPU_DSPP_SPR             Sub-pixel rendering block
+  */
+ enum {
+ 	DPU_DSPP_PCC = 0x1,
+ 	DPU_DSPP_GC,
++	DPU_DSPP_SPR,
+ 	DPU_DSPP_MAX
+ };
+ 
+--- a/drivers/gpu/drm/msm/disp/dpu1/dpu_hw_ctl.c
++++ b/drivers/gpu/drm/msm/disp/dpu1/dpu_hw_ctl.c
+@@ -402,6 +402,9 @@
+ 	case DPU_DSPP_GC:
+ 		ctx->pending_dspp_flush_mask[dspp - DSPP_0] |= BIT(5);
+ 		break;
++	case DPU_DSPP_SPR:
++		ctx->pending_dspp_flush_mask[dspp - DSPP_0] |= BIT(8);
++		break;
+ 	default:
+ 		return;
+ 	}
+--- a/drivers/gpu/drm/msm/disp/dpu1/dpu_hw_dspp.h
++++ b/drivers/gpu/drm/msm/disp/dpu1/dpu_hw_dspp.h
+@@ -74,6 +74,8 @@
+ 
+ };
+ 
++void dpu_hw_dspp_setup_spr(struct dpu_hw_dspp *ctx, const u32 *init, int pairs);
++
+ /**
+  * struct dpu_hw_dspp - dspp description
+  * @base: Hardware block base structure
+--- a/drivers/gpu/drm/msm/disp/dpu1/dpu_hw_dspp.c
++++ b/drivers/gpu/drm/msm/disp/dpu1/dpu_hw_dspp.c
+@@ -149,3 +149,18 @@
+ 
+ 	return c;
+ }
++
++/*
++ * Sub-pixel rendering (SPR v2.0 on SM8750): a DSPP sub-block that sits in the
++ * pingpong address space, at the matching pingpong + 0x400 (DSPP n base +
++ * 0x15400 - n * 0x1000). @init holds register offset and value pairs within
++ * the block, as a bootloader or a panel description configures them.
++ */
++void dpu_hw_dspp_setup_spr(struct dpu_hw_dspp *ctx, const u32 *init, int pairs)
++{
++	u32 base = 0x15400 - 0x1000 * (ctx->idx - DSPP_0);
++	int i;
++
++	for (i = 0; i < pairs; i++)
++		DPU_REG_WRITE(&ctx->hw, base + init[2 * i], init[2 * i + 1]);
++}
+--- a/drivers/gpu/drm/msm/disp/dpu1/dpu_kms.h
++++ b/drivers/gpu/drm/msm/disp/dpu1/dpu_kms.h
+@@ -87,6 +87,10 @@
+ 	bool has_danger_ctrl;
+ 
+ 	struct platform_device *pdev;
++
++	/* omarchy,spr-init: SPR register offset/value pairs for every DSPP in use */
++	u32 *spr_init;
++	int spr_init_pairs;
+ 	bool rpm_enabled;
+ 
+ 	struct clk_bulk_data *clocks;
+--- a/drivers/gpu/drm/msm/disp/dpu1/dpu_kms.c
++++ b/drivers/gpu/drm/msm/disp/dpu1/dpu_kms.c
+@@ -1165,6 +1165,21 @@
+ 
+ 	core_rev = readl_relaxed(dpu_kms->mmio + 0x0);
+ 
++	/*
++	 * A panel that needs host sub-pixel rendering (a PenTile panel on
++	 * SM8750) describes it as SPR register pairs on the DPU node; its
++	 * pipelines then reserve DSPPs and program their SPR blocks.
++	 */
++	rc = of_property_count_u32_elems(dpu_kms->pdev->dev.of_node, "omarchy,spr-init");
++	if (rc > 0 && !(rc & 1)) {
++		dpu_kms->spr_init = devm_kcalloc(&dpu_kms->pdev->dev, rc, sizeof(u32), GFP_KERNEL);
++		if (dpu_kms->spr_init &&
++		    !of_property_read_u32_array(dpu_kms->pdev->dev.of_node, "omarchy,spr-init",
++						dpu_kms->spr_init, rc))
++			dpu_kms->spr_init_pairs = rc / 2;
++	}
++	rc = 0;
++
+ 	pr_info("dpu hardware revision:0x%x\n", core_rev);
+ 
+ 	dpu_kms->catalog = of_device_get_match_data(dev->dev);
+--- a/drivers/gpu/drm/msm/disp/dpu1/dpu_crtc.c
++++ b/drivers/gpu/drm/msm/disp/dpu1/dpu_crtc.c
+@@ -44,6 +44,10 @@
+ #define	CONVERT_S3_15(val) \
+ 	(((((u64)val) & ~BIT_ULL(63)) >> 17) & GENMASK_ULL(17, 0))
+ 
++/* Apply a device tree SPR configuration (omarchy,spr-init) on modeset; 0 skips it. */
++static bool spr = true;
++module_param(spr, bool, 0644);
++
+ static struct dpu_kms *_dpu_crtc_get_kms(struct drm_crtc *crtc)
+ {
+ 	struct msm_drm_private *priv = crtc->dev->dev_private;
+@@ -846,6 +850,7 @@
+ 
+ static void _dpu_crtc_setup_cp_blocks(struct drm_crtc *crtc)
+ {
++	struct dpu_kms *dpu_kms = _dpu_crtc_get_kms(crtc);
+ 	struct drm_crtc_state *state = crtc->state;
+ 	struct dpu_crtc_state *cstate = to_dpu_crtc_state(crtc->state);
+ 	struct dpu_crtc_mixer *mixer = cstate->mixers;
+@@ -866,6 +871,11 @@
+ 		if (!dspp)
+ 			continue;
+ 
++		if (spr && dpu_kms->spr_init_pairs && drm_atomic_crtc_needs_modeset(state)) {
++			dpu_hw_dspp_setup_spr(dspp, dpu_kms->spr_init, dpu_kms->spr_init_pairs);
++			ctl->ops.update_pending_flush_dspp(ctl, dspp->idx, DPU_DSPP_SPR);
++		}
++
+ 		if (dspp->ops.setup_pcc) {
+ 			if (!state->ctm) {
+ 				dspp->ops.setup_pcc(dspp, NULL);
+@@ -1423,7 +1433,7 @@
+ 	else
+ 		topology.num_lm = 1;
+ 
+-	if (crtc_state->ctm || crtc_state->gamma_lut)
++	if (crtc_state->ctm || crtc_state->gamma_lut || (spr && dpu_kms->spr_init_pairs))
+ 		topology.num_dspp = topology.num_lm;
+ 
+ 	return topology;

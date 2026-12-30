@@ -1,0 +1,41 @@
+From: Omarchy Mobile <noreply@omarchy.invalid>
+Subject: [PATCH] media: videobuf2-core: put the dma-bufs of planes that fail to attach
+
+__prepare_dmabuf() takes a reference on each plane's dma-buf with
+dma_buf_get() and hands it to vb->planes[] only once the plane is attached.
+When attach_dmabuf fails, the error path releases what vb->planes[] holds,
+so the failing plane's reference (and those of the planes after it) are
+never put; when map_dmabuf fails, those of the later planes. Each failed
+import leaks the whole buffer until reboot.
+
+Seen on the OnePlus 13 (Iris, dma-contig): an NV12 import longer than its
+dma-buf (vb2_dc_attach_dmabuf: -EFAULT, nothing logged) left one 50 MB
+camera buffer behind per attempt, held by no process
+(/sys/kernel/debug/dma_buf/bufinfo: count 1, no attachments).
+
+Not built yet: for the next kernel/modules build (CONFIG_VIDEOBUF2_CORE=m).
+
+--- a/drivers/media/common/videobuf2/videobuf2-core.c
++++ b/drivers/media/common/videobuf2/videobuf2-core.c
+@@ -1457,6 +1457,12 @@
+ 			if (IS_ERR(mem_priv)) {
+ 				dprintk(q, 1, "failed to attach dmabuf\n");
+ 				ret = PTR_ERR(mem_priv);
++				/*
++				 * This plane's dma-buf and the later planes' are
++				 * not in vb->planes yet: put them here.
++				 */
++				for (i = plane; i < vb->num_planes; ++i)
++					dma_buf_put(planes[i].dbuf);
+ 				goto err_put_vb2_buf;
+ 			}
+ 
+@@ -1472,6 +1478,8 @@
+ 			if (ret) {
+ 				dprintk(q, 1, "failed to map dmabuf for plane %d\n",
+ 					plane);
++				for (i = plane + 1; i < vb->num_planes; ++i)
++					dma_buf_put(planes[i].dbuf);
+ 				goto err_put_vb2_buf;
+ 			}
+ 			vb->planes[plane].dbuf_mapped = 1;

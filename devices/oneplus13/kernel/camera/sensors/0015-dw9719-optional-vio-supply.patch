@@ -1,0 +1,74 @@
+Subject: [PATCH] media: i2c: dw9719: optional vio supply
+
+[omarchy] The OnePlus 13 ultrawide's DW9800K sits on the camera I2C bus
+whose pull-ups come from the sensor's 1.8 V I/O rail: with only vdd on
+(sensor off), the chip does not acknowledge and probe fails with -110.
+Take an optional "vio" supply, enabled before vdd and disabled after it,
+as the AK7375 driver does.
+
+--- a/drivers/media/i2c/dw9719.c
++++ b/drivers/media/i2c/dw9719.c
+@@ -86,6 +86,8 @@
+ 	struct device *dev;
+ 	struct regmap *regmap;
+ 	struct regulator *regulator;
++	/* Optional I/O supply, for modules whose I2C pull-ups it powers */
++	struct regulator *vio;
+ 	enum dw9719_model model;
+ 	u32 mode_low_bits;
+ 	u32 sac_mode;
+@@ -100,6 +102,7 @@
+ static int dw9719_power_down(struct dw9719_device *dw9719)
+ {
+ 	u32 reg_pwr = dw9719->model == DW9718S ? DW9718S_PD : DW9719_CONTROL;
++	int ret;
+ 
+ 	/*
+ 	 * Worth engaging the internal SHUTDOWN mode especially due to the
+@@ -107,7 +110,10 @@
+ 	 */
+ 	if (cci_write(dw9719->regmap, reg_pwr, DW9719_SHUTDOWN, NULL))
+ 		dev_err(dw9719->dev, "Error writing to power register\n");
+-	return regulator_disable(dw9719->regulator);
++	ret = regulator_disable(dw9719->regulator);
++	if (dw9719->vio)
++		regulator_disable(dw9719->vio);
++	return ret;
+ }
+ 
+ static int dw9719_power_up(struct dw9719_device *dw9719, bool detect)
+@@ -117,9 +123,18 @@
+ 	int ret;
+ 	int err;
+ 
++	if (dw9719->vio) {
++		ret = regulator_enable(dw9719->vio);
++		if (ret)
++			return ret;
++	}
++
+ 	ret = regulator_enable(dw9719->regulator);
+-	if (ret)
++	if (ret) {
++		if (dw9719->vio)
++			regulator_disable(dw9719->vio);
+ 		return ret;
++	}
+ 
+ 	/*
+ 	 * Need 100us to transition from SHUTDOWN to STANDBY.
+@@ -372,6 +387,14 @@
+ 		return dev_err_probe(&client->dev, PTR_ERR(dw9719->regulator),
+ 				     "getting regulator\n");
+ 
++	dw9719->vio = devm_regulator_get_optional(&client->dev, "vio");
++	if (IS_ERR(dw9719->vio)) {
++		if (PTR_ERR(dw9719->vio) != -ENODEV)
++			return dev_err_probe(&client->dev, PTR_ERR(dw9719->vio),
++					     "getting vio regulator\n");
++		dw9719->vio = NULL;
++	}
++
+ 	v4l2_i2c_subdev_init(&dw9719->sd, client, &dw9719_ops);
+ 	dw9719->sd.flags |= V4L2_SUBDEV_FL_HAS_DEVNODE;
+ 	dw9719->sd.internal_ops = &dw9719_internal_ops;

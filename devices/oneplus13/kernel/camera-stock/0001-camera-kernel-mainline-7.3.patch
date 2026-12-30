@@ -1,0 +1,387 @@
+--- a/drivers/cam_cpas/cam_cpas_soc.c
++++ b/drivers/cam_cpas/cam_cpas_soc.c
+@@ -335,7 +335,9 @@
+ 	struct device_node *camnoc_node;
+ 	int rc;
+ 
+-	camnoc_node = of_find_node_by_name(curr_node,
++	/* Mainline probe: a child, as the mnoc lookup (of_find_node_by_name
++	 * puts curr_node, which the caller's loop puts again). */
++	camnoc_node = of_get_child_by_name(curr_node,
+ 			"qcom,axi-port-camnoc");
+ 	if (camnoc_node) {
+ 
+--- a/drivers/camera_main.c
++++ b/drivers/camera_main.c
+@@ -297,11 +297,18 @@
+ 	}
+ }
+ 
++/* Mainline probe: camera GDSCs as regulators (compat/cam_gdsc_regulator.c). */
++extern struct platform_driver cam_gdsc_regulator_driver;
++
+ static int camera_init(void)
+ {
+ 	int rc;
+ 	uint i, j, num_inits;
+ 
++	rc = platform_driver_register(&cam_gdsc_regulator_driver);
++	if (rc)
++		return rc;
++
+ #ifdef OPLUS_FEATURE_CAMERA_COMMON
+ 	common_mem_pools_init();
+ #endif
+@@ -338,6 +345,8 @@
+ 	CAM_DBG(CAM_UTIL, "Camera initcalls done");
+ 
+ end_init:
++	if (rc)
++		platform_driver_unregister(&cam_gdsc_regulator_driver);
+ 	return rc;
+ }
+ 
+@@ -345,6 +354,8 @@
+ {
+ 	__camera_exit(ARRAY_SIZE(submodule_table), 0);
+ 	cam_debugfs_deinit();
++	platform_driver_unregister(&cam_gdsc_regulator_driver);
++	cam_compat_scm_exit();
+ 
+ 	CAM_INFO(CAM_UTIL, "Spectra camera driver exited!");
+ }
+--- a/drivers/cam_icp/cam_icp_subdev.c
++++ b/drivers/cam_icp/cam_icp_subdev.c
+@@ -173,6 +173,12 @@
+ 	}
+ 
+ 	hw_mgr_intf = &node->hw_mgr_intf;
++	/* Mainline probe: the node is visible before its hardware manager is
++	 * set up (udev opens new nodes at once). */
++	if (!hw_mgr_intf->hw_open) {
++		rc = -ENODEV;
++		goto end;
++	}
+ 	rc = hw_mgr_intf->hw_open(hw_mgr_intf->hw_mgr_priv, NULL);
+ 	if (rc < 0) {
+ 		CAM_ERR(CAM_ICP, "FW download failed for device [%s]", sd->name);
+--- a/drivers/cam_req_mgr/cam_req_mgr_workq.c
++++ b/drivers/cam_req_mgr/cam_req_mgr_workq.c
+@@ -10,9 +10,6 @@
+ #include "cam_mem_mgr_api.h"
+ #ifdef OPLUS_FEATURE_CAMERA_COMMON
+ #include <linux/sched/types.h>
+-struct sched_param {
+-	int sched_priority;
+-};
+ #endif
+ 
+ 
+--- a/drivers/cam_sensor_module/cam_cci/cam_cci_soc.c
++++ b/drivers/cam_sensor_module/cam_cci/cam_cci_soc.c
+@@ -306,17 +306,22 @@
+ 
+ 	for (count = 0; count < I2C_MAX_MODES; count++) {
+ 
++		/*
++		 * Mainline probe: the CCI node's own mode children
++		 * (of_find_node_by_name puts the node it starts from: the
++		 * CCI node is freed on a module reload).
++		 */
+ 		if (count == I2C_STANDARD_MODE)
+-			src_node = of_find_node_by_name(of_node,
++			src_node = of_get_child_by_name(of_node,
+ 				"qcom,i2c_standard_mode");
+ 		else if (count == I2C_FAST_MODE)
+-			src_node = of_find_node_by_name(of_node,
++			src_node = of_get_child_by_name(of_node,
+ 				"qcom,i2c_fast_mode");
+ 		else if (count == I2C_FAST_PLUS_MODE)
+-			src_node = of_find_node_by_name(of_node,
++			src_node = of_get_child_by_name(of_node,
+ 				"qcom,i2c_fast_plus_mode");
+ 		else
+-			src_node = of_find_node_by_name(of_node,
++			src_node = of_get_child_by_name(of_node,
+ 				"qcom,i2c_custom_mode");
+ 
+ 		rc = of_property_read_u32(src_node, "hw-thigh", &val);
+--- a/drivers/cam_sensor_module/cam_eeprom/cam_eeprom_dev.c
++++ b/drivers/cam_sensor_module/cam_eeprom/cam_eeprom_dev.c
+@@ -958,11 +958,11 @@
+ 
+ 	return 0;
+ i3c_register_err:
+-	i2c_del_driver(&cam_sensor_i2c_driver);
++	i2c_del_driver(&cam_eeprom_i2c_driver);
+ i2c_register_err:
+ 	spi_unregister_driver(&cam_eeprom_spi_driver);
+ spi_register_err:
+-	platform_driver_unregister(&cam_sensor_platform_driver);
++	platform_driver_unregister(&cam_eeprom_platform_driver);
+ 
+ 	return rc;
+ }
+--- a/drivers/cam_smmu/cam_smmu_api.c
++++ b/drivers/cam_smmu/cam_smmu_api.c
+@@ -2617,13 +2617,17 @@
+ 		return -ENOMEM;
+ 	}
+ 
++	/*
++	 * Mainline probe: only the buffer is mapped, and mainline's page
++	 * tables warn at the first unmapped page of the rest of the region.
++	 */
+ 	size = iommu_unmap(cb_info->domain,
+ 		region_info->iova_start,
+-		region_info->iova_len);
+-	if (size != region_info->iova_len) {
++		buf_info->buf->size);
++	if (size != buf_info->buf->size) {
+ 		CAM_ERR(CAM_SMMU, "Failed: Unmapped = %zu, requested = %zu",
+ 			size,
+-			region_info->iova_len);
++			buf_info->buf->size);
+ 	}
+ 
+ 	cam_compat_dmabuf_unmap_attach(buf_info->attach,
+@@ -2779,7 +2783,7 @@
+ 		iommu_cb_set.cb_info[idx].shared_mapping_size += *len_ptr;
+ 	} else if (region_id == CAM_SMMU_REGION_IO) {
+ 		if (!dis_delayed_unmap)
+-			attach->dma_map_attrs |= DMA_ATTR_DELAYED_UNMAP;
++			cam_compat_dma_attrs |= DMA_ATTR_DELAYED_UNMAP;
+ 		table = cam_compat_dmabuf_map_attach(attach, dma_dir);
+ 		if (IS_ERR_OR_NULL(table)) {
+ 			rc = PTR_ERR(table);
+@@ -2808,7 +2812,7 @@
+ 		(unsigned int)table->sgl->dma_address);
+ 	CAM_DBG(CAM_SMMU,
+ 		"iova=%pK, region_id=%d, paddr=0x%llx, len=%zu, dma_map_attrs=%d",
+-		iova, region_id, *paddr_ptr, *len_ptr, attach->dma_map_attrs);
++		iova, region_id, *paddr_ptr, *len_ptr, cam_compat_dma_attrs);
+ 
+ 	if (iommu_cb_set.debug_cfg.map_profile_enable) {
+ 		CAM_GET_TIMESTAMP(ts2);
+@@ -2973,7 +2977,7 @@
+ 	CAM_DBG(CAM_SMMU,
+ 		"region_id=%d, paddr=0x%llx, len=%d, dma_map_attrs=%d",
+ 		mapping_info->region_id, mapping_info->paddr, mapping_info->len,
+-		mapping_info->attach->dma_map_attrs);
++		cam_compat_dma_attrs);
+ 
+ 	if (iommu_cb_set.debug_cfg.map_profile_enable)
+ 		CAM_GET_TIMESTAMP(ts1);
+@@ -3007,7 +3011,7 @@
+ 			mapping_info->len;
+ 	} else if (mapping_info->region_id == CAM_SMMU_REGION_IO) {
+ 		if (mapping_info->is_internal)
+-			mapping_info->attach->dma_map_attrs |=
++			cam_compat_dma_attrs |=
+ 				DMA_ATTR_SKIP_CPU_SYNC;
+ 
+ 		cam_compat_dmabuf_unmap_attach(mapping_info->attach,
+@@ -3616,12 +3620,12 @@
+ 		goto err_out;
+ 	}
+ 
+-	attach->dma_map_attrs |= DMA_ATTR_SKIP_CPU_SYNC;
++	cam_compat_dma_attrs |= DMA_ATTR_SKIP_CPU_SYNC;
+ 
+ 	if (IS_CSF25(iommu_cb_set.csf_version.arch_ver,
+ 		iommu_cb_set.csf_version.max_ver))
+-		attach->dma_map_attrs =
+-			cam_update_dma_map_attributes(attach->dma_map_attrs);
++		cam_compat_dma_attrs =
++			cam_update_dma_map_attributes(cam_compat_dma_attrs);
+ 	table = cam_compat_dmabuf_map_attach(attach, dma_dir);
+ 	if (IS_ERR_OR_NULL(table)) {
+ 		CAM_ERR(CAM_SMMU, "Error: dma buf map attachment failed");
+@@ -3767,7 +3771,7 @@
+ 	}
+ 
+ 	/* skip cache operations */
+-	mapping_info->attach->dma_map_attrs |= DMA_ATTR_SKIP_CPU_SYNC;
++	cam_compat_dma_attrs |= DMA_ATTR_SKIP_CPU_SYNC;
+ 
+ 	/* iommu buffer clean up */
+ 	cam_compat_dmabuf_unmap_attach(mapping_info->attach,
+@@ -5382,7 +5386,11 @@
+ 	if (iommu_cb_set.is_expanded_memory) {
+ 		CAM_DBG(CAM_SMMU, "[%s] setting max address mask", cb->name[0]);
+ 		/* the largest address is the min(dma_mask, value_from_iommu-dma_addr_pool) */
+-		rc = dma_set_mask_and_coherent(dev, DMA_BIT_MASK(64));
++		/*
++		 * Mainline probe: stock's IO regions end by 2^36, and mainline's
++		 * SMMU aperture is 48 bits: keep the DMA API's IOVAs in them.
++		 */
++		rc = dma_set_mask_and_coherent(dev, DMA_BIT_MASK(36));
+ 		if (rc)
+ 			CAM_ERR(CAM_SMMU, "[%s] Failed in setting max address mask, rc %d",
+ 				cb->name[0], rc);
+--- a/drivers/cam_sync/cam_sync_dma_fence.c
++++ b/drivers/cam_sync/cam_sync_dma_fence.c
+@@ -57,7 +57,7 @@
+ 	CAM_DBG(CAM_DMA_FENCE,
+ 		"Free memory for dma fence context: %llu seqno: %llu",
+ 		fence->context, fence->seqno);
+-	CAM_MEM_FREE(fence->lock);
++	CAM_MEM_FREE(fence->extern_lock);
+ 	CAM_MEM_FREE(fence);
+ }
+ 
+@@ -464,7 +464,7 @@
+ 	int rc;
+ 	bool fence_signaled = false;
+ 
+-	spin_lock_bh(dma_fence->lock);
++	spin_lock_bh(dma_fence_spinlock(dma_fence));
+ 	fence_signaled = dma_fence_is_signaled_locked(dma_fence);
+ 	if (fence_signaled) {
+ 		rc = -EPERM;
+@@ -477,10 +477,11 @@
+ 	if (status)
+ 		dma_fence_set_error(dma_fence, status);
+ 
+-	rc = dma_fence_signal_locked(dma_fence);
++	dma_fence_signal_locked(dma_fence);
++	rc = 0;
+ 
+ end:
+-	spin_unlock_bh(dma_fence->lock);
++	spin_unlock_bh(dma_fence_spinlock(dma_fence));
+ 	return rc;
+ }
+ 
+--- a/drivers/oplus/cam_sensor_module/cam_module_utils/cam_trace_custom.c
++++ b/drivers/oplus/cam_sensor_module/cam_module_utils/cam_trace_custom.c
+@@ -11,9 +11,12 @@
+ pid_t camera_provider_pid;
+ 
+ 
++/* Mainline probe: no tracepoints in this kernel, nothing to export. */
++#ifdef CONFIG_TRACEPOINTS
+ EXPORT_SYMBOL(__traceiter_cam_tracing_mark_write);
+ 
+ EXPORT_SYMBOL(__tracepoint_cam_tracing_mark_write);
++#endif
+ 
+ const char* GetFileName(const char* pFilePath)
+ {
+--- a/Kbuild
++++ b/Kbuild
+@@ -318,6 +318,19 @@
+ 	drivers/cam_vmrm/cam_vmrm_gh_wrapper.o
+ 
+ camera-y += drivers/camera_main.o
++camera-y += compat/cam_compat_heap.o
++camera-y += compat/cam_gdsc_regulator.o
++camera-y += compat/cam_compat_scm.o
++camera-y += compat/cam_compat_flash.o
++# OPLUS's sensor, EEPROM, OIS and actuator additions (camera_modules.bzl).
++camera-$(CONFIG_SPECTRA_OPLUS) += \
++	drivers/oplus/cam_sensor_module/cam_module_utils/cam_kevent_fb_custom.o \
++	drivers/oplus/cam_sensor_module/cam_module_utils/cam_trace_custom.o \
++	drivers/oplus/cam_sensor_module/cam_link/oplus_cam_eeprom.o \
++	drivers/oplus/cam_sensor_module/cam_link/oplus_cam_sensor.o \
++	drivers/oplus/cam_sensor_module/cam_link/oplus_cam_ois.o \
++	drivers/oplus/cam_sensor_module/cam_link/oplus_cam_actuator.o \
++	drivers/oplus/cam_sensor_module/cam_link/oplus_cam_insensor_eeprom.o
+ 
+ obj-m += camera.o
+ BOARD_VENDOR_KERNEL_MODULES += $(KERNEL_MODULES_OUT)/camera.ko
+--- a/drivers/cam_sensor_module/cam_res_mgr/cam_res_mgr.c
++++ b/drivers/cam_sensor_module/cam_res_mgr/cam_res_mgr.c
+@@ -134,6 +134,9 @@
+ 	bool found = false;
+ 	struct cam_flash_res *flash_res;
+ 
++	/* Mainline probe: no LED takes these triggers; the flash LED gets the
++	 * same requests itself (compat/cam_compat_flash.c). */
++	cam_compat_flash_event(trig, brightness);
+ 	if (!cam_res) {
+ 		/*
+ 		 * If this driver not probed, then just trigger
+--- a/drivers/cam_icp/icp_hw/icp_hw_mgr/cam_icp_hw_mgr.h
++++ b/drivers/cam_icp/icp_hw/icp_hw_mgr/cam_icp_hw_mgr.h
+@@ -549,6 +549,8 @@
+  * @num_secure_contexts: Number of the existing secure contexts
+  */
+ struct cam_icp_hw_mgr {
++	/* Mainline probe: shuts the firmware down before system suspend */
++	struct notifier_block pm_nb;
+ 	struct mutex hw_mgr_mutex;
+ 	spinlock_t hw_mgr_lock;
+ 	struct cam_icp_hw_device_info *dev_info;
+--- a/drivers/cam_icp/icp_hw/icp_hw_mgr/cam_icp_hw_mgr.c
++++ b/drivers/cam_icp/icp_hw/icp_hw_mgr/cam_icp_hw_mgr.c
+@@ -27,6 +27,7 @@
+ #include "cam_hw.h"
+ #include "cam_hw_mgr_intf.h"
+ #include "cam_icp_hw_mgr_intf.h"
++#include <linux/suspend.h>
+ #include "cam_icp_hw_mgr.h"
+ #include "cam_bps_hw_intf.h"
+ #include "cam_ipe_hw_intf.h"
+@@ -69,6 +70,7 @@
+ 	uint32_t msg_type, bool need_ack);
+ 
+ static struct cam_icp_hw_mgr *g_icp_hw_mgr[CAM_ICP_SUBDEV_MAX];
++static int cam_icp_mgr_pm_notify(struct notifier_block *nb, unsigned long action, void *data);
+ 
+ uint32_t icp_cpas_mask[CAM_ICP_SUBDEV_MAX] = {CPAS_ICP_BIT, CPAS_ICP1_BIT};
+ 
+@@ -10058,6 +10060,8 @@
+ 
+ 	g_icp_hw_mgr[device_idx] = hw_mgr;
+ 	atomic_set(&hw_mgr->abort_in_process, 0);
++	hw_mgr->pm_nb.notifier_call = cam_icp_mgr_pm_notify;
++	register_pm_notifier(&hw_mgr->pm_nb);
+ 
+ 	CAM_DBG(CAM_ICP, "Done hw mgr[%u] init: icp name:%s",
+ 		device_idx, hw_mgr->hw_mgr_name);
+@@ -10089,6 +10093,36 @@
+ 	return rc;
+ }
+ 
++/*
++ * Mainline probe: a system suspend powers the camera down underneath the
++ * ICP firmware, which only expects its own power collapse. After a suspend,
++ * the next session's IPE wrote through a garbage address and the ICP's SMMU
++ * context faulted until the SoC reset. With no context open, shut the
++ * firmware down before suspend, as userspace's close does; the next
++ * acquire boots it again (cam_icp_mgr_icp_resume()).
++ */
++static int cam_icp_mgr_pm_notify(struct notifier_block *nb, unsigned long action, void *data)
++{
++	struct cam_icp_hw_mgr *hw_mgr = container_of(nb, struct cam_icp_hw_mgr, pm_nb);
++	struct cam_icp_mgr_hw_args close_args = {0};
++	int rc;
++
++	if (action != PM_SUSPEND_PREPARE)
++		return NOTIFY_DONE;
++
++	mutex_lock(&hw_mgr->hw_mgr_mutex);
++	if (hw_mgr->icp_booted && !hw_mgr->ctxt_cnt) {
++		close_args.hfi_setup = hw_mgr->hfi_init_done;
++		close_args.use_proxy_boot_up = CAM_IS_SECONDARY_VM();
++		close_args.icp_pc = hw_mgr->icp_pc_flag;
++		rc = cam_icp_mgr_hw_close(hw_mgr, &close_args);
++		CAM_INFO(CAM_ICP, "[%s] firmware shut down for suspend: %d",
++			hw_mgr->hw_mgr_name, rc);
++	}
++	mutex_unlock(&hw_mgr->hw_mgr_mutex);
++	return NOTIFY_DONE;
++}
++
+ void cam_icp_hw_mgr_deinit(int device_idx)
+ {
+ 	struct cam_icp_hw_mgr *hw_mgr = NULL;
+@@ -10102,6 +10136,7 @@
+ 	}
+ 
+ 	CAM_DBG(CAM_ICP, "hw mgr deinit: %u icp name: %s", device_idx, hw_mgr->hw_mgr_name);
++	unregister_pm_notifier(&hw_mgr->pm_nb);
+ 
+ 	hw_mgr->dentry = NULL;
+ 

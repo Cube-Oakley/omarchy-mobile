@@ -124,6 +124,19 @@ PanelWindow {
         else if (!vpn.saved) shade.settingsRequested("network");
         else vpnAction(["on", vpn.name]);
     }
+    // Caffeine (omarchy-mobile-sleep caffeine): the phone stays up with the
+    // screen dark, for agents and downloads, until it is turned off.
+    property bool caffeine: false
+    function caffeineAction(action) {
+        if (caffeineProcess.running) return;
+        caffeineProcess.command = [Quickshell.env("HOME") + "/.local/bin/omarchy-mobile-sleep", "caffeine", action];
+        caffeineProcess.running = true;
+    }
+    Process {
+        id: caffeineProcess
+        stdout: StdioCollector {}
+        onExited: { try { shade.caffeine = JSON.parse(stdout.text).caffeine === true; } catch (e) {} }
+    }
     // The Wi-Fi hotspot (omarchy-mobile-hotspot): its state, and on or off.
     property var hotspot: ({})
     property bool hotspotBusy: false
@@ -136,7 +149,7 @@ PanelWindow {
     }
     // Known before the first pull: the Hotspot and VPN tiles appear only once
     // their state is, and appearing mid-pull moved every tile after them.
-    Component.onCompleted: { hotspotAction("status"); vpnAction(["status"]); }
+    Component.onCompleted: { hotspotAction("status"); vpnAction(["status"]); caffeineAction("status"); }
     function close() { closeDetail(); motion.animateTo(0); }
     function toggle() { if (opened) close(); else open(); }
     function releaseKeyboard() {
@@ -313,6 +326,15 @@ PanelWindow {
             } catch (e) { shade.weatherMessage = "Weather unavailable"; }
         }
     }
+    // keyboard-bridge's ReplyService cancels it in Android (the watcher's
+    // FIFO, as a reply: package and base64 title on one line).
+    function androidDismissed(packageName, title) {
+        const fifo = Quickshell.env("XDG_RUNTIME_DIR") + "/omarchy-mobile/android-power";
+        Quickshell.execDetached(["sh", "-c",
+            "[ -p \"$1\" ] && line=\"dismiss $2 $(printf %s \"$3\" | base64 -w0)\" && " +
+            "timeout 2 sh -c 'printf \"%s\\n\" \"$2\" > \"$1\"' dismiss \"$1\" \"$line\"",
+            "android-dismiss", fifo, packageName, title]);
+    }
     NotificationServer {
         id: notifications
         keepOnReload: true
@@ -323,6 +345,18 @@ PanelWindow {
         inlineReplySupported: true
         onNotification: notification => {
             notification.tracked = true;
+            // An Android app's card dismissed here goes from Android too:
+            // Android kept it, and Waydroid's bridge showed it again the next
+            // time Android started (October 20). Only the user's dismissal;
+            // a card the app withdrew is gone there already.
+            const entry = String(notification.desktopEntry || "");
+            if (entry.startsWith("waydroid.")) {
+                const title = notification.summary || "";
+                notification.closed.connect(reason => {
+                    if (reason === NotificationCloseReason.Dismissed && title.trim() !== "")
+                        shade.androidDismissed(entry.replace(/^waydroid\./, ""), title);
+                });
+            }
             shade.arrivedAt[notification.id] = Date.now();
             // Bound session history; old cards are explicitly dismissed.
             const all = trackedNotifications.values;
@@ -410,13 +444,11 @@ PanelWindow {
                     active: torch.on === true
                     onClicked: MobileStatus.control(["torch", "toggle"])
                 }
-                // The keyboard for an app that does not ask for one (a
-                // terminal). A tap on the bottom edge did this until taps
-                // there went to the app, as on Android (October 7).
                 QuickToggle {
                     Layout.fillWidth: true; Layout.preferredWidth: 1
-                    symbol: "󰌌"; label: "Keyboard"
-                    onClicked: { shade.close(); shade.keyboardRequested("show"); }
+                    symbol: shade.caffeine ? "\u{F0176}" : "\u{F06CA}"; label: "Caffeine"
+                    active: shade.caffeine
+                    onClicked: { shade.caffeine = !shade.caffeine; shade.caffeineAction(shade.caffeine ? "on" : "off"); }
                 }
             }
             RowLayout {
@@ -510,8 +542,10 @@ PanelWindow {
                 }
                 Text { font.family: MobileTheme.fontFamily; text: "󰃠"; color: MobileTheme.secondary; font.pixelSize: 20 }
             }
+            // Wi-Fi, battery, time and weather in one row of small tiles
+            // (the 2x2 cards pushed the notifications off the screen).
             GridLayout {
-                Layout.fillWidth: true; columns: 2; columnSpacing: 12; rowSpacing: 12
+                Layout.fillWidth: true; columns: 4; columnSpacing: 8; rowSpacing: 8
                 ShadeTile {
                     Layout.fillWidth: true; Layout.preferredWidth: 1
                     symbol: "⌁"; title: !shade.screenshotPrivacy && shade.wifi.connected ? shade.wifi.ssid || shade.wifi.connection : "Wi-Fi"
@@ -521,7 +555,12 @@ PanelWindow {
                 ShadeTile {
                     Layout.fillWidth: true; Layout.preferredWidth: 1
                     symbol: shade.battery.charging ? "ϟ" : "▯"; title: shade.amount(shade.battery.capacity, "%")
-                    subtitle: shade.amount(shade.battery.charge_mah, "mAh") + " · " + shade.amount(shade.battery.current_ma, "mA")
+                    // Only what the gauge reports (the OnePlus 13's gives no mAh,
+                    // which showed as "— · 16 mA"); the current signed, + into
+                    // the battery.
+                    subtitle: [shade.battery.charge_mah != null ? shade.amount(shade.battery.charge_mah, "mAh") : "",
+                               shade.battery.current_ma != null ? (shade.battery.current_ma > 0 ? "+" : "") + shade.amount(shade.battery.current_ma, "mA") : ""]
+                        .filter(part => part).join(" · ")
                     onClicked: shade.showDetail("battery")
                 }
                 ShadeTile {
@@ -743,22 +782,24 @@ PanelWindow {
                     visible: shade.detail === "battery"; Layout.fillWidth: true; spacing: 15
                     Text { font.family: MobileTheme.fontFamily; text: shade.amount(shade.battery.capacity, "%"); color: MobileTheme.accent; font.pixelSize: 48; font.bold: true }
                     DetailRow { Layout.fillWidth: true; label: "Battery status"; value: shade.battery.status || "Unavailable" }
-                    DetailRow { Layout.fillWidth: true; label: "Stored charge"; value: shade.amount(shade.battery.charge_mah, "mAh") }
-                    DetailRow { Layout.fillWidth: true; label: "Reported full"; value: shade.amount(shade.battery.full_mah, "mAh") }
-                    DetailRow { Layout.fillWidth: true; label: "Design capacity"; value: shade.amount(shade.battery.design_mah, "mAh") }
+                    DetailRow { Layout.fillWidth: true; visible: shade.battery.charge_mah != null; label: "Stored charge"; value: shade.amount(shade.battery.charge_mah, "mAh") }
+                    DetailRow { Layout.fillWidth: true; visible: shade.battery.full_mah != null; label: "Reported full"; value: shade.amount(shade.battery.full_mah, "mAh") }
+                    DetailRow { Layout.fillWidth: true; visible: shade.battery.design_mah != null; label: "Design capacity"; value: shade.amount(shade.battery.design_mah, "mAh") }
                     DetailRow { Layout.fillWidth: true; label: "Net current"; value: shade.amount(shade.battery.current_ma, "mA") }
                     DetailRow { Layout.fillWidth: true; label: "Voltage"; value: shade.amount(shade.battery.voltage_v, "V", 3) }
                     DetailRow { Layout.fillWidth: true; label: "Temperature"; value: shade.amount(shade.battery.temperature_c, "°C", 1) }
+                    DetailRow { Layout.fillWidth: true; visible: shade.battery.cycles != null; label: "Charge cycles"; value: String(shade.battery.cycles) }
+                    DetailRow { Layout.fillWidth: true; visible: shade.battery.health_percent != null; label: "Battery health"; value: shade.amount(shade.battery.health_percent, "%") }
                     Repeater {
                         model: shade.battery.chargers || []
                         ColumnLayout {
                             required property var modelData
                             Layout.fillWidth: true; spacing: 15
                             DetailRow { Layout.fillWidth: true; label: "Charger"; value: modelData.status }
-                            DetailRow { Layout.fillWidth: true; label: "USB input limit"; value: shade.amount(modelData.input_limit_ma, "mA") }
+                            DetailRow { Layout.fillWidth: true; label: "Input limit"; value: shade.amount(modelData.input_limit_ma, "mA") }
                         }
                     }
-                    Text { font.family: MobileTheme.fontFamily; Layout.fillWidth: true; text: "Net current is what enters (+) or leaves (−) the battery. The USB input limit is a configured ceiling, not measured charge current. Battery and charger report their states independently."; wrapMode: Text.WordWrap; color: MobileTheme.secondary; font.pixelSize: 12 }
+                    Text { font.family: MobileTheme.fontFamily; Layout.fillWidth: true; text: "Net current is what enters (+) or leaves (−) the battery. The input limit is a configured ceiling, not measured charge current. Battery and charger report their states independently."; wrapMode: Text.WordWrap; color: MobileTheme.secondary; font.pixelSize: 12 }
                 }
                 ColumnLayout {
                     visible: shade.detail === "wifi"; Layout.fillWidth: true; spacing: 12

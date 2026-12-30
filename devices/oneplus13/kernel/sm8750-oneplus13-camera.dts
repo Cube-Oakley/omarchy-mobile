@@ -1,0 +1,399 @@
+// SPDX-License-Identifier: BSD-3-Clause
+/*
+ * Camera bring-up, step one: power the sensors and read their IDs.
+ *
+ * PM8010 ("m") supplies the sensors. Stock's voltages, on this LDO type's
+ * 8 mV grid: stock asks for 1.1 V on L1M/L2M, which is off-grid in mainline
+ * (an off-grid fixed voltage fails the regulator and the whole PMIC group
+ * with it), so they use 1.104 V as the MTP board does.
+ *
+ * Front camera (stock sensor3): Sony IMX615 at 0x10 (stock's 8-bit 0x20) on
+ * QUP i2c9, vio L5M 1.8 V, vdig L1M, vana L3M 2.8-2.9 V, MCLK4 19.2 MHz from
+ * the BIST MCLK controller on GPIO 93 (always-on camera MCLK pin), reset on
+ * TLMM 7, and camcc's TITAN_TOP GDSC as stock lists it.
+ *
+ * Rear cameras on the camera's own I2C (CCI, two controllers, two masters
+ * each; stock's addresses and interrupts): ultrawide Samsung S5KJN5 at 0x2d
+ * on CCI0 master 0 (ID 0x38e5 at 0x0000 after 0xfcfc = 0x4000), main Sony
+ * LYT-808 on CCI0 master 1 and 3x tele Sony LYT-600 on CCI1 master 0, both
+ * at 0x1a with IDs 0x9186 and 0x8202 at 0x0016 (stock's sensor module
+ * records; the factory-test table's 0x8202/0x8206 are not what they read).
+ *
+ * The camera clock controllers (camcc, cambistmclkcc) are two of the three
+ * consumers rpmhpd waits on before it drops the boot-time rail votes; the
+ * third is videocc, which must stay unloaded until every running consumer
+ * votes its rail level (UFS, USB and PCIe do not yet).
+ */
+#include <dt-bindings/clock/qcom,sm8750-cambistmclkcc.h>
+#include <dt-bindings/clock/qcom,sm8750-camcc.h>
+#include "sm8750-oneplus13-slider.dts"
+
+&apps_rsc {
+	regulators-6 {
+		compatible = "qcom,pm8010-rpmh-regulators";
+		qcom,pmic-id = "m";
+
+		vdd-l1-l2-supply = <&vreg_s7i_1p2>;
+		vdd-l3-l4-supply = <&vreg_bob2>;
+		vdd-l5-supply = <&vreg_s3g_1p8>;
+		vdd-l6-supply = <&vreg_bob1>;
+		vdd-l7-supply = <&vreg_bob1>;
+
+		vreg_l1m_1p1: ldo1 {
+			regulator-name = "vreg_l1m_1p1";
+			regulator-min-microvolt = <1104000>;
+			regulator-max-microvolt = <1104000>;
+			regulator-initial-mode = <RPMH_REGULATOR_MODE_HPM>;
+		};
+
+		vreg_l2m_1p1: ldo2 {
+			regulator-name = "vreg_l2m_1p1";
+			regulator-min-microvolt = <1104000>;
+			regulator-max-microvolt = <1104000>;
+			regulator-initial-mode = <RPMH_REGULATOR_MODE_HPM>;
+		};
+
+		vreg_l3m_2p8: ldo3 {
+			regulator-name = "vreg_l3m_2p8";
+			regulator-min-microvolt = <2800000>;
+			regulator-max-microvolt = <2904000>;
+			regulator-initial-mode = <RPMH_REGULATOR_MODE_HPM>;
+		};
+
+		vreg_l4m_2p2: ldo4 {
+			regulator-name = "vreg_l4m_2p2";
+			regulator-min-microvolt = <2200000>;
+			regulator-max-microvolt = <2200000>;
+			regulator-initial-mode = <RPMH_REGULATOR_MODE_HPM>;
+		};
+
+		vreg_l5m_1p8: ldo5 {
+			regulator-name = "vreg_l5m_1p8";
+			regulator-min-microvolt = <1800000>;
+			regulator-max-microvolt = <1800000>;
+			regulator-initial-mode = <RPMH_REGULATOR_MODE_HPM>;
+		};
+
+		vreg_l6m_1p8: ldo6 {
+			regulator-name = "vreg_l6m_1p8";
+			regulator-min-microvolt = <1800000>;
+			regulator-max-microvolt = <1800000>;
+			regulator-initial-mode = <RPMH_REGULATOR_MODE_HPM>;
+		};
+
+		vreg_l7m_2p8: ldo7 {
+			regulator-name = "vreg_l7m_2p8";
+			regulator-min-microvolt = <2800000>;
+			regulator-max-microvolt = <3000000>;
+			regulator-initial-mode = <RPMH_REGULATOR_MODE_HPM>;
+		};
+	};
+};
+
+/ {
+	/* Main camera analog rail: stock's camera_vana_wide_ldo, a fixed 2.8 V
+	 * switched by PM8550VE (SID 8) GPIO 7. */
+	vreg_cam_main_vana: regulator-cam-main-vana {
+		compatible = "regulator-fixed";
+		regulator-name = "cam_main_vana_2p8";
+		regulator-min-microvolt = <2800000>;
+		regulator-max-microvolt = <2800000>;
+		gpio = <&pm8550ve_gpios 7 GPIO_ACTIVE_HIGH>;
+		enable-active-high;
+		startup-delay-us = <135>;
+	};
+};
+
+&apps_rsc {
+	regulators-0 {
+		vreg_l14b_2p8: ldo14 {
+			regulator-name = "vreg_l14b_2p8";
+			regulator-min-microvolt = <2800000>;
+			regulator-max-microvolt = <2800000>;
+			regulator-initial-mode = <RPMH_REGULATOR_MODE_HPM>;
+		};
+
+		vreg_l16b_3p0: ldo16 {
+			regulator-name = "vreg_l16b_3p0";
+			regulator-min-microvolt = <3000000>;
+			regulator-max-microvolt = <3200000>;
+			regulator-initial-mode = <RPMH_REGULATOR_MODE_HPM>;
+		};
+	};
+
+	regulators-4 {
+		vreg_l1i_1p0: ldo1 {
+			regulator-name = "vreg_l1i_1p0";
+			regulator-min-microvolt = <1000000>;
+			regulator-max-microvolt = <1000000>;
+			regulator-initial-mode = <RPMH_REGULATOR_MODE_HPM>;
+		};
+	};
+};
+
+&soc {
+	cci0: cci@ac7b000 {
+		compatible = "qcom,sm8750-cci", "qcom,msm8996-cci";
+		reg = <0 0x0ac7b000 0 0x1000>;
+		interrupts = <GIC_SPI 426 IRQ_TYPE_EDGE_RISING>;
+		power-domains = <&camcc CAM_CC_TITAN_TOP_GDSC>;
+		clocks = <&camcc CAM_CC_CAM_TOP_AHB_CLK>,
+			 <&camcc CAM_CC_CCI_0_CLK>;
+		clock-names = "ahb", "cci";
+		assigned-clocks = <&camcc CAM_CC_CCI_0_CLK>;
+		assigned-clock-rates = <37500000>;
+		pinctrl-0 = <&cci0_default>;
+		pinctrl-names = "default";
+		#address-cells = <1>;
+		#size-cells = <0>;
+
+		cci0_i2c0: i2c-bus@0 {
+			reg = <0>;
+			clock-frequency = <1000000>;
+			#address-cells = <1>;
+			#size-cells = <0>;
+
+			camera@2d {
+				compatible = "omarchy,cph2655-camera-probe";
+				reg = <0x2d>;
+				label = "ultrawide";
+				vio-supply = <&vreg_l5m_1p8>;
+				vana-supply = <&vreg_l4m_2p2>;
+				vdig-supply = <&vreg_l1i_1p0>;
+				vaf-supply = <&vreg_l7m_2p8>;
+				/* The MCLKs need camcc's TITAN_TOP GDSC on (stock's cam_clk
+				 * supply); CCI holds it only while it is active. */
+				power-domains = <&camcc CAM_CC_TITAN_TOP_GDSC>;
+				clocks = <&cambistmclkcc CAM_BIST_MCLK_CC_MCLK0_CLK>;
+				assigned-clocks = <&cambistmclkcc CAM_BIST_MCLK_CC_MCLK0_CLK>;
+				assigned-clock-rates = <19200000>;
+				reset-gpios = <&tlmm 178 GPIO_ACTIVE_LOW>;
+				pinctrl-0 = <&cam_uw_default>;
+				pinctrl-names = "default";
+				/* Samsung S5KJN5 */
+				omarchy,id-page = <0xfcfc 0x4000>;
+				omarchy,id-reg = <0x0000>;
+				omarchy,id = <0x38e5>;
+			};
+		};
+
+		cci0_i2c1: i2c-bus@1 {
+			reg = <1>;
+			clock-frequency = <1000000>;
+			#address-cells = <1>;
+			#size-cells = <0>;
+
+			camera@1a {
+				compatible = "omarchy,cph2655-camera-probe";
+				reg = <0x1a>;
+				label = "main";
+				vio-supply = <&vreg_l5m_1p8>;
+				vana-supply = <&vreg_cam_main_vana>;
+				vdig-supply = <&vreg_l2m_1p1>;
+				vaf-supply = <&vreg_l7m_2p8>;
+				vcustom1-supply = <&vreg_l6m_1p8>;
+				vcustom2-supply = <&vreg_l14b_2p8>;
+				power-domains = <&camcc CAM_CC_TITAN_TOP_GDSC>;
+				clocks = <&cambistmclkcc CAM_BIST_MCLK_CC_MCLK1_CLK>;
+				assigned-clocks = <&cambistmclkcc CAM_BIST_MCLK_CC_MCLK1_CLK>;
+				assigned-clock-rates = <19200000>;
+				reset-gpios = <&pm8550ve_gpios 5 GPIO_ACTIVE_LOW>;
+				pinctrl-0 = <&cam_main_default>, <&cam_main_reset>;
+				pinctrl-names = "default";
+				/* Sony LYT-808 */
+				omarchy,id-reg = <0x0016>;
+				omarchy,id = <0x9186>;
+			};
+		};
+	};
+
+	cci1: cci@ac7c000 {
+		compatible = "qcom,sm8750-cci", "qcom,msm8996-cci";
+		reg = <0 0x0ac7c000 0 0x1000>;
+		interrupts = <GIC_SPI 427 IRQ_TYPE_EDGE_RISING>;
+		power-domains = <&camcc CAM_CC_TITAN_TOP_GDSC>;
+		clocks = <&camcc CAM_CC_CAM_TOP_AHB_CLK>,
+			 <&camcc CAM_CC_CCI_1_CLK>;
+		clock-names = "ahb", "cci";
+		assigned-clocks = <&camcc CAM_CC_CCI_1_CLK>;
+		assigned-clock-rates = <37500000>;
+		pinctrl-0 = <&cci1_default>;
+		pinctrl-names = "default";
+		#address-cells = <1>;
+		#size-cells = <0>;
+
+		cci1_i2c0: i2c-bus@0 {
+			reg = <0>;
+			clock-frequency = <1000000>;
+			#address-cells = <1>;
+			#size-cells = <0>;
+
+			camera@1a {
+				compatible = "omarchy,cph2655-camera-probe";
+				reg = <0x1a>;
+				label = "tele";
+				vio-supply = <&vreg_l5m_1p8>;
+				vana-supply = <&vreg_l3m_2p8>;
+				vdig-supply = <&vreg_l1m_1p1>;
+				vaf-supply = <&vreg_l16b_3p0>;
+				power-domains = <&camcc CAM_CC_TITAN_TOP_GDSC>;
+				clocks = <&cambistmclkcc CAM_BIST_MCLK_CC_MCLK3_CLK>;
+				assigned-clocks = <&cambistmclkcc CAM_BIST_MCLK_CC_MCLK3_CLK>;
+				assigned-clock-rates = <19200000>;
+				reset-gpios = <&pm8550ve_g_gpios 5 GPIO_ACTIVE_LOW>;
+				pinctrl-0 = <&cam_tele_default>, <&cam_tele_reset>;
+				pinctrl-names = "default";
+				/* Sony LYT-600 */
+				omarchy,id-reg = <0x0016>;
+				omarchy,id = <0x8202>;
+			};
+		};
+
+		cci1_i2c1: i2c-bus@1 {
+			status = "disabled";
+			reg = <1>;
+			clock-frequency = <1000000>;
+			#address-cells = <1>;
+			#size-cells = <0>;
+		};
+	};
+};
+
+/* The PMIC reset lines at the sensors' 1.8 V I/O level (VIN1), as stock
+ * sets them; the default VIN0 left them at the wrong level. */
+&pm8550ve_gpios {
+	cam_main_reset: cam-main-reset-state {
+		pins = "gpio5";
+		function = "normal";
+		power-source = <1>;
+		output-low;
+		bias-disable;
+	};
+};
+
+&pm8550ve_g_gpios {
+	cam_tele_reset: cam-tele-reset-state {
+		pins = "gpio5";
+		function = "normal";
+		power-source = <1>;
+		output-low;
+		bias-disable;
+	};
+};
+
+&tlmm {
+	cci0_default: cci0-default-state {
+		sda-pins {
+			pins = "gpio113", "gpio115";
+			function = "cci_i2c_sda";
+			drive-strength = <2>;
+			bias-pull-up;
+		};
+
+		scl-pins {
+			pins = "gpio114", "gpio116";
+			function = "cci_i2c_scl";
+			drive-strength = <2>;
+			bias-pull-up;
+		};
+	};
+
+	cci1_default: cci1-default-state {
+		/* Only master 0 is wired to the tele camera. Master 1 is unused;
+		 * its alternate SCL pin (GPIO164) resets the bottom speaker amp.
+		 * Claiming it here prevents the amp and the whole sound card probing.
+		 */
+		sda-pins {
+			pins = "gpio117";
+			function = "cci_i2c_sda";
+			drive-strength = <2>;
+			bias-pull-up;
+		};
+
+		scl-pins {
+			pins = "gpio118";
+			function = "cci_i2c_scl";
+			drive-strength = <2>;
+			bias-pull-up;
+		};
+	};
+
+	cam_uw_default: cam-uw-default-state {
+		mclk-pins {
+			pins = "gpio89";
+			function = "cam_mclk";
+			drive-strength = <2>;
+			bias-disable;
+		};
+
+		reset-pins {
+			pins = "gpio178";
+			function = "gpio";
+			drive-strength = <2>;
+			bias-disable;
+		};
+	};
+
+	cam_main_default: cam-main-default-state {
+		pins = "gpio90";
+		function = "cam_mclk";
+		drive-strength = <2>;
+		bias-disable;
+	};
+
+	cam_tele_default: cam-tele-default-state {
+		pins = "gpio92";
+		function = "cam_mclk";
+		drive-strength = <2>;
+		bias-disable;
+	};
+
+	cam_front_default: cam-front-default-state {
+		mclk-pins {
+			pins = "gpio93";
+			function = "cam_aon_mclk4";
+			drive-strength = <2>;
+			bias-disable;
+		};
+
+		reset-pins {
+			pins = "gpio7";
+			function = "gpio";
+			drive-strength = <2>;
+			bias-disable;
+		};
+	};
+};
+
+/* QUP2's I2C serial engines run their firmware in GPI mode only: i2c9
+ * needs the QUP2 GPI DMA controller. */
+&gpi_dma2 {
+	status = "okay";
+};
+
+&i2c9 {
+	clock-frequency = <400000>;
+	status = "okay";
+
+	camera@10 {
+		compatible = "omarchy,cph2655-camera-probe";
+		reg = <0x10>;
+		label = "front";
+
+		vio-supply = <&vreg_l5m_1p8>;
+		vdig-supply = <&vreg_l1m_1p1>;
+		vana-supply = <&vreg_l3m_2p8>;
+		clocks = <&cambistmclkcc CAM_BIST_MCLK_CC_MCLK4_CLK>;
+		assigned-clocks = <&cambistmclkcc CAM_BIST_MCLK_CC_MCLK4_CLK>;
+		assigned-clock-rates = <19200000>;
+		power-domains = <&camcc CAM_CC_TITAN_TOP_GDSC>;
+		reset-gpios = <&tlmm 7 GPIO_ACTIVE_LOW>;
+
+		pinctrl-0 = <&cam_front_default>;
+		pinctrl-names = "default";
+
+		/* Sony IMX615: chip ID 0x0615 at 0x0016 */
+		omarchy,id-reg = <0x0016>;
+		omarchy,id = <0x0615>;
+	};
+};

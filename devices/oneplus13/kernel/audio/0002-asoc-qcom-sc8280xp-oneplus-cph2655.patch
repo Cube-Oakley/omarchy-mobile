@@ -1,6 +1,6 @@
 diff -ruN a/sound/soc/qcom/sc8280xp.c b/sound/soc/qcom/sc8280xp.c
---- a/sound/soc/qcom/sc8280xp.c	2026-10-12 14:26:51.690282222 -0700
-+++ b/sound/soc/qcom/sc8280xp.c	2026-10-12 14:26:51.692265126 -0700
+--- a/sound/soc/qcom/sc8280xp.c
++++ b/sound/soc/qcom/sc8280xp.c
 @@ -71,6 +71,8 @@
  	bool mi2s_mclk_enable;
  	bool mi2s_bclk_enable;

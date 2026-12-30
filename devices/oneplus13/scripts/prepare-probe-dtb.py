@@ -23,7 +23,16 @@ def main():
     parser.add_argument("--output", type=Path, required=True)
     parser.add_argument("--gpu", action="store_true", help="Retain and verify the stock GPU ZAP reservation")
     parser.add_argument("--adsp", action="store_true", help="Retain and verify this firmware's ADSP and ADSP DT reservations")
+    parser.add_argument("--cdsp", action="store_true",
+                        help="Retain and verify CDSP, its DT and global-sync reservations; does not enable CDSP")
     parser.add_argument("--fastrpc", action="store_true", help="Keep the stock-matched 12 MiB dynamic ADSP RPC DMA pool")
+    parser.add_argument("--mpss", action="store_true",
+                        help="Retain and verify the modem's stock reservations and the board's rmtfs region")
+    parser.add_argument("--video", action="store_true",
+                        help="Retain and verify the video codec's (Iris) stock firmware reservation")
+    parser.add_argument("--camera", action="store_true",
+                        help="Retain stock's camera and EVA firmware reservations and IPCLite's "
+                             "shared memory (stock's camera stack, kernel/camera-stock)")
     args = parser.parse_args()
     if args.fastrpc and not args.adsp:
         parser.error("FastRPC requires the verified ADSP profile")
@@ -48,6 +57,33 @@ def main():
     if args.adsp:
         retained[0x9ED80000] = (0x80000, "q6-adsp-dtb@9ed80000")
         retained[0x9EE00000] = (0x5080000, "adspslpi@9ee00000")
+    if args.cdsp:
+        retained[0x9D200000] = (0x1900000, "cdsp@9d200000")
+        retained[0x9EB00000] = (0x80000, "q6-cdsp-dtb@9eb00000")
+        retained[0x82600000] = (0x100000, "global-sync@82600000")
+    if args.video:
+        retained[0x9C300000] = (0x800000, "video@9c300000")
+    if args.camera:
+        retained[0x9B300000] = (0x800000, "camera@9b300000")
+        retained[0x9BB00000] = (0x800000, "camera-2@9bb00000")
+        retained[0x9CB00000] = (0x700000, "cvp@9cb00000")	# EVA, which stock's camera pipelines use
+        retained[0x82600000] = (0x100000, "global-sync@82600000")	# IPCLite: synx for EVA and the ICP
+    if args.mpss:
+        retained[0x84A00000] = (0x4900000, "dsm-partition-1@84a00000")
+        retained[0x89300000] = (0xA80000, "dsm-partition-2@89300000")
+        retained[0x8BA00000] = (0xF600000, "mpss@8ba00000")
+        retained[0x9B000000] = (0x80000, "q6-mpss-dtb@9b000000")
+        retained[0x9B080000] = (0x10000, "ipa-fw@9b080000")
+    # The board's own regions, absent from the stock tree: Android allocates
+    # its remote-storage buffer dynamically. They must not touch stock carveouts.
+    own = {}
+    if args.mpss:
+        own[0xD7C00000] = (0x400000, "rmtfs@d7c00000")
+        own[0xBFE000000] = (0x200000, "ramoops@bfe000000")
+    for address, (size, node) in own.items():
+        cells = [int(x, 16) for x in get(out, "/reserved-memory/" + node, "reg")]
+        if cells != [address >> 32, address & 0xFFFFFFFF, size >> 32, size & 0xFFFFFFFF]:
+            raise RuntimeError("Compiled board region changed: " + node)
     for address, (size, node) in retained.items():
         cells = [int(x, 16) for x in get(out, "/reserved-memory/" + node, "reg")]
         if cells != [0, address, 0, size]:
@@ -71,17 +107,27 @@ def main():
         node = "/soc@0/remoteproc@6800000/glink-edge/fastrpc"
         if get(out, node, "memory-region") != get(out, "/reserved-memory/adsp-rpc-remote-heap", "phandle"):
             raise RuntimeError("FastRPC DMA pool reference mismatch")
-        if get(out, node) != ["compute-cb@5"]:
-            raise RuntimeError("Sensor-only FastRPC requires only the stock SID 5 bank")
+        banks = set(get(out, node))
         smmu = get(out, "/soc@0/iommu@15000000", "phandle")
-        if get(out, node + "/compute-cb@5", "iommus") != smmu + ["1005", "80"] + smmu + ["1045", "20"]:
-            raise RuntimeError("Sensor FastRPC IOMMU streams differ from stock")
+        if banks == {"compute-cb@5"}:  # Historical single-bank sensor profile.
+            expected = {5: None}
+        elif banks == {"compute-cb@3", "compute-cb@4", "compute-cb@5"}:
+            get(out, node, "qcom,static-pd-contexts")
+            expected = {3: 1, 4: 3, 5: 2}
+        else:
+            raise RuntimeError("Unexpected FastRPC context-bank set")
+        for sid, pd_type in expected.items():
+            bank = node + f"/compute-cb@{sid}"
+            if get(out, bank, "iommus") != smmu + [f"{0x1000 + sid:x}", "80"] + smmu + [f"{0x1040 + sid:x}", "20"]:
+                raise RuntimeError("FastRPC IOMMU streams differ from stock")
+            if pd_type is not None and get(out, bank, "pd-type") != [str(pd_type)]:
+                raise RuntimeError("FastRPC process type differs from stock")
         if get(out, node, "qcom,vmids") != ["16", "25"]:
             raise RuntimeError("Sensor FastRPC memory owners differ from stock")
     # Consumers are enabled only with their checked stock reservations,
     # preserving the phandles used by their loaders.
     for node in get(out, "/reserved-memory"):
-        if node not in dynamic + [value[1] for value in retained.values()]:
+        if node not in dynamic + [value[1] for value in retained.values()] + [value[1] for value in own.values()]:
             subprocess.run(["fdtput", "-r", str(out), "/reserved-memory/" + node], check=True)
     regions = []
     found = set()
@@ -107,9 +153,9 @@ def main():
     if found != retained.keys():
         raise RuntimeError("Stock consumer reservation missing")
     for begin, end in regions:
-        for address, (size, _) in retained.items():
+        for address, (size, _) in list(retained.items()) + list(own.items()):
             if begin < address + size and end > address:
-                raise RuntimeError("Stock reservation overlaps a retained consumer")
+                raise RuntimeError("Stock reservation overlaps a retained or board region")
     if args.gpu:
         phandle = get(out, "/reserved-memory/gpu-micro-code@9b09a000", "phandle")
         if get(out, "/soc@0/gpu@3d00000/zap-shader", "memory-region") != phandle:
@@ -119,6 +165,28 @@ def main():
                         get(out, "/reserved-memory/q6-adsp-dtb@9ed80000", "phandle"))
         if get(out, "/soc@0/remoteproc@6800000", "memory-region") != adsp_regions:
             raise RuntimeError("ADSP reservation reference mismatch")
+    if args.cdsp:
+        cdsp_regions = []
+        for node in ("cdsp@9d200000", "q6-cdsp-dtb@9eb00000", "global-sync@82600000"):
+            get(out, "/reserved-memory/" + node, "no-map")
+            cdsp_regions += get(out, "/reserved-memory/" + node, "phandle")
+        if get(out, "/soc@0/remoteproc@32300000", "memory-region") != cdsp_regions:
+            raise RuntimeError("CDSP reservation reference mismatch")
+    if args.video:
+        if get(out, "/soc@0/video-codec@aa00000", "memory-region") != get(out, "/reserved-memory/video@9c300000", "phandle"):
+            raise RuntimeError("Video codec reservation reference mismatch")
+    if args.mpss:
+        mpss_regions = []
+        for node in ("mpss@8ba00000", "q6-mpss-dtb@9b000000",
+                     "dsm-partition-1@84a00000", "dsm-partition-2@89300000"):
+            mpss_regions += get(out, "/reserved-memory/" + node, "phandle")
+        if get(out, "/soc@0/remoteproc@4080000", "memory-region") != mpss_regions:
+            raise RuntimeError("Modem reservation reference mismatch")
+        if get(out, "/soc@0/ipa@3f40000", "memory-region") != get(out, "/reserved-memory/ipa-fw@9b080000", "phandle"):
+            raise RuntimeError("IPA firmware reservation reference mismatch")
+        if subprocess.check_output(["fdtget", "-t", "s", str(out), "/reserved-memory/rmtfs@d7c00000",
+                                    "compatible"], text=True).strip() != "qcom,rmtfs-mem":
+            raise RuntimeError("rmtfs region must be qcom,rmtfs-mem")
     merged = []
     for begin, end in sorted(regions):
         if merged and begin <= merged[-1][1]:

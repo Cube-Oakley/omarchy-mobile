@@ -1,0 +1,24 @@
+# SPDX-License-Identifier: CC0-1.0
+# Sony LYT-600 (OnePlus 13 3x telephoto) for libcamera's software ISP.
+# The colour matrix is the identity until a calibration; having one applies
+# the saturation default and gives Omarchy Camera's multi-frame stills the
+# matrix in the frame metadata. Contrast autofocus drives the AK7316 lens
+# (ak7375 driver, linked through the sensor's lens-focus).
+%YAML 1.1
+---
+version: 1
+algorithms:
+  - BlackLevel:
+      blackLevel: 4096
+  - Awb:
+  - Ccm:
+      ccms:
+        - ct: 5000
+          ccm: [ 1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0 ]
+  # Defaults for apps that do not set these controls (OnePlus patch 0014).
+  - Adjust:
+      contrast: 1.2
+      saturation: 1.1
+  - Agc:
+  - Af:
+...

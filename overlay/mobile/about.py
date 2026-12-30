@@ -1,12 +1,22 @@
 #!/usr/bin/env python3
-"""Portable device identity for Settings → About. No serials, USB addresses or IMEI."""
+"""Portable device identity for Settings → About.
+
+The page also shows the phone's IMEIs and serial number: from
+$XDG_CONFIG_HOME/omarchy-mobile/identity.json ({"imei": [...], "serial": ...},
+written on the phone from its box label, never kept in this repository) or
+the modem's own IMEI when it reports one. The copyable report leaves them
+out, with serials and USB addresses.
+"""
 import json
 import os
 from pathlib import Path
 import re
+import subprocess
 import sys
 
 STATE = Path(os.environ.get('XDG_STATE_HOME', str(Path.home() / '.local/state'))) / 'omarchy-mobile'
+IDENTITY = (Path(os.environ.get('XDG_CONFIG_HOME') or Path.home() / '.config')
+            / 'omarchy-mobile/identity.json')
 
 
 def os_name(text):
@@ -36,6 +46,42 @@ def latest_backup(root):
     if not names:
         return '', 0
     return str((backups / names[-1]).resolve()), len(names)
+
+
+def imei_valid(text):
+    """15 digits with the Luhn check digit."""
+    if not isinstance(text, str) or not re.fullmatch(r'\d{15}', text):
+        return False
+    total = 0
+    for index, digit in enumerate(int(c) for c in reversed(text)):
+        if index % 2:
+            digit = digit * 2 - 9 if digit > 4 else digit * 2
+        total += digit
+    return total % 10 == 0
+
+
+def modem_imei():
+    try:
+        out = subprocess.run(['mmcli', '-m', 'any', '-J'], capture_output=True, text=True, timeout=3).stdout
+        value = json.loads(out)['modem']['generic']['equipment-identifier']
+    except (OSError, ValueError, KeyError, TypeError, subprocess.SubprocessError):
+        return ''
+    return value if imei_valid(value) else ''
+
+
+def identity(path=IDENTITY, modem=modem_imei):
+    try:
+        data = json.loads(path.read_text())
+    except (OSError, ValueError):
+        data = {}
+    if not isinstance(data, dict):
+        data = {}
+    imeis = [value for value in data.get('imei', []) if imei_valid(value)][:2] if isinstance(data.get('imei'), list) else []
+    if not imeis:
+        imeis = [value for value in [modem()] if value]
+    serial = data.get('serial')
+    serial = serial if isinstance(serial, str) and re.fullmatch(r'[A-Za-z0-9-]{4,32}', serial) else ''
+    return {'imei': imeis, 'serial': serial}
 
 
 def snapshot(proc=Path('/proc'), etc=Path('/etc'), state=STATE, uname=None):
@@ -87,7 +133,7 @@ def main(argv=None, proc=Path('/proc'), etc=Path('/etc'), state=STATE, uname=Non
     data = snapshot(proc=proc, etc=etc, state=state, uname=uname)
     if argv[:1] == ['report']:
         return {'available': True, 'text': report(data)}
-    return data
+    return dict(data, **identity())
 
 
 if __name__ == '__main__':

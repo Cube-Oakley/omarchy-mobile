@@ -8,7 +8,8 @@ case $(stat -f -c %T /) in
     ext2/ext3) [[ $(cat /etc/omarchy-mobile-oneplus13-root) == oneplus13-cph2655-v1 ]] ;;
     *) exit 1 ;;
 esac
-config=/run/oneplus13-hyprland.lua
+# Written by start-ram-desktop.sh into this account's home.
+config=$HOME/.config/hypr/oneplus13-hyprland.lua
 [[ -f $config ]]
 line="dofile(\"$HOME/.config/hypr/mobile.lua\")"
 if ! grep -qxF "$line" "$config"; then

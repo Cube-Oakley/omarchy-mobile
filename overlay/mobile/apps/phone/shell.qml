@@ -375,7 +375,7 @@ ShellRoot {
             if (root.choosing || root.recentMenu) { root.choosing = null; root.recentMenu = null; }
             else if (root.tones) root.tones = false;
             else if (root.tab !== "keypad") { root.tab = "keypad"; root.keyboard("hide"); }
-            else Qt.quit();
+            else AppExit.quit();
         }
 
         GrantPage {
@@ -386,7 +386,7 @@ ShellRoot {
                 for (let i = 0; i < root.requests.length; i++)
                     root.run("grant", [root.bin("omarchy-mobile-app"), "grant", "phone", root.requests[i].id]);
             }
-            onDenied: Qt.quit()
+            onDenied: AppExit.quit()
         }
 
         // The call screen: incoming, calling, connected or just ended.

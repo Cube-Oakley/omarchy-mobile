@@ -3,6 +3,7 @@ import QtQuick.Layouts
 import Quickshell
 import Quickshell.Io
 import Quickshell.Wayland
+import "qr.js" as Qr
 
 // The share sheet: what an app shares (text, a link, files), and where it
 // can go. Apps ask through omarchy-mobile-share, which keeps the request and
@@ -15,14 +16,21 @@ PanelWindow {
     property bool busy: false
     readonly property string helper: Quickshell.env("HOME") + "/.local/bin/omarchy-mobile-share"
     readonly property bool opened: request !== null
+    // A link or a text also as a QR code, for another phone's camera (as
+    // omalauncher passes a widget on): shown on the sheet, black on white.
+    property bool showQr: false
+    readonly property string qrText: !request ? "" : request.kind === "url" ? (request.url || "") : request.kind === "text" ? (request.text || "") : ""
+    // Long links (a whole widget) at the lowest error correction, the rest at M.
+    readonly property var qr: showQr && qrText !== "" ? Qr.encode(qrText, qrText.length > 300 ? 0 : 1) : null
 
     function show(ident) {
         if (!/^[0-9a-f]{16}$/.test(ident)) return;
         message = "";
+        showQr = false;
         loader.command = [helper, "show", ident];
         loader.running = true;
     }
-    function close() { if (!busy) { request = null; message = ""; } }
+    function close() { if (!busy) { request = null; message = ""; showQr = false; } }
     function choose(target) {
         if (busy || !request) return;
         busy = true;
@@ -172,6 +180,45 @@ PanelWindow {
                     }
                 }
             }
+            // The QR code, when asked for: as wide as the sheet allows, whole
+            // modules only, with the quiet zone scanners need.
+            Rectangle {
+                id: qrBox
+                visible: sheet.showQr
+                Layout.alignment: Qt.AlignHCenter
+                readonly property int modules: sheet.qr ? sheet.qr.size + 8 : 1
+                readonly property int cell: Math.max(1, Math.floor(Math.min(content.width, 400) / modules))
+                Layout.preferredWidth: sheet.qr ? cell * modules : content.width
+                Layout.preferredHeight: sheet.qr ? cell * modules : 44
+                color: "white"
+                radius: MobileTheme.radius(8)
+                Canvas {
+                    id: qrCanvas
+                    anchors.fill: parent
+                    visible: sheet.qr !== null
+                    onPaint: {
+                        const ctx = getContext("2d");
+                        ctx.fillStyle = "white";
+                        ctx.fillRect(0, 0, width, height);
+                        const q = sheet.qr;
+                        if (!q) return;
+                        ctx.fillStyle = "black";
+                        const cell = qrBox.cell;
+                        for (let y = 0; y < q.size; y++)
+                            for (let x = 0; x < q.size; x++)
+                                if (q.dark(x, y)) ctx.fillRect((x + 4) * cell, (y + 4) * cell, cell, cell);
+                    }
+                    Connections { target: sheet; function onQrChanged() { qrCanvas.requestPaint(); } }
+                }
+                Text {
+                    anchors.centerIn: parent
+                    visible: sheet.qr === null
+                    text: "too long for a QR code"
+                    color: "black"
+                    font.family: MobileTheme.fontFamily
+                    font.pixelSize: 14
+                }
+            }
             // Where it can go.
             Grid {
                 Layout.fillWidth: true
@@ -179,7 +226,8 @@ PanelWindow {
                 rowSpacing: 14
                 columnSpacing: 0
                 Repeater {
-                    model: sheet.request ? sheet.request.targets : []
+                    model: !sheet.request ? [] : sheet.request.targets.concat(sheet.qrText !== ""
+                        ? [{ id: "qr", name: sheet.showQr ? "Hide QR" : "QR code", icon: "\u{F0432}" }] : [])
                     Item {
                         required property var modelData
                         width: content.width / 4
@@ -211,7 +259,11 @@ PanelWindow {
                             font.pixelSize: 12
                             elide: Text.ElideRight
                         }
-                        TapHandler { id: tap; enabled: !sheet.busy; onTapped: sheet.choose(modelData.id) }
+                        TapHandler {
+                            id: tap
+                            enabled: !sheet.busy
+                            onTapped: { if (modelData.id === "qr") sheet.showQr = !sheet.showQr; else sheet.choose(modelData.id); }
+                        }
                     }
                 }
             }

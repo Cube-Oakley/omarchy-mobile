@@ -415,17 +415,20 @@ def ipv4_text(v):
     return socket.inet_ntoa(struct.pack(">I", struct.unpack("<I", v)[0]))
 
 
-def wds_start(family, apn, mux):
+def wds_start(family, apn, mux, profile=None):
     """Bind a WDS client to the IPA mux and start a call; return (client,
-    handle, settings). Layouts: libqmi qmi-service-wds.json (Bind Mux Data Port
-    0x00A2, Set IP Family 0x004D, Start Network 0x0020, Get Current Settings
-    0x002D)."""
+    handle, settings). With PROFILE, the call uses that 3GPP profile index
+    instead of naming the APN. Layouts: libqmi qmi-service-wds.json (Bind Mux
+    Data Port 0x00A2, Set IP Family 0x004D, Start Network 0x0020, Get Current
+    Settings 0x002D)."""
     wds = Client(SVC_WDS)
     wds.request(0x00A2, tlv(0x10, struct.pack("<II", EMBEDDED_ENDPOINT, IPA_INTERFACE)) +
                 tlv(0x11, bytes([mux])) + tlv(0x13, struct.pack("<I", TETHERED)))
     wds.request(0x004D, tlv(0x01, bytes([family])))
     start = tlv(0x19, bytes([family]))
-    if apn:
+    if profile is not None:
+        start += tlv(0x31, bytes([profile]))
+    elif apn:
         start += tlv(0x14, apn.encode())
     tl = wds.request(0x0020, start, check=False)
     result, error = struct.unpack("<HH", tl[0x02])
@@ -590,6 +593,12 @@ def cmd_ims_dcm(seconds="0"):
     sequence = {}
     next_pdp, next_mux = 1, 10
     end = time.monotonic() + float(seconds) if float(seconds) else None
+    # The OnePlus 13's modem drops its IMS PDN now and then (deactivate) and
+    # never asks again; publishing the service anew restarts its handshake
+    # and activation. So when a deactivation leaves no PDN and no activation
+    # follows within REPUBLISH_S, publish again.
+    REPUBLISH_S = 20
+    idle_since = None
 
     def indicate(peer, pdp, a, address):
         sequence[peer] = sequence.get(peer, 0) + 1
@@ -606,6 +615,14 @@ def cmd_ims_dcm(seconds="0"):
         while end is None or time.monotonic() < end:
             r, _, _ = select.select([s], [], [], 1)
             if not r:
+                if idle_since and time.monotonic() - idle_since > REPUBLISH_S:
+                    s.sendto(struct.pack("<5I", QRTR_TYPE_DEL_SERVER_CMD, IMSDCM_SERVICE, 1, 0, 0),
+                             (node, QRTR_PORT_CTRL))
+                    s.sendto(struct.pack("<5I", QRTR_TYPE_NEW_SERVER_CMD, IMSDCM_SERVICE, 1, 0, 0),
+                             (node, QRTR_PORT_CTRL))
+                    print(f"{time.strftime('%H:%M:%S')} no PDN for {REPUBLISH_S} s: "
+                          "IMS DCM published again", flush=True)
+                    idle_since = None
                 continue
             data, peer = s.recvfrom(65536)
             if peer[1] == QRTR_PORT_CTRL or len(data) < 7:
@@ -626,14 +643,19 @@ def cmd_ims_dcm(seconds="0"):
                       f"family={'v6' if family else 'v4'} profile={profile} "
                       f"seq={a['cookie']} sub={u32(0x11)} slot={u32(0x12)} inst={a['instance']}",
                       flush=True)
+                idle_since = None
                 pdp, next_pdp = next_pdp, next_pdp + 1
                 resp = tlv(0x02, b"\0\0\0\0") + tlv(0x10, bytes([pdp])) + \
                     tlv(0x11, struct.pack("<I", a["cookie"] or 0))
                 if a["instance"] is not None:
                     resp += tlv(0x12, struct.pack("<I", a["instance"]))
                 s.sendto(dcm_frame(2, txn, 0x20, resp), peer)
+                # The modem names its profile as 0xFFFF0000 | index. Started by
+                # APN name instead, the OnePlus 13's modem refused every call
+                # after the first ("call already present", internal 236).
+                index = profile & 0xFF if profile >> 16 == 0xFFFF else None
                 try:
-                    wds, handle, st = wds_start(6 if family else 4, apn, next_mux)
+                    wds, handle, st = wds_start(6 if family else 4, apn, next_mux, index)
                     next_mux += 1
                     address = st.get("ipv6" if family else "ipv4")
                     sessions[pdp] = (peer, wds, handle, a)
@@ -655,6 +677,8 @@ def cmd_ims_dcm(seconds="0"):
                     _, wds, handle, _ = found
                     wds.request(0x0021, tlv(0x01, struct.pack("<I", handle)), check=False)
                     wds.close()
+                if not sessions:
+                    idle_since = time.monotonic()
             elif mid == 0x22:
                 print(f"{stamp} get-ip request (no reply, as stock)", flush=True)
             elif mid in (0x23, 0x2E, 0x33, 0x34):

@@ -1,0 +1,338 @@
+Subject: [PATCH] misc: fastrpc: support stock unsigned DSP queue signals
+
+Implement the stock-sized MULTIMODE ioctl signal subset and eight-byte
+RPMsg signal packets. SET_OPTION has a distinct ioctl size and stays intact.
+Scope requests to created unsigned PDs, retain signal storage until file
+release, distinguish cancellation/destroy generations, and wake waiters
+on channel teardown. Unknown multimode requests remain unsupported.
+
+Signal IDs and transport format follow the published OnePlus SM8750 driver;
+wait/cancel lifetime handling is implemented locally. This is an experimental
+compatibility patch, not a claim of the full downstream multimode API.
+
+---
+--- a/drivers/misc/fastrpc.c
++++ b/drivers/misc/fastrpc.c
+@@ -27,6 +27,8 @@
+ #include <linux/bitops.h>
+ #include <linux/compiler.h>
+ #include <linux/iopoll.h>
++#include <linux/rwsem.h>
++#include <linux/wait.h>
+ 
+ #define ADSP_DOMAIN_ID (0)
+ #define MDSP_DOMAIN_ID (1)
+@@ -338,6 +340,19 @@
+ 	bool secure;
+ };
+ 
++/* Stock DSP queue transport: eight-byte messages carry client ID and signal ID. */
++#define FASTRPC_SIGNAL_COUNT 1024
++#define FASTRPC_SIGNAL_GROUP 32
++#define FASTRPC_SIGNAL_GROUPS (FASTRPC_SIGNAL_COUNT / FASTRPC_SIGNAL_GROUP)
++enum fastrpc_signal_state { SIGNAL_UNUSED, SIGNAL_PENDING, SIGNAL_SET, SIGNAL_CANCELED };
++struct fastrpc_signal {
++	wait_queue_head_t wait;
++	enum fastrpc_signal_state state;
++	u64 generation;
++};
++/* Prevent the RPMsg endpoint being removed during a signal send. */
++static DECLARE_RWSEM(fastrpc_signal_transport);
++
+ struct fastrpc_user {
+ 	struct list_head user;
+ 	struct list_head maps;
+@@ -354,6 +369,8 @@
+ 	bool init_attempted;
+ 	bool pd_ready;
+ 	bool unsigned_pd;
++	bool signals_dead;
++	struct fastrpc_signal *signals[FASTRPC_SIGNAL_GROUPS];
+ 	/* Flags poll mode state */
+ 	bool poll_mode;
+ 	/* Lock for lists */
+@@ -567,6 +584,7 @@
+ 	struct fastrpc_invoke_ctx *ctx, *n;
+ 	struct fastrpc_map *map, *m;
+ 	struct fastrpc_buf *buf, *b;
++	int i;
+ 
+ 	fastrpc_buf_free(fl->init_mem);
+ 
+@@ -585,6 +603,8 @@
+ 
+ 	fastrpc_channel_ctx_put(fl->cctx);
+ 	mutex_destroy(&fl->mutex);
++	for (i = 0; i < FASTRPC_SIGNAL_GROUPS; i++)
++		kfree(fl->signals[i]);
+ 	kfree(fl);
+ }
+ 
+@@ -2507,6 +2527,178 @@
+ 	fastrpc_map_put(map);
+ 
+ 	return err;
++}
++
++static struct fastrpc_signal *fastrpc_signal_lookup(struct fastrpc_user *fl, u32 id)
++{
++	struct fastrpc_signal *group = fl->signals[id / FASTRPC_SIGNAL_GROUP];
++
++	return group ? &group[id % FASTRPC_SIGNAL_GROUP] : NULL;
++}
++
++static int fastrpc_signal_create(struct fastrpc_user *fl, u32 id)
++{
++	struct fastrpc_signal *sig, *group;
++	unsigned long flags;
++	int i, ret = 0;
++
++	mutex_lock(&fl->mutex);
++	if (!fl->signals[id / FASTRPC_SIGNAL_GROUP]) {
++		group = kcalloc(FASTRPC_SIGNAL_GROUP, sizeof(*group), GFP_KERNEL);
++		if (!group) {
++			ret = -ENOMEM;
++			goto out;
++		}
++		for (i = 0; i < FASTRPC_SIGNAL_GROUP; i++)
++			init_waitqueue_head(&group[i].wait);
++		spin_lock_irqsave(&fl->lock, flags);
++		fl->signals[id / FASTRPC_SIGNAL_GROUP] = group;
++		spin_unlock_irqrestore(&fl->lock, flags);
++	}
++	spin_lock_irqsave(&fl->lock, flags);
++	sig = fastrpc_signal_lookup(fl, id);
++	if (sig->state != SIGNAL_UNUSED) {
++		ret = -EEXIST;
++	} else if (fl->signals_dead) {
++		ret = -EPIPE;
++	} else {
++		sig->generation++;
++		sig->state = SIGNAL_PENDING;
++	}
++	spin_unlock_irqrestore(&fl->lock, flags);
++out:
++	mutex_unlock(&fl->mutex);
++	return ret;
++}
++
++static int fastrpc_signal_wait(struct fastrpc_user *fl, u32 id, u32 timeout_us)
++{
++	struct fastrpc_signal *sig;
++	unsigned long flags;
++	u64 generation;
++	long remaining = timeout_us == U32_MAX ? MAX_SCHEDULE_TIMEOUT :
++		usecs_to_jiffies(timeout_us);
++	int ret;
++
++	spin_lock_irqsave(&fl->lock, flags);
++	sig = fastrpc_signal_lookup(fl, id);
++	if (!sig || sig->state == SIGNAL_UNUSED) {
++		spin_unlock_irqrestore(&fl->lock, flags);
++		return -ENOENT;
++	}
++	generation = sig->generation;
++	for (;;) {
++		if (fl->signals_dead) {
++			ret = -EPIPE;
++			break;
++		}
++		if (sig->generation != generation || sig->state == SIGNAL_UNUSED ||
++		    sig->state == SIGNAL_CANCELED) {
++			ret = -EINTR;
++			break;
++		}
++		if (sig->state == SIGNAL_SET) {
++			sig->state = SIGNAL_PENDING;
++			ret = 0;
++			break;
++		}
++		if (!remaining) {
++			ret = -ETIMEDOUT;
++			break;
++		}
++		spin_unlock_irqrestore(&fl->lock, flags);
++		remaining = wait_event_interruptible_timeout(sig->wait,
++			READ_ONCE(sig->state) != SIGNAL_PENDING ||
++			READ_ONCE(sig->generation) != generation ||
++			READ_ONCE(fl->signals_dead), remaining);
++		if (remaining < 0)
++			return remaining;
++		spin_lock_irqsave(&fl->lock, flags);
++	}
++	spin_unlock_irqrestore(&fl->lock, flags);
++	return ret;
++}
++
++static int fastrpc_signal_ioctl(struct fastrpc_user *fl, char __user *argp)
++{
++	struct fastrpc_ioctl_multimode_invoke invoke;
++	struct fastrpc_ioctl_dspsignal req;
++	struct fastrpc_signal *sig;
++	unsigned long flags;
++	u64 message;
++	int ret = 0;
++
++	if (copy_from_user(&invoke, argp, sizeof(invoke)))
++		return -EFAULT;
++	if (invoke.req != FASTRPC_INVOKE_DSPSIGNAL)
++		return -ENOTTY;
++	if (invoke.size != sizeof(req))
++		return -EINVAL;
++	if (copy_from_user(&req, u64_to_user_ptr(invoke.invparam), sizeof(req)))
++		return -EFAULT;
++	if (req.signal_id >= FASTRPC_SIGNAL_COUNT)
++		return -EINVAL;
++	/* Keep the initial compatibility implementation scoped to unsigned PDs. */
++	if (!fl->unsigned_pd)
++		return -EPERM;
++	if (req.req == FASTRPC_DSPSIGNAL_CREATE) {
++		if (req.flags)
++			return -EINVAL;
++		return fastrpc_signal_create(fl, req.signal_id);
++	}
++	if (req.req == FASTRPC_DSPSIGNAL_WAIT)
++		return fastrpc_signal_wait(fl, req.signal_id, req.timeout_usec);
++	if (req.req == FASTRPC_DSPSIGNAL_SIGNAL) {
++		message = ((u64)fl->client_id << 32) | req.signal_id;
++		down_read(&fastrpc_signal_transport);
++		if (!fl->cctx->rpdev)
++			ret = -EPIPE;
++		else
++			ret = rpmsg_send(fl->cctx->rpdev->ept, &message, sizeof(message));
++		up_read(&fastrpc_signal_transport);
++		return ret;
++	}
++	if (req.req != FASTRPC_DSPSIGNAL_DESTROY &&
++	    req.req != FASTRPC_DSPSIGNAL_CANCEL_WAIT)
++		return -EINVAL;
++	spin_lock_irqsave(&fl->lock, flags);
++	sig = fastrpc_signal_lookup(fl, req.signal_id);
++	if (!sig || sig->state == SIGNAL_UNUSED) {
++		ret = -ENOENT;
++	} else {
++		sig->state = req.req == FASTRPC_DSPSIGNAL_DESTROY ?
++			SIGNAL_UNUSED : SIGNAL_CANCELED;
++		sig->generation++;
++		wake_up_all(&sig->wait);
++	}
++	spin_unlock_irqrestore(&fl->lock, flags);
++	return ret;
++}
++
++static void fastrpc_signal_receive(struct fastrpc_channel_ctx *cctx, u64 message)
++{
++	struct fastrpc_user *fl;
++	struct fastrpc_signal *sig;
++	unsigned long flags;
++	u32 id = lower_32_bits(message), client_id = upper_32_bits(message);
++
++	if (id >= FASTRPC_SIGNAL_COUNT)
++		return;
++	/* The channel lock keeps fl alive until we finish touching its signal. */
++	spin_lock_irqsave(&cctx->lock, flags);
++	list_for_each_entry(fl, &cctx->users, user) {
++		if (fl->client_id != client_id)
++			continue;
++		spin_lock(&fl->lock);
++		sig = fastrpc_signal_lookup(fl, id);
++		if (sig && (sig->state == SIGNAL_PENDING || sig->state == SIGNAL_SET)) {
++			sig->state = SIGNAL_SET;
++			wake_up_all(&sig->wait);
++		}
++		spin_unlock(&fl->lock);
++		break;
++	}
++	spin_unlock_irqrestore(&cctx->lock, flags);
+ }
+ 
+ static int fastrpc_static_init_ioctl(struct fastrpc_user *fl, unsigned int cmd,
+@@ -2596,6 +2788,9 @@
+ 	case FASTRPC_IOCTL_MEM_UNMAP:
+ 		err = fastrpc_req_mem_unmap(fl, argp);
+ 		break;
++	case FASTRPC_IOCTL_MULTIMODE_INVOKE:
++		err = fastrpc_signal_ioctl(fl, argp);
++		break;
+ 	case FASTRPC_IOCTL_SET_OPTION:
+ 		err = fastrpc_set_option(fl, argp);
+ 		break;
+@@ -2923,8 +3118,16 @@
+ static void fastrpc_notify_users(struct fastrpc_user *user)
+ {
+ 	struct fastrpc_invoke_ctx *ctx;
++	int i, j;
+ 
+ 	spin_lock(&user->lock);
++	user->signals_dead = true;
++	for (i = 0; i < FASTRPC_SIGNAL_GROUPS; i++) {
++		if (!user->signals[i])
++			continue;
++		for (j = 0; j < FASTRPC_SIGNAL_GROUP; j++)
++			wake_up_all(&user->signals[i][j].wait);
++	}
+ 	list_for_each_entry(ctx, &user->pending, node) {
+ 		ctx->retval = -EPIPE;
+ 		complete(&ctx->work);
+@@ -2939,12 +3142,14 @@
+ 	struct fastrpc_user *user;
+ 	unsigned long flags;
+ 
++	down_write(&fastrpc_signal_transport);
+ 	/* No invocations past this point */
+ 	spin_lock_irqsave(&cctx->lock, flags);
+ 	cctx->rpdev = NULL;
+ 	list_for_each_entry(user, &cctx->users, user)
+ 		fastrpc_notify_users(user);
+ 	spin_unlock_irqrestore(&cctx->lock, flags);
++	up_write(&fastrpc_signal_transport);
+ 
+ 	if (cctx->fdevice)
+ 		misc_deregister(&cctx->fdevice->miscdev);
+@@ -2971,6 +3176,14 @@
+ 	struct fastrpc_invoke_ctx *ctx;
+ 	unsigned long flags;
+ 	unsigned long ctxid;
++
++	if (len == sizeof(u64)) {
++		u64 signal;
++
++		memcpy(&signal, data, sizeof(signal));
++		fastrpc_signal_receive(cctx, signal);
++		return 0;
++	}
+ 
+ 	if (len < sizeof(*rsp))
+ 		return -EINVAL;
+--- a/include/uapi/misc/fastrpc.h
++++ b/include/uapi/misc/fastrpc.h
+@@ -4,6 +4,29 @@
+ #define __QCOM_FASTRPC_H__
+ 
+ #include <linux/types.h>
++
++/* Stock multimode ioctl: size distinguishes it from mainline SET_OPTION. */
++#define FASTRPC_IOCTL_MULTIMODE_INVOKE _IOWR('R', 12, struct fastrpc_ioctl_multimode_invoke)
++struct fastrpc_ioctl_multimode_invoke {
++	__u32 req;
++	__u64 invparam;
++	__u64 size;
++	__u32 reserved[8];
++};
++#define FASTRPC_INVOKE_DSPSIGNAL 4
++struct fastrpc_ioctl_dspsignal {
++	__u32 req;
++	__u32 signal_id;
++	union { __u32 flags; __u32 timeout_usec; };
++};
++enum fastrpc_dspsignal_type {
++	FASTRPC_DSPSIGNAL_SIGNAL = 1,
++	FASTRPC_DSPSIGNAL_WAIT = 2,
++	FASTRPC_DSPSIGNAL_CREATE = 3,
++	FASTRPC_DSPSIGNAL_DESTROY = 4,
++	FASTRPC_DSPSIGNAL_CANCEL_WAIT = 5,
++};
++
+ 
+ #define FASTRPC_IOCTL_ALLOC_DMA_BUFF	_IOWR('R', 1, struct fastrpc_alloc_dma_buf)
+ #define FASTRPC_IOCTL_FREE_DMA_BUFF	_IOWR('R', 2, __u32)

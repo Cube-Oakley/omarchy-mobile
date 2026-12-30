@@ -1,0 +1,136 @@
+// SPDX-License-Identifier: BSD-3-Clause
+/*
+ * EVA, Qualcomm's computer-vision engine, for stock's camera stack
+ * (kernel/camera-stock): SM8750's EVA clock controller (evacc-sm8750) and
+ * stock's EVA node (eva-devicetree/sun-eva.dtsi) for msm-eva, on stock's
+ * one-cell bus (stockcam-glue.dtsi). Only the non-secure context bank: the
+ * secure, DSP and secure-camera banks belong to features this build leaves
+ * out (secure sessions, the CDSP path, the SMMU proxy).
+ */
+#include <dt-bindings/clock/qcom,sm8750-evacc.h>
+
+&soc {
+	evacc: clock-controller@abf0000 {
+		compatible = "qcom,sm8750-evacc";
+		reg = <0x0 0x0abf0000 0x0 0x10000>;
+		clocks = <&bi_tcxo_div2>,
+			 <&bi_tcxo_ao_div2>,
+			 <&sleep_clk>;
+		power-domains = <&rpmhpd RPMHPD_MMCX>,
+				<&rpmhpd RPMHPD_MXC>;
+		required-opps = <&rpmhpd_opp_low_svs>,
+				<&rpmhpd_opp_low_svs>;
+		#clock-cells = <1>;
+		#reset-cells = <1>;
+		#power-domain-cells = <1>;
+	};
+};
+
+/ {
+	/* msm-eva takes its GDSCs as regulators (camera.ko's bridge). */
+	eva_cc_mvs0c_gdsc: eva-gdsc-mvs0c {
+		compatible = "omarchy,cam-gdsc-regulator";
+		power-domains = <&evacc EVA_CC_MVS0C_GDSC>;
+		regulator-name = "eva_cc_mvs0c_gdsc";
+	};
+
+	eva_cc_mvs0_gdsc: eva-gdsc-mvs0 {
+		compatible = "omarchy,cam-gdsc-regulator";
+		power-domains = <&evacc EVA_CC_MVS0_GDSC>;
+		regulator-name = "eva_cc_mvs0_gdsc";
+		qcom,support-hw-trigger;	/* as stock's: the firmware collapses the core */
+	};
+};
+
+&stockcam_soc {
+	msm_cvp: qcom,cvp@ab00000 {
+		compatible = "qcom,msm-cvp", "qcom,sun-cvp";
+		reg = <0xab00000 0x100000>;
+		/* the context banks' iommu-addresses are one-cell, as the bus */
+		#address-cells = <1>;
+		#size-cells = <1>;
+		interrupts = <GIC_SPI 94 IRQ_TYPE_LEVEL_HIGH>, <GIC_SPI 95 IRQ_TYPE_LEVEL_HIGH>;
+
+		cache-slice-names = "cvpfw", "cvp";
+
+		cvp-supply = <&eva_cc_mvs0c_gdsc>;
+		cvp-core-supply = <&eva_cc_mvs0_gdsc>;
+
+		clock-names = "cvp_axi_clock", "core_axi_clock", "sleep_clk", "cvp_freerun_clk",
+			      "core_freerun_clk", "cvp_clk", "core_clk", "eva_cc_mvs0_clk_src";
+		clock-ids = <GCC_EVA_AXI0C_CLK GCC_EVA_AXI0_CLK EVA_CC_SLEEP_CLK
+			     EVA_CC_MVS0C_FREERUN_CLK EVA_CC_MVS0_FREERUN_CLK EVA_CC_MVS0C_CLK
+			     EVA_CC_MVS0_CLK EVA_CC_MVS0_CLK_SRC>;
+		/* EVA_CC_SLEEP_CLK is always on in evacc-sm8750 (not a clock there). */
+		clocks = <&gcc GCC_EVA_AXI0C_CLK>,
+			 <&gcc GCC_EVA_AXI0_CLK>,
+			 <&evacc EVA_CC_SLEEP_CLK_SRC>,
+			 <&evacc EVA_CC_MVS0C_FREERUN_CLK>,
+			 <&evacc EVA_CC_MVS0_FREERUN_CLK>,
+			 <&evacc EVA_CC_MVS0C_CLK>,
+			 <&evacc EVA_CC_MVS0_CLK>,
+			 <&evacc EVA_CC_MVS0_CLK_SRC>;
+		qcom,proxy-clock-names = "cvp_axi_clock", "core_axi_clock", "sleep_clk",
+					 "cvp_freerun_clk", "core_freerun_clk", "cvp_clk",
+					 "core_clk", "eva_cc_mvs0_clk_src";
+		qcom,clock-configs = <0x0 0x0 0x0 0x0 0x0 0x0 0x0 0x1>;
+		qcom,allowed-clock-rates = <350000000 400000000 450000000 500000000 550000000>;
+
+		resets = <&evacc EVA_CC_MVS0C_CLK_ARES>;
+		reset-names = "cvp_core_reset";
+		reset-power-status = <0x0>;
+
+		qcom,reg-presets = <0xB0088 0x0>;
+		qcom,ipcc-reg = <0x400000 0x100000>;
+		qcom,gcc-reg = <0x110000 0x90000>;
+
+		pas-id = <26>;
+		soc_ver = <0x10000>;
+		memory-region = <&cvp_mem>;
+
+		ipclite_mappings = <0xFE500000 0x100000 0x82600000>;
+		aon_timer_mappings = <0xFFA00000 0x1000 0xc220000>;
+		hwmutex_mappings = <0xFFB00000 0x2000 0x1f4a000>;
+		aon_mappings = <0xFF80F000 0x1000 0x0ABE0000>;
+
+		cvp,firmware-name = "evass";
+
+		cvp_cnoc {
+			compatible = "qcom,msm-cvp,bus";
+			qcom,bus-governor = "performance";
+			qcom,bus-range-kbps = <1000 1000>;
+			interconnects = <&gem_noc MASTER_APPSS_PROC QCOM_ICC_TAG_ACTIVE_ONLY
+					 &config_noc SLAVE_EVA_CFG QCOM_ICC_TAG_ACTIVE_ONLY>;
+			interconnect-names = "eva-cfg";
+		};
+
+		cvp_bus_ddr {
+			compatible = "qcom,msm-cvp,bus";
+			qcom,bus-governor = "performance";
+			qcom,bus-range-kbps = <1000 6533000>;
+			interconnects = <&mmss_noc MASTER_VIDEO_EVA QCOM_ICC_TAG_ALWAYS
+					 &mc_virt SLAVE_EBI1 QCOM_ICC_TAG_ALWAYS>;
+			interconnect-names = "eva-ddr";
+		};
+
+		non_secure_cb_group: cvp_non_secure_cb_group {
+			qcom,iommu-faults = "non-fatal";
+		};
+
+		cvp_iommu_region_partition: cvp_iommu_region_partition {
+			/* IOVA the firmware keeps for itself, out of the DMA API's reach */
+			iommu-addresses = <&cvp_non_secure_cb 0x0 0x4b000000>,
+					  <&cvp_non_secure_cb 0xdb000000 0x25000000>;
+		};
+
+		cvp_non_secure_cb: cvp_non_secure_cb {
+			compatible = "qcom,msm-cvp,context-bank";
+			label = "cvp_hlos";
+			iommus = <&apps_smmu 0x1920 0x0020>;
+			buffer-types = <0xfff>;
+			dma-coherent;
+			qcom,iommu-group = <&non_secure_cb_group>;
+			memory-region = <&cvp_iommu_region_partition>;
+		};
+	};
+};

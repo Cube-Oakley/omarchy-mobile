@@ -1,0 +1,24 @@
+#!/usr/bin/env python3
+"""eeprom-dump.py BUS ADDR SIZE OUT: read a 16-bit-address EEPROM (random
+reads only: a 2-byte address write, then a read; never a data write)."""
+import ctypes, fcntl, os, sys
+I2C_RDWR = 0x0707
+class Msg(ctypes.Structure):
+    _fields_ = [('addr', ctypes.c_uint16), ('flags', ctypes.c_uint16), ('len', ctypes.c_uint16), ('buf', ctypes.c_void_p)]
+class Data(ctypes.Structure):
+    _fields_ = [('msgs', ctypes.POINTER(Msg)), ('nmsgs', ctypes.c_uint32)]
+def read(fd, addr, reg, n):
+    wb = ctypes.create_string_buffer(bytes([reg >> 8, reg & 0xff]), 2); rb = ctypes.create_string_buffer(n)
+    msgs = (Msg * 2)(Msg(addr, 0, 2, ctypes.cast(wb, ctypes.c_void_p)), Msg(addr, 1, n, ctypes.cast(rb, ctypes.c_void_p)))
+    fcntl.ioctl(fd, I2C_RDWR, Data(msgs, 2))
+    return rb.raw
+bus, addr, size = int(sys.argv[1]), int(sys.argv[2], 0), int(sys.argv[3], 0)
+fd = os.open(f'/dev/i2c-{bus}', os.O_RDWR)
+chunk = 8
+try: read(fd, addr, 0, chunk)
+except OSError: chunk = 2
+out = bytearray()
+for r in range(0, size, chunk):
+    out += read(fd, addr, r, min(chunk, size - r))
+open(sys.argv[4], 'wb').write(out)
+print('chunk', chunk, 'bytes', len(out))

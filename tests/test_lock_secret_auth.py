@@ -42,7 +42,7 @@ class FakeService:
 
 class LockSecretAuthTests(unittest.TestCase):
     def setUp(self):
-        patches = [mock.patch.object(auth, 'session_user', return_value='cube'),
+        patches = [mock.patch.object(auth, 'session_user', return_value='mobile'),
                    mock.patch.object(auth, 'trusted_socket', return_value=True)]
         for patch in patches:
             patch.start()
@@ -50,43 +50,43 @@ class LockSecretAuthTests(unittest.TestCase):
 
     def test_the_session_persons_pin_is_checked_by_the_service(self):
         service = FakeService()
-        self.assertEqual(auth.check('cube', b'1234', connect=service), (0, None))
-        self.assertEqual(service.asked, ['status', 'verify 31323334'])
+        self.assertEqual(auth.check('mobile', b'8062', connect=service), (0, None))
+        self.assertEqual(service.asked, ['status', 'verify ' + b'8062'.hex()])
         self.assertTrue(service.closed)
 
     def test_anyone_else_is_left_to_the_system(self):
         service = FakeService()
-        self.assertEqual(auth.check('root', b'1234', connect=service), (1, None))
+        self.assertEqual(auth.check('root', b'8062', connect=service), (1, None))
         self.assertEqual(service.asked, [])
 
     def test_without_a_credential_nothing_is_verified(self):
         # The service accepts any secret while none is set.
         service = FakeService(credential='none')
-        code, message = auth.check('cube', b'1234', connect=service)
+        code, message = auth.check('mobile', b'8062', connect=service)
         self.assertEqual(code, 1)
         self.assertIn('Settings', message)
         self.assertEqual(service.asked, ['status'])
 
     def test_a_wrong_pin_fails_and_throttling_is_explained(self):
-        self.assertEqual(auth.check('cube', b'0000', connect=FakeService(ok=False)), (1, None))
-        code, message = auth.check('cube', b'0000', connect=FakeService(ok=False, throttled=True))
+        self.assertEqual(auth.check('mobile', b'0000', connect=FakeService(ok=False)), (1, None))
+        code, message = auth.check('mobile', b'0000', connect=FakeService(ok=False, throttled=True))
         self.assertEqual(code, 1)
         self.assertIn('Too many', message)
 
     def test_a_server_that_is_not_the_service_is_not_asked(self):
         service = FakeService(uid=1001)
-        self.assertEqual(auth.check('cube', b'1234', connect=service), (1, None))
+        self.assertEqual(auth.check('mobile', b'8062', connect=service), (1, None))
         self.assertEqual(service.asked, [])
 
     def test_an_untrusted_socket_is_not_used(self):
         service = FakeService()
         with mock.patch.object(auth, 'trusted_socket', return_value=False):
-            code, _ = auth.check('cube', b'1234', connect=service)
+            code, _ = auth.check('mobile', b'8062', connect=service)
         self.assertEqual(code, 1)
         self.assertEqual(service.asked, [])
 
     def test_the_token_ends_at_its_nul_and_has_the_services_limit(self):
-        self.assertEqual(auth.secret_from(b'1234\0'), b'1234')
+        self.assertEqual(auth.secret_from(b'8062\0'), b'8062')
         self.assertEqual(auth.secret_from(b'pass word\0junk'), b'pass word')
         self.assertIsNone(auth.secret_from(b'\0'))
         self.assertIsNone(auth.secret_from(b'x' * 65 + b'\0'))

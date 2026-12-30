@@ -1,0 +1,11 @@
+// SPDX-License-Identifier: BSD-3-Clause
+/* After stock's camera nodes (kernel/camera-stock/dt/make-dts.py). */
+
+/*
+ * No CESTA here (the camera's own clock and DDR voting hardware, through
+ * Qualcomm's CRM driver): CPAS votes from Linux, through mainline's clock
+ * and interconnect drivers.
+ */
+&cam_cpas {
+	/delete-property/ enable-cam-drv;
+};

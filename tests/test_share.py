@@ -58,7 +58,7 @@ class ShareTests(unittest.TestCase):
         self.assertEqual(url, ['copy', 'messages', 'notes', 'browser'])
         self.assertEqual(text, ['copy', 'messages', 'notes'])
         self.assertEqual(files, ['copy', 'downloads'])
-        with patch.object(self.share, 'laptop_connected', return_value=[{'id': 'abc', 'name': 'lithium'}]):
+        with patch.object(self.share, 'laptop_connected', return_value=[{'id': 'abc', 'name': 'test-laptop'}]):
             self.assertIn('laptop:abc', [t['id'] for t in self.share.targets({'kind': 'text'})])
 
     def test_requests_are_kept_and_read_back(self):

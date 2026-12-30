@@ -1,0 +1,25 @@
+From: Omarchy Mobile <omarchy-mobile@localhost>
+Subject: [PATCH] ASoC: qcom: audioreach: preserve unrelated mixer connections
+
+Each sink graph currently holds a single selected source connection. Turning
+an already-unselected mixer off must not clear that connection: disabling
+MultiMedia3's VA input after selecting TX codec DMA silently removed the TX
+connection, leaving capture running without samples. This also affects audio
+route restoration when multiple controls share a sink.
+
+Only clear the connection when its source and destination match the control
+being disabled. DAPM still receives the off update for that specific control.
+
+--- a/sound/soc/qcom/qdsp6/topology.c
++++ b/sound/soc/qcom/qdsp6/topology.c
+@@ -1221,7 +1221,9 @@
+ 		info->dst_mod_inst_id = m2->module_instance_id;
+ 		info->dst_mod_ip_port_id = 2;
+ 
+-	} else {
++	} else if (info->src_mod_inst_id == m1->module_instance_id &&
++		   info->dst_mod_inst_id == m2->module_instance_id) {
++		/* Disabling an unselected mixer must not disconnect its peer. */
+ 		info->src_mod_inst_id = 0;
+ 		info->src_mod_op_port_id = 0;
+ 		info->dst_mod_inst_id = 0;

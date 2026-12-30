@@ -39,11 +39,12 @@
 		compatible = "oneplus,cph2655-sndcard";
 		model = "OnePlus-13";
 
-		/* Stock pairs: AMIC1/BIAS1, AMIC2/BIAS2, AMIC3/BIAS4, AMIC4/BIAS3 */
+		/* Stock pairs: AMIC1/5 share BIAS1; AMIC2/3/4 use BIAS2/4/3. */
 		audio-routing = "AMIC1", "MIC BIAS1",
 				"AMIC2", "MIC BIAS2",
 				"AMIC3", "MIC BIAS4",
 				"AMIC4", "MIC BIAS3",
+				"AMIC5", "MIC BIAS1",
 				"TX SWR_INPUT0", "ADC1_OUTPUT",
 				"TX SWR_INPUT1", "ADC2_OUTPUT",
 				"TX SWR_INPUT2", "ADC3_OUTPUT",

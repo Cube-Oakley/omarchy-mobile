@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Bluetooth for the mobile shell, through BlueZ (bluetoothd on the system bus).
 
-Usage: bluetooth.py [status] | power on|off | scan [SECONDS]
+Usage: bluetooth.py [status] | power on|off | scan [SECONDS] | visible
        | pair|connect|disconnect|forget ADDRESS
 Prints one JSON object: the status, plus ok and message for actions. Status
 reads BlueZ's whole object tree in one D-Bus call. Actions use bluetoothctl,
@@ -17,6 +17,13 @@ KIND confirm (the six digits must match the device's), authorize, passkey
 line on stdin: yes, no, or the digits. "cancel" (or closing stdin) stops the
 pairing. Without PyGObject it pairs as before, with bluetoothctl and no
 input or output (headphones, speakers, mice and controllers only).
+"visible" makes the phone visible and pairable to other devices (as
+Android's Bluetooth screen does) until stdin closes or VISIBLE_SECONDS pass,
+as BlueZ's default agent: a car or headset that finds the phone and pairs
+gets the same request lines, answered the same way, and each device paired
+meanwhile is trusted (so it reconnects by itself) and reported as
+{"event": "paired", "name"}. It starts with {"event": "visible", "seconds"}
+and ends with the status line.
 A board without a running controller can name a start command in device.json
 ("bluetoothStart"); "power on" runs it first.
 """
@@ -25,13 +32,15 @@ import os
 from pathlib import Path
 import re
 import shutil
+import signal
 import subprocess
 import sys
 import time
 
 ADDRESS = re.compile(r'^[0-9A-F]{2}(:[0-9A-F]{2}){5}$')
 DEVICE_CONFIG = Path(os.environ.get('XDG_CONFIG_HOME', Path.home() / '.config')) / 'omarchy-mobile/device.json'
-USAGE = 'Usage: bluetooth.py [status] | power on|off | scan [SECONDS] | pair|connect|disconnect|forget ADDRESS'
+USAGE = 'Usage: bluetooth.py [status] | power on|off | scan [SECONDS] | visible | pair|connect|disconnect|forget ADDRESS'
+VISIBLE_SECONDS = 300
 
 
 def value(props, key, default=None):
@@ -357,6 +366,134 @@ class Pairing:
         return status, bool(found and found['paired']), 'Paired. ' + reason(line, self.name)
 
 
+def visible():
+    try:
+        import gi
+        gi.require_version('Gio', '2.0')
+        from gi.repository import Gio, GLib
+    except (ImportError, ValueError):
+        return read_status(), False, 'Needs PyGObject.'
+    return Visible(Gio, GLib).run()
+
+
+class Visible(Pairing):
+    """The phone visible and pairable, as the default agent: the requests of
+    pairings other devices start go to stdout like Pairing's."""
+    path = '/org/omarchy/mobile/bluetooth/visible'
+
+    def __init__(self, Gio, GLib):
+        super().__init__(None, Gio, GLib)
+        self.adapter = None
+        self.paired_now = set()
+
+    def name_of(self, device):
+        info = self.objects().get(device, {}).get('org.bluez.Device1', {})
+        return info.get('Alias') or info.get('Name') or info.get('Address') or 'A device'
+
+    def agent_call(self, conn, sender, path, interface, method, params, invocation):
+        args = params.unpack()
+        if method in ('RequestConfirmation', 'RequestAuthorization', 'RequestPasskey', 'RequestPinCode',
+                      'DisplayPasskey', 'DisplayPinCode') and args:
+            self.name = self.name_of(args[0])
+        if method == 'AuthorizeService':
+            # A device's profiles while it pairs or once paired (the car's
+            # audio after pairing); nothing for a stranger.
+            info = self.objects().get(args[0], {}).get('org.bluez.Device1', {})
+            if info.get('Paired') or info.get('Bonded'):
+                invocation.return_value(None)
+            else:
+                invocation.return_dbus_error('org.bluez.Error.Rejected', 'Not paired')
+            return
+        super().agent_call(conn, sender, path, interface, method, params, invocation)
+
+    def changed(self, conn, sender, path, interface, signal, params):
+        iface, props, _ = params.unpack()
+        if iface != 'org.bluez.Device1':
+            return
+        if props.get('Paired') or props.get('Bonded'):
+            if path in self.paired_now:
+                return
+            self.paired_now.add(path)
+            try:
+                self.bus.call_sync('org.bluez', path, 'org.freedesktop.DBus.Properties', 'Set',
+                                   self.GLib.Variant('(ssv)', ('org.bluez.Device1', 'Trusted',
+                                                               self.GLib.Variant('b', True))),
+                                   None, self.Gio.DBusCallFlags.NONE, 5000, None)
+            except self.GLib.Error:
+                pass
+            self.pending = None
+            self.emit(event='paired', name=self.name_of(path))
+
+    def adapter_changed(self, conn, sender, path, interface, signal, params):
+        iface, props, _ = params.unpack()
+        if iface == 'org.bluez.Adapter1' and props.get('Discoverable') is False:
+            self.loop.quit()
+
+    def set(self, prop, value):
+        self.call(self.adapter, 'org.freedesktop.DBus.Properties', 'Set',
+                  self.GLib.Variant('(ssv)', ('org.bluez.Adapter1', prop, value)))
+
+    def stdin(self, fd, condition):
+        data = os.read(fd, 4096) if condition & self.GLib.IO_IN else b''
+        if not data:
+            self.loop.quit()
+            return False
+        self.buffer += data.decode(errors='replace')
+        while '\n' in self.buffer:
+            line, self.buffer = self.buffer.split('\n', 1)
+            if line.strip() == 'stop':
+                self.loop.quit()
+            else:
+                self.reply(line)
+        return True
+
+    def run(self):
+        objects = self.objects()
+        adapters = sorted(path for path, ifaces in objects.items() if 'org.bluez.Adapter1' in ifaces)
+        if not adapters:
+            return read_status(), False, 'No Bluetooth controller.'
+        self.adapter = adapters[0]
+        node = self.Gio.DBusNodeInfo.new_for_xml(AGENT_XML)
+        register = getattr(self.bus, 'register_object_with_closures2', None) or self.bus.register_object
+        registration = register(self.path, node.interfaces[0], self.agent_call, None, None)
+        subs = [self.bus.signal_subscribe('org.bluez', 'org.freedesktop.DBus.Properties', 'PropertiesChanged',
+                                          None, None, self.Gio.DBusSignalFlags.NONE, self.changed),
+                self.bus.signal_subscribe('org.bluez', 'org.freedesktop.DBus.Properties', 'PropertiesChanged',
+                                          self.adapter, None, self.Gio.DBusSignalFlags.NONE, self.adapter_changed)]
+        watch = self.GLib.io_add_watch(sys.stdin.fileno(), self.GLib.PRIORITY_DEFAULT,
+                                       self.GLib.IO_IN | self.GLib.IO_HUP | self.GLib.IO_ERR, self.stdin)
+        # The page closing stops this with SIGTERM: hidden again all the same.
+        for number in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP):
+            self.GLib.unix_signal_add(self.GLib.PRIORITY_DEFAULT, number, lambda: self.loop.quit() or False)
+        try:
+            self.call('/org/bluez', 'org.bluez.AgentManager1', 'RegisterAgent',
+                      self.GLib.Variant('(os)', (self.path, 'KeyboardDisplay')))
+            self.call('/org/bluez', 'org.bluez.AgentManager1', 'RequestDefaultAgent',
+                      self.GLib.Variant('(o)', (self.path,)))
+            self.set('Pairable', self.GLib.Variant('b', True))
+            self.set('PairableTimeout', self.GLib.Variant('u', 0))
+            self.set('DiscoverableTimeout', self.GLib.Variant('u', VISIBLE_SECONDS))
+            self.set('Discoverable', self.GLib.Variant('b', True))
+            self.emit(event='visible', seconds=VISIBLE_SECONDS)
+            self.loop.run()
+        finally:
+            self.GLib.source_remove(watch)
+            for sub in subs:
+                self.bus.signal_unsubscribe(sub)
+            for prop in ('Discoverable', 'Pairable'):
+                try:
+                    self.set(prop, self.GLib.Variant('b', False))
+                except self.GLib.Error:
+                    pass
+            try:
+                self.call('/org/bluez', 'org.bluez.AgentManager1', 'UnregisterAgent',
+                          self.GLib.Variant('(o)', (self.path,)))
+            except self.GLib.Error:
+                pass
+            self.bus.unregister_object(registration)
+        return read_status(), True, ''
+
+
 def pair_without_agent(address):
     if device(read_status(), address) is None:
         # BlueZ forgets unpaired devices shortly after a scan ends; find it again.
@@ -380,6 +517,8 @@ def act(args):
         return read_status(), True, ''
     if action == 'power' and len(args) == 2 and args[1] in ('on', 'off'):
         return power(args[1] == 'on')
+    if action == 'visible' and len(args) == 1:
+        return visible()
     if action == 'scan' and len(args) <= 2:
         seconds = int(args[1]) if len(args) == 2 and args[1].isdigit() else 12
         seconds = max(3, min(seconds, 30))

@@ -1,0 +1,159 @@
+--- a/drivers/tee/qcomtee/qcomtee.h
++++ b/drivers/tee/qcomtee/qcomtee.h
+@@ -43,7 +43,7 @@
+ struct qcomtee_object *qcomtee_idx_erase(struct qcomtee_object_invoke_ctx *oic,
+ 					 u32 idx);
+ 
+-struct tee_shm_pool *qcomtee_shm_pool_alloc(void);
++struct tee_shm_pool *qcomtee_shm_pool_alloc(struct device *dev);
+ void qcomtee_msg_buffers_free(struct qcomtee_object_invoke_ctx *oic);
+ int qcomtee_msg_buffers_alloc(struct qcomtee_object_invoke_ctx *oic,
+ 			      struct qcomtee_arg *u);
+--- a/drivers/tee/qcomtee/call.c
++++ b/drivers/tee/qcomtee/call.c
+@@ -709,7 +709,7 @@
+ 	if (!qcomtee)
+ 		return -ENOMEM;
+ 
+-	pool = qcomtee_shm_pool_alloc();
++	pool = qcomtee_shm_pool_alloc(&pdev->dev);
+ 	if (IS_ERR(pool)) {
+ 		err = PTR_ERR(pool);
+ 
+--- a/drivers/tee/qcomtee/shm.c
++++ b/drivers/tee/qcomtee/shm.c
+@@ -5,6 +5,8 @@
+ 
+ #define pr_fmt(fmt) KBUILD_MODNAME ": " fmt
+ 
++#include <linux/dma-direct.h>
++#include <linux/dma-mapping.h>
+ #include <linux/firmware/qcom/qcom_tzmem.h>
+ #include <linux/mm.h>
+ 
+@@ -114,20 +116,100 @@
+ 	return 0;
+ }
+ 
++/*
++ * The SHM bridge needs physically contiguous memory, which the page
++ * allocator gives only up to MAX_PAGE_ORDER (4 MiB with 4K pages). A
++ * legacy trusted app is loaded from a memory object holding its whole ELF
++ * (the fingerprint app is 15 MiB), so larger buffers come from CMA through
++ * the DMA API.
++ */
++#define QCOMTEE_SHM_BUDDY_MAX (PAGE_SIZE << MAX_PAGE_ORDER)
++
++struct qcomtee_shm_pool {
++	struct tee_shm_pool pool;
++	struct device *dev;
++};
++
++static int qcomtee_shm_alloc_contiguous(struct device *dev,
++					struct tee_shm *shm, size_t size)
++{
++	size_t nr_pages = PAGE_ALIGN(size) / PAGE_SIZE;
++	struct page **pages;
++	struct page *page;
++	dma_addr_t dma;
++	unsigned int i;
++	int rc;
++
++	page = dma_alloc_pages(dev, nr_pages * PAGE_SIZE, &dma,
++			       DMA_BIDIRECTIONAL, GFP_KERNEL);
++	if (!page)
++		return -ENOMEM;
++
++	shm->kaddr = page_address(page);
++	shm->paddr = page_to_phys(page);
++	shm->size = nr_pages * PAGE_SIZE;
++	memset(shm->kaddr, 0, shm->size);
++
++	pages = kzalloc_objs(*pages, nr_pages);
++	if (!pages) {
++		rc = -ENOMEM;
++		goto err_free;
++	}
++	for (i = 0; i < nr_pages; i++)
++		pages[i] = page + i;
++	shm->pages = pages;
++	shm->num_pages = nr_pages;
++
++	rc = qcomtee_shm_register(shm->ctx, shm, pages, nr_pages,
++				  (unsigned long)shm->kaddr);
++	if (rc)
++		goto err_kfree;
++
++	return 0;
++
++err_kfree:
++	kfree(pages);
++	shm->pages = NULL;
++err_free:
++	dma_free_pages(dev, shm->size, page, dma, DMA_BIDIRECTIONAL);
++	shm->kaddr = NULL;
++
++	return rc;
++}
++
+ static int pool_op_alloc(struct tee_shm_pool *pool, struct tee_shm *shm,
+ 			 size_t size, size_t align)
+ {
++	struct qcomtee_shm_pool *qpool =
++		container_of(pool, struct qcomtee_shm_pool, pool);
++
++	if (PAGE_ALIGN(size) > QCOMTEE_SHM_BUDDY_MAX)
++		return qcomtee_shm_alloc_contiguous(qpool->dev, shm, size);
++
+ 	return tee_dyn_shm_alloc_helper(shm, size, align, qcomtee_shm_register);
+ }
+ 
+ static void pool_op_free(struct tee_shm_pool *pool, struct tee_shm *shm)
+ {
+-	tee_dyn_shm_free_helper(shm, qcomtee_shm_unregister);
++	struct qcomtee_shm_pool *qpool =
++		container_of(pool, struct qcomtee_shm_pool, pool);
++
++	if (shm->size <= QCOMTEE_SHM_BUDDY_MAX) {
++		tee_dyn_shm_free_helper(shm, qcomtee_shm_unregister);
++		return;
++	}
++
++	qcomtee_shm_unregister(shm->ctx, shm);
++	dma_free_pages(qpool->dev, shm->size, virt_to_page(shm->kaddr),
++		       phys_to_dma(qpool->dev, shm->paddr), DMA_BIDIRECTIONAL);
++	shm->kaddr = NULL;
++	kfree(shm->pages);
++	shm->pages = NULL;
+ }
+ 
+ static void pool_op_destroy_pool(struct tee_shm_pool *pool)
+ {
+-	kfree(pool);
++	kfree(container_of(pool, struct qcomtee_shm_pool, pool));
+ }
+ 
+ static const struct tee_shm_pool_ops pool_ops = {
+@@ -136,15 +218,16 @@
+ 	.destroy_pool = pool_op_destroy_pool,
+ };
+ 
+-struct tee_shm_pool *qcomtee_shm_pool_alloc(void)
++struct tee_shm_pool *qcomtee_shm_pool_alloc(struct device *dev)
+ {
+-	struct tee_shm_pool *pool;
++	struct qcomtee_shm_pool *qpool;
+ 
+-	pool = kzalloc_obj(*pool);
+-	if (!pool)
++	qpool = kzalloc_obj(*qpool);
++	if (!qpool)
+ 		return ERR_PTR(-ENOMEM);
+ 
+-	pool->ops = &pool_ops;
++	qpool->pool.ops = &pool_ops;
++	qpool->dev = dev;
+ 
+-	return pool;
++	return &qpool->pool;
+ }

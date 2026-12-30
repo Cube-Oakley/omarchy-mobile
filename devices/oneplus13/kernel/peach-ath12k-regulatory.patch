@@ -1,0 +1,28 @@
+--- a/drivers/net/wireless/ath/ath12k/wmi.c
++++ b/drivers/net/wireless/ath/ath12k/wmi.c
+@@ -6987,6 +6987,12 @@
+ 		 * not going to create new regd for it
+ 		 */
+ 		ret = ATH12K_REG_STATUS_VALID;
++		/* The firmware has answered (keeping its regd): release a
++		 * waiter for this radio, or every later regd update waits
++		 * out its full timeout.
++		 */
++		if (reg_info->phy_id < ab->num_radios)
++			pdev_idx = reg_info->phy_id;
+ 		goto mem_free;
+ 	}
+ 
+--- a/drivers/net/wireless/ath/ath12k/reg.c
++++ b/drivers/net/wireless/ath/ath12k/reg.c
+@@ -897,7 +897,9 @@
+ 		 * firmware retains the current regd. We print a failure info
+ 		 * and return from here.
+ 		 */
+-		ath12k_warn(ab, "Failed to set the requested Country regulatory setting\n");
++		ath12k_warn(ab, "Failed to set the requested Country regulatory setting (status %d, regd %c%c)\n",
++			    reg_info->status_code, reg_info->alpha2[0] ?: '?',
++			    reg_info->alpha2[1] ?: '?');
+ 		return ATH12K_REG_STATUS_DROP;
+ 	}
+ 

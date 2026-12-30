@@ -13,7 +13,16 @@
  *   fp-client serve SOCKET          the service for the shell (below)
  *
  * Touches come from the touchscreen (TOUCH, /dev/input/event1 by default),
- * in panel pixels like the HAL's sensor location. A touch on the sensor is
+ * in panel pixels like the HAL's sensor location (TOUCH_SCALE divides a
+ * touchscreen that reports finer units; PANEL=W,H and SENSOR=X,Y,R override the Pixel's
+ * sensor circle; BOARD_TOUCH names a board driver's attribute that also
+ * takes "1 X Y" and "0", as the OnePlus 13's oneplus13-fp does;
+ * TOUCH_EVENTS=board uses only that driver's events, for ultrasonic HALs
+ * whose framework pointer callbacks invoke factory tests. BOARD_TOUCH_MODE
+ * optionally gates driver finger-down events with the HAL's fp_enable file;
+ * BOARD_UI_READY names the driver's UI visibility attribute, kept ready
+ * across finger lifts until the operation ends. LHBM set
+ * empty skips the circle, for a sensor that needs no light). A touch on the sensor is
  * passed on (onPointerDownWithContext), the circle lit (LHBM, the
  * pixel_scanout.lhbm parameter at LHBM) and the HAL told it is lit
  * (onUiReady) once the panel has had a frame to show it (LHBM_SETTLE_MS),
@@ -34,6 +43,7 @@
  *     -o fp-client fp-client.c -L LIBS -lbinder_ndk -lc
  * where LIBS holds the runtime's system/lib64 libc.so and libbinder_ndk.so.
  */
+#include <errno.h>
 #include <fcntl.h>
 #include <poll.h>
 #include <stdarg.h>
@@ -63,6 +73,8 @@ typedef struct {
 extern void __libc_init(void *raw_args, void (*onexit)(void),
 			int (*slingshot)(int, char **, char **),
 			structors_array_t const *const structors) __attribute__((noreturn));
+/* This executable links Bionic, including when built with glibc headers. */
+extern int *__errno(void);
 int main(int argc, char **argv, char **envp);
 
 /* The linker runs DT_INIT_ARRAY itself for a dynamic executable. */
@@ -172,6 +184,7 @@ static const char *const acquired_names[] = {
 	"TOO_FAST", "VENDOR", "START", "TOO_DARK", "TOO_BRIGHT", "IMMOBILE",
 	"RETRYING_CAPTURE", "LIFT_TOO_SOON", "POWER_PRESS",
 };
+#define ERROR_CANCELED	5
 static const char *const error_names[] = {
 	"UNKNOWN", "HW_UNAVAILABLE", "UNABLE_TO_PROCESS", "TIMEOUT", "NO_SPACE",
 	"CANCELED", "UNABLE_TO_REMOVE", "VENDOR", "BAD_CALIBRATION", "POWER_PRESS",
@@ -593,10 +606,28 @@ static const char *lhbm_path = "/sys/module/pixel_scanout/parameters/lhbm";
 static int lhbm_settle_ms = 120;	/* a frame at the panel's 10 Hz idle */
 static int touch_fd = -1;
 static float sensor_x = 717, sensor_y = 2360, sensor_r = 121;
+static int touch_scale = 1;
+static const char *board_touch;
+static const char *board_touch_mode;
+static const char *board_ui_ready;
+static bool board_events_only;
+
+static void board_ui(bool ready)
+{
+	if (!board_ui_ready) return;
+	int fd = open(board_ui_ready, O_WRONLY | O_CLOEXEC);
+	if (fd < 0 || write(fd, ready ? "1" : "0", 1) != 1)
+		say("cannot write %s", board_ui_ready);
+	if (fd >= 0) close(fd);
+}
 
 static bool lhbm(bool on)
 {
-	int fd = open(lhbm_path, O_WRONLY | O_CLOEXEC);
+	int fd;
+
+	if (!*lhbm_path)
+		return false;
+	fd = open(lhbm_path, O_WRONLY | O_CLOEXEC);
 	bool ok = fd >= 0 && write(fd, on ? "1" : "0", 1) == 1;
 
 	if (!ok)
@@ -625,20 +656,45 @@ static int64_t now_ms(void)
 
 static void pointer(bool down)
 {
-	AParcel *in = begin(session);
+	AParcel *in = board_events_only ? NULL : begin(session);
 	int64_t time = now_ms();
 
-	write_pointer(in, touch_x, touch_y, time);
+	if (in)
+		write_pointer(in, touch_x, touch_y, time);
+	bool board_enabled = true;
+	if (board_touch_mode && down) {
+		char enabled = 0;
+		int fd = open(board_touch_mode, O_RDONLY | O_CLOEXEC);
+		if (fd >= 0) { if (read(fd, &enabled, 1) != 1) enabled = 0; close(fd); }
+		board_enabled = enabled == '1';
+	}
+	/* fp_enable gates the extra driver events, never normal touchscreen
+	 * input or the framework pointer callbacks that rearm a capture. */
+	if (board_touch && board_enabled) {
+		char line[32];
+		int fd = open(board_touch, O_WRONLY | O_CLOEXEC);
+		int n = down ? snprintf(line, sizeof(line), "1 %d %d", touch_x, touch_y) :
+			       snprintf(line, sizeof(line), "0");
+
+		if (fd < 0 || write(fd, line, n) != n)
+			say("cannot write %s", board_touch);
+		if (fd >= 0)
+			close(fd);
+	}
 	if (down) {
 		say("finger down at (%d, %d)", touch_x, touch_y);
-		call_void(session, S_ON_POINTER_DOWN_WITH_CONTEXT, in, "onPointerDown");
+		if (in)
+			call_void(session, S_ON_POINTER_DOWN_WITH_CONTEXT, in, "onPointerDown");
 		/* The panel takes the circle at its next frame. */
 		if (lhbm(true))
 			usleep(lhbm_settle_ms * 1000);
-		call_void(session, S_ON_UI_READY, begin(session), "onUiReady");
+		if (!board_events_only)
+			call_void(session, S_ON_UI_READY, begin(session), "onUiReady");
+		board_ui(true);
 	} else {
 		say("finger up");
-		call_void(session, S_ON_POINTER_UP_WITH_CONTEXT, in, "onPointerUp");
+		if (in)
+			call_void(session, S_ON_POINTER_UP_WITH_CONTEXT, in, "onPointerUp");
 		lhbm(false);
 	}
 	finger = down;
@@ -657,9 +713,9 @@ static void touch_events(void)
 			else if (touch_slot)
 				continue;
 			else if (ev[i].code == 0x35)
-				touch_x = ev[i].value;
+				touch_x = ev[i].value / touch_scale;
 			else if (ev[i].code == 0x36)
-				touch_y = ev[i].value;
+				touch_y = ev[i].value / touch_scale;
 			else if (ev[i].code == 0x39)
 				touch_down = ev[i].value >= 0;
 		} else if (ev[i].type == 0 && ev[i].code == 0) {	/* SYN_REPORT */
@@ -712,6 +768,7 @@ static void finish(void)
 	}
 	if (session && call_void(session, S_CLOSE, begin(session), "close"))
 		wait_for(2000, closed, 1, NULL);
+	board_ui(false);
 }
 
 /* --- The auth token for enrollment --- */
@@ -805,31 +862,58 @@ static int from_hex(const char *hex, void *data, size_t size)
 
 static void load_credential(void)
 {
-	char text[640] = "", *kind, *length, *hex;
-	int fd = open(CREDENTIAL, O_RDONLY | O_CLOEXEC), n;
+	char text[640], *kind, *length, *hex, *end;
+	int8_t legacy[sizeof(credential_handle.data) + 1];
+	int fd = open(CREDENTIAL, O_RDONLY | O_CLOEXEC | O_NOFOLLOW), n;
+	int open_error = fd < 0 ? *__errno() : 0;
+	long digits;
 
-	n = fd >= 0 ? read(fd, text, sizeof(text) - 1) : -1;
-	if (fd >= 0)
-		close(fd);
 	strcpy(credential_kind, "none");
 	credential_length = 0;
 	credential_handle.length = -1;
-	kind = n > 0 ? strtok(text, " \n") : NULL;
-	length = kind ? strtok(NULL, " \n") : NULL;
-	hex = length ? strtok(NULL, " \n") : NULL;
-	if (hex && (!strcmp(kind, "none") || !strcmp(kind, "pin") || !strcmp(kind, "password"))) {
-		credential_handle.length = from_hex(hex, credential_handle.data,
-						    sizeof(credential_handle.data));
-		strcpy(credential_kind, kind);
-		credential_length = atoi(length);
+	if (fd < 0) {
+		if (open_error != ENOENT)
+			goto invalid;
+		/* Only an absent file permits the pre-service lab migration. */
+		fd = open(LAB_HANDLE, O_RDONLY | O_CLOEXEC | O_NOFOLLOW);
+		if (fd < 0) {
+			if (*__errno() == ENOENT)
+				return;
+			goto invalid;
+		}
+		n = read(fd, legacy, sizeof(legacy));
+		close(fd);
+		if (n <= 0 || n > (int)sizeof(credential_handle.data))
+			goto invalid;
+		memcpy(credential_handle.data, legacy, n);
+		credential_handle.length = n;
 		return;
 	}
-	/* The lab's handle, for the stand-in, from before CREDENTIAL. */
-	fd = open(LAB_HANDLE, O_RDONLY | O_CLOEXEC);
-	n = fd >= 0 ? read(fd, credential_handle.data, sizeof(credential_handle.data)) : -1;
-	if (fd >= 0)
-		close(fd);
-	credential_handle.length = n > 0 ? n : -1;
+	n = read(fd, text, sizeof(text));
+	close(fd);
+	if (n <= 0 || n >= (int)sizeof(text) || memchr(text, '\0', n))
+		goto invalid;
+	text[n] = '\0';
+	kind = strtok(text, " \n");
+	length = kind ? strtok(NULL, " \n") : NULL;
+	hex = length ? strtok(NULL, " \n") : NULL;
+	if (!hex || strtok(NULL, " \n") ||
+	    (strcmp(kind, "none") && strcmp(kind, "pin") && strcmp(kind, "password")))
+		goto invalid;
+	digits = strtol(length, &end, 10);
+	if (!*length || *end || (strcmp(kind, "pin") ? digits != 0 : digits < 4 || digits > 64))
+		goto invalid;
+	credential_handle.length = from_hex(hex, credential_handle.data, sizeof(credential_handle.data));
+	if (credential_handle.length <= 0)
+		goto invalid;
+	strcpy(credential_kind, kind);
+	credential_length = digits;
+	return;
+invalid:
+	/* Never publish "none" for an unreadable or damaged credential. The
+	 * shell retains its last credential while this service is unavailable. */
+	say("Cannot read credential state; refusing to start the unlock service");
+	exit(1);
 }
 
 static bool save_credential(const char *kind, int length, const struct bytes *handle)
@@ -1092,8 +1176,7 @@ static int remove_finger(int32_t id, int32_t user)
  * 6 online while the trusted app works: it pins itself to them, and they are
  * offline while the screen is dark. */
 #define MAX_CLIENTS	8
-#define PANEL_WIDTH	1440
-#define PANEL_HEIGHT	3120
+static int panel_width = 1440, panel_height = 3120;
 
 struct client {
 	int fd;
@@ -1180,11 +1263,14 @@ static void send_status(struct client *client)
 
 	for (int i = 0; i < finger_count && n < sizeof(list); i++)
 		n += snprintf(list + n, sizeof(list) - n, "%s%d", i ? "," : "", fingers[i]);
+	/* light: whether the sensor needs the screen to light the finger (the
+	 * Pixel's optical one, through LHBM); the OnePlus 13's ultrasonic one
+	 * reads a finger on a dark panel. */
 	reply(client, "{\"event\":\"status\",\"credential\":\"%s\",\"length\":%d,\"fingers\":[%s],"
-	      "\"sensor\":{\"x\":%d,\"y\":%d,\"r\":%d},\"panel\":[%d,%d],\"operation\":\"%s\","
+	      "\"sensor\":{\"x\":%d,\"y\":%d,\"r\":%d},\"light\":%s,\"panel\":[%d,%d],\"operation\":\"%s\","
 	      "\"pinRequired\":%s,\"pinReason\":\"%s\",\"lockout\":\"%s\"}",
 	      credential_kind, credential_length, list, (int)sensor_x, (int)sensor_y,
-	      (int)sensor_r, PANEL_WIDTH, PANEL_HEIGHT, operation_names[operation],
+	      (int)sensor_r, *lhbm_path ? "true" : "false", panel_width, panel_height, operation_names[operation],
 	      pin_required() ? "true" : "false",
 	      !pin_required() ? "none" : strong_auth_at < 0 ? "restart" : "timeout", lockout_state());
 }
@@ -1209,6 +1295,7 @@ static void end_operation(void)
 	if (finger)
 		pointer(false);
 	operation = OP_NONE;
+	board_ui(false);
 	owner = NULL;
 	cancel_signal = NULL;
 	if (pending.operation != OP_NONE) {
@@ -1340,8 +1427,14 @@ static void hal_event(const struct event *e)
 		send_status(NULL);
 		break;
 	case CB_ERROR:
-		reply(owner, "{\"event\":\"error\",\"error\":\"%s\",\"vendor\":%d}",
-		      NAME(error_names, e->a), e->b);
+		/* The cancel of a takeover (start() with an operation running) is
+		 * not the client's news when the next operation is its own: it
+		 * gets that one's "started". A lock screen that asks again on
+		 * CANCELED otherwise restarted authentication every 30 ms for good
+		 * (the OnePlus 13, October 19: 32 000 times, no finger read). */
+		if (!(e->a == ERROR_CANCELED && pending.operation != OP_NONE && pending.client == owner))
+			reply(owner, "{\"event\":\"error\",\"error\":\"%s\",\"vendor\":%d}",
+			      NAME(error_names, e->a), e->b);
 		end_operation();
 		break;
 	case CB_ENROLLMENTS_REMOVED:
@@ -1379,6 +1472,28 @@ static void set_credential(struct client *client, const char *kind, const char *
 	}
 	current = held_secret(&old);
 	result = gk_enroll(&current, &desired, kind, !strcmp(kind, "pin") ? desired.length : 0);
+	/* With none set, gatekeeper holds only the stand-in, which protects
+	 * nothing. When it no longer takes the stand-in's handle (the OnePlus
+	 * 13's from October 14 failed with KeyMint's -30, verification failed,
+	 * by the 19th), the credential is enrolled afresh: a new secure user
+	 * ID, so fingers enrolled before are best enrolled again. It must then
+	 * verify, or the phone goes back to none rather than to a credential
+	 * nothing can unlock. */
+	if (result == -1 && !strcmp(credential_kind, "none") && credential_handle.length > 0) {
+		struct bytes kept = credential_handle;
+		struct hat hat;
+
+		say("gatekeeper refused the stand-in's handle; enrolling the %s afresh", kind);
+		credential_handle.length = -1;
+		result = gk_enroll(&current, &desired, kind, !strcmp(kind, "pin") ? desired.length : 0);
+		if (result) {
+			credential_handle = kept;
+		} else if (gk_verify(0, &desired, &hat)) {
+			say("the new %s does not verify; back to none", kind);
+			save_credential("none", 0, &kept);
+			result = -1;
+		}
+	}
 	if (result)
 		reply(client, "{\"event\":\"credential\",\"ok\":false,\"error\":\"%s\"}",
 		      result == -2 ? "THROTTLED" : "WRONG_CREDENTIAL");
@@ -1489,7 +1604,7 @@ static void command(struct client *client, char *line)
 		x = atoi(word[1]);
 		y = atoi(word[2]);
 		if (operation != OP_NONE && owner == client && !finger &&
-		    x >= 0 && x < PANEL_WIDTH && y >= 0 && y < PANEL_HEIGHT) {
+		    x >= 0 && x < panel_width && y >= 0 && y < panel_height) {
 			touch_x = x;
 			touch_y = y;
 			pointer(true);
@@ -1557,6 +1672,7 @@ static int serve(const char *path)
 	unlink(path);
 	umask(077);
 	if (listener < 0 || bind(listener, (struct sockaddr *)&address, sizeof(address)) ||
+	    chmod(path, 0600) ||
 	    listen(listener, 4)) {
 		say("cannot listen on %s", path);
 		return 1;
@@ -1628,6 +1744,34 @@ int main(int argc, char **argv, char **envp)
 		lhbm_path = path;
 	if (settle)
 		lhbm_settle_ms = atoi(settle);
+	if (getenv("TOUCH_SCALE") && atoi(getenv("TOUCH_SCALE")) > 0)
+		touch_scale = atoi(getenv("TOUCH_SCALE"));
+	if (getenv("PANEL")) {
+		char *end;
+		long width = strtol(getenv("PANEL"), &end, 10), height = 0;
+		if (*end == ',') height = strtol(end + 1, &end, 10);
+		if (*end || width <= 0 || height <= 0 || width > 32768 || height > 32768) {
+			say("PANEL must be W,H in pixels");
+			return 1;
+		}
+		panel_width = width;
+		panel_height = height;
+	}
+	if (getenv("SENSOR")) {	/* X,Y,R; strtof: glibc's headers rename sscanf */
+		char *end = getenv("SENSOR");
+
+		sensor_x = strtof(end, &end);
+		sensor_y = strtof(end + (*end == ','), &end);
+		sensor_r = strtof(end + (*end == ','), &end);
+	}
+	board_touch = getenv("BOARD_TOUCH");
+	board_touch_mode = getenv("BOARD_TOUCH_MODE");
+	board_ui_ready = getenv("BOARD_UI_READY");
+	board_events_only = getenv("TOUCH_EVENTS") && !strcmp(getenv("TOUCH_EVENTS"), "board");
+	if (board_events_only && (!board_touch || !*board_touch)) {
+		say("TOUCH_EVENTS=board requires BOARD_TOUCH");
+		return 1;
+	}
 	touch_fd = open(touch ? touch : "/dev/input/event1", O_RDONLY | O_CLOEXEC | O_NONBLOCK);
 	fingerprint_class = AIBinder_Class_define("android.hardware.biometrics.fingerprint.IFingerprint",
 						  no_data, no_destroy, not_local);

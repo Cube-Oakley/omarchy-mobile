@@ -125,6 +125,50 @@ with BlueZ without initiating any remote pairing. Its `python-gobject`
 dependency was installed from signed Arch Linux ARM packages alongside
 `bluez` and `bluez-utils`.
 
+## Peripheral patch and in-band sleep
+
+Ganges puts the UART behind a peripheral ("Peri") core, shared with UWB,
+that runs its own ROM. Unpatched, it answers the host's IBS wakes but never
+sleeps on its own: no SLEEP_IND or WAKE_IND ever arrived, so the controller
+kept its UART side awake and suspend relied on luck. The stock HAL
+(`android.hardware.bluetooth@1.0-impl-qti.so`, `PeriPatchDLManager`)
+patches the peripheral before the BT core, and
+`kernel/peach-bluetooth-peri-patch.patch` (`peach_peri_patch=1`, now in the
+startup script) does the same, in RAM only:
+
+- Commands: `31 00 f0 ff <len> <payload>` for EDL requests (subcommand,
+  flag 0 for the peripheral, data) and `31 00 f1 ff <len> <payload>` for
+  management (the existing baud command is subcommand 2 here). Events:
+  `34 00 ff <len> f0 ...`, now parsed instead of failing frame reassembly;
+  EDL replies carry a status byte (0 is success; the HAL's table names the
+  rest, e.g. 0x10 TYPE_ERROR, 0x14 ID_ERROR).
+- Sequence: version (`05`), deactivate BT (`f1`: `00 01 00`), patch
+  arbitration (`08 00 00`), patch config (`07 00 00 00 00 00`), the ELF
+  patch `gngperifw20.mbn` and NVM `gngperinv20.bin` in 243-byte segments
+  (`06 00 <len> <data>`, every segment answered), peripheral reset (`f1`:
+  `03`), wake, version again, activate BT (`00 01 01`). The NVM's tag 17
+  baud byte is set to the running 3 Mbaud, the only edit the HAL makes.
+  Without arbitration the peripheral rejects the patch (status 0x0c, or
+  ID/type errors per segment).
+- Result: the peripheral reports patch 0x7fab (ROM 0x6d58), the BT patch
+  follows as before, and both directions now sleep when idle (the
+  controller sent 34 SLEEP_INDs and 33 WAKE_INDs over a scan and idle
+  minute); LE scanning works. A failed peripheral patch is logged and the
+  ROM peripheral is kept.
+
+Wake from suspend: image `native-persistent58-btwake` gives UART14 the RX
+line (TLMM 27, PDC 84) as a falling-edge wake interrupt and sleep pin states
+as upstream sc7280 boards do (RTS pulled low so the controller may send, RX
+pulled up), and `kernel/peach-bluetooth-wakeup.patch` reports the UART's
+wake capability to the Bluetooth core (upstream's `qca_wakeup` asks the
+serdev controller device, which is never wakeup-capable). A 30 s suspend
+with Bluetooth and Wi-Fi on passed: no spurious wake, both radios working
+after. Not yet tested: BLE traffic actually waking the phone (needs a peer
+device). For phone keys note that the kernel's `hci_suspend_sync`
+disconnects every link on suspend and only rescans for wake-allowed
+devices; keeping an LE link through sleep needs the opt-in kernel change
+described below (October 20).
+
 ## Startup and recovery
 
 The verified package lives in `/opt/oneplus13-bluetooth`. Its manifest covers
@@ -145,3 +189,127 @@ Private source copies, extracted firmware, build manifests and probe logs
 are under `out/bluetooth-survey`; the alias-only image is under
 `out/native-persistent20-bt-uart`. Firmware, identities, nearby-device records
 and binary packages are private ignored artifacts.
+
+## Waking from sleep on a nearby device (October 19: works)
+
+The phone key needs the phone, asleep, to notice the car's advertisements.
+Linux has the mechanism: at suspend, `hci_suspend_sync` keeps an LE passive
+scan limited to the accept list's devices that carry the remote-wakeup flag,
+and the controller's report wakes the host through its UART's wake line
+(`898000.serial:wakeup`, TLMM GPIO 27, PDC pin 84). Tested with the laptop
+as the "car", no pairing:
+
+```
+btmgmt add-device -a 0 -t 1 ADDR      # background scan for ADDR (LE public)
+btmgmt set-flags -f 1 -t 1 ADDR       # remote wakeup
+```
+
+- The first try (00:30) slept through 30 s of the laptop's advertising.
+  Not a broken path: the kernel's suspend scan listens 11.25 ms every
+  1.28 s (`DISCOV_LE_SCAN_WIN_SLOW1`/`INT_SLOW1`, MGMT system configuration
+  0x0010/0x000f) and BlueZ advertises every 1.28 s by default, so about 0.2
+  reports were to be expected in that time.
+- With the laptop advertising every 100 ms and the suspend scan at 30 ms
+  every 60 ms (`btmgmt set-sysconfig -v 000f:2:6000 0010:2:3000`), the
+  phone woke the moment the advertising began ("woke": "bluetooth", IRQ
+  197), and again at each sleep after while it went on.
+
+So the OS side of a phone key is: the car's address as a wake device (its
+app adds it through MGMT, or BlueZ's `WakeAllowed` for a paired device) and
+a suspend scan quick enough for a walk-up. The scan only runs while a wake
+device is listed. The car app itself lives elsewhere.
+
+Its cost asleep (`scripts/plugged-sleep-ble.sh`, 20 minutes each, back to
+back, dark): 44 mA with a wake device at the kernel's suspend scan, 41 mA
+at 30 ms every 300 ms (Android's low-power scan duty), 44 mA right after
+with no wake device at all. So nothing measurable (the counter's steps make
+it +-3 mA): a 10% suspend scan, which hears a car advertising every 100 ms
+within about a second, is affordable. (The same dark sleep read 32 mA
+three hours earlier: these numbers drift over a night, so only runs next to
+each other compare.)
+
+## Keeping a phone-key connection through sleep (October 20)
+
+The installed phone-key daemon had disabled advertising wake after connecting,
+assuming the link would survive sleep. A `btmon` trace of a bounded suspend
+proved the opposite: Linux sent `Disconnect` before suspend, and the daemon
+only established a new session after an unrelated wake.
+
+`kernel/bluetooth-suspend-keep-wake-le.patch` adds the default-off Bluetooth
+module parameter `suspend_keep_wake_le`. On a controller with a working wake
+callback, it retains established LE connections whose connection parameters
+carry `HCI_CONN_FLAG_REMOTE_WAKEUP`. Other connections still disconnect;
+power-off always disconnects everything. It keeps Disconnection Complete
+events enabled while any link remains, so losing the car can wake the host
+to resume discovery. Incoming GATT traffic wakes through the existing UART
+RX interrupt.
+
+The OnePlus startup opts in when the installed module offers the parameter.
+The session adapter now accepts three modes:
+
+- `ble-wake on ADDRESS public|random`: report advertisements and allow wake.
+- `ble-wake connected ADDRESS public|random`: require enabled kernel retention,
+  select direct-connection policy (no advertisement reports while connected),
+  and retain the remote-wakeup flag.
+- `ble-wake off ADDRESS public|random`: remove the device registration.
+
+A test client selected `connected` after connecting, restored `on` after
+link loss and retried a previously working connection after one second.
+It kept wake enabled throughout and surfaced any configuration failures.
+
+Built against the matching `out/linux-op13-p21` headers and Bluetooth source;
+the original `bluetooth.ko` matched the installed module byte for byte.
+The replacement was loaded without rebooting or flashing. A repeat probe
+slept 22 seconds until the RTC alarm, with no HCI disconnect and the same
+authenticated connection before and after.
+
+A battery test kept the authenticated peripheral link while asleep. The
+sleep trace showed `898000.serial:wakeup msmgpio`, IRQ 197. The adapter can
+also classify a UART wake as network traffic if mobile data arrives at
+the same time. Loss of range and long-term power cost remain unmeasured.
+
+## No suspend scan for a kept link (October 22)
+
+During a test with a nearby BLE peripheral, the host woke eight times
+in 43 seconds despite no traffic on the connected link. A btmon trace
+showed background scanning for a second paired device. The connected
+peripheral was still on the accept list and continued advertising. Its
+LE Extended Advertising Report woke the host on each suspend. Upstream
+normally disconnects all links first.
+
+`kernel/bluetooth-suspend-no-scan-for-kept-links.patch`, on top of the
+keep-wake patches: in a suspend that keeps links, a connected device leaves
+the accept list (its link wakes the host by itself). Built in
+`out/car-audio-20261021` (srcversion 3F3C6AA3E3358F1C2351DCA) and installed
+with its `install.sh` from `/root/op13-dev/bt-noscan-update` (the previous
+module in its `backup/`). The same two-minute sleep on the charger: 15
+advertising reports and 5 Bluetooth wakes before, none after (sleeps of
+49 s and 95 s), the peripheral stayed connected.
+
+## Bluetooth audio through suspend (October 21)
+
+A btmon trace of the classic audio link showed several separate problems.
+
+- **Auto-connect.** BlueZ gives the remote-wakeup flag only to devices whose
+  profile declares wake support (keyboards), so the car's classic address
+  had none and a sleeping phone did not page-scan for it. BlueZ patch 0003
+  (`adapter/userspace/bluez`) declares it for bonded A2DP sinks (cars,
+  headphones); `WakeAllowed` turns it off per device.
+- **The link through sleep.** The car then connected by itself, and the
+  next suspend tore the link down ("terminated by local host for suspend").
+  `kernel/bluetooth-suspend-keep-wake-acl.patch`, on top of the LE patch
+  and under the same parameter, keeps an established ACL link with the
+  wake flag as well; AVRCP, HFP or a stream starting wakes the host. Built
+  in `out/car-audio-20261021` and installed in
+  `/opt/oneplus13-bluetooth/RELEASE/` (the LE-only module is in
+  `/root/op13-dev/car-audio-update/backup/`).
+- **Play state, progress, titles.** The car set the addressed player to the
+  one already addressed; bluetoothd answered with the player id
+  byte-swapped and rejected every pending notification, and the car never
+  registered again for play status or the track (BlueZ 0002).
+- **Album art.** With that fixed, the car read the cover art's properties
+  and left: they gave the pixel size as `200x200`, where BIP writes
+  `200*200` (BlueZ 0004).
+
+With the changes, the test system reconnected automatically, kept the link
+through sleep and displayed playback state, progress and album art.

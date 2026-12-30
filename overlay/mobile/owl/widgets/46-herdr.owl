@@ -1,0 +1,409 @@
+widget "herdr" {
+  size: 6x7
+  minSize: 3x3
+  padding: 10
+
+  meta {
+    owl: 11
+    version: "2.0"
+    category: "dev"
+    description: "Your coding agents in herdr (herdr.dev), here and on saved SSH machines: one agent's screen live on the tile, a chip per agent to switch, and a bar to talk to it."
+  }
+
+  // One line per machine: its name, a tab, its profile id (none for this one), a tab and herdr's
+  // session snapshot as JSON; nothing after the tabs when it can't be reached. Saved machines come
+  // from `herdr machine add <ssh-host>`; a disabled one is skipped.
+  source herdr = cmd("""
+    command -v herdr >/dev/null 2>&1 || { echo missing; exit 0; }
+    tab="$(printf '\t')"
+    printf 'Local%s%s%s\n' "$tab" "$tab" "$(timeout 8 herdr api snapshot 2>/dev/null | tr -d '\n')"
+    herdr machine list 2>/dev/null | while IFS="$tab" read -r id label target session state; do
+      [ "$state" = enabled ] || continue
+      printf '%s%s%s%s%s\n' "$label" "$tab" "$id" "$tab" "$(timeout 15 herdr --machine "$id" api snapshot 2>/dev/null | tr -d '\n')"
+    done
+  """) every 10s timeout 60s
+
+  // The selected agent, as "<machine id or local>|<pane id>", kept across restarts.
+  state sel = "" persist
+  // The text size of the agent's screen, and whether the key row shows while nobody's asked anything.
+  state fs = 10 persist
+  state keys = false
+  // What the last message or key sent answered (its exit code and a number of its own on the first
+  // line), and the number of the one on its way.
+  state sendOut = null
+  state waitFor = 0
+
+  let missing = trim(herdr ?? "") == "missing"
+  let machines = lines(herdr ?? "").filter(l => contains(l, "\t")).map(l => {
+    name: split(l, "\t")[0],
+    id: split(l, "\t")[1],
+    key: split(l, "\t")[1] == "" ? "local" : split(l, "\t")[1],
+    snap: startsWith(split(l, "\t")[2] ?? "", "{") ? parseJson(split(l, "\t")[2]).result.snapshot : null
+  })
+  // Every workspace with its machine, its agents, and the pane it shows when it has none.
+  let spaces = flatten(machines.map(m => (m.snap.workspaces ?? []).sortBy(w => w.number).map(w => {
+    m: m,
+    w: w,
+    agents: (m.snap.panes ?? []).filter(p => p.workspace_id == w.workspace_id && p.agent != null),
+    focus: ((m.snap.layouts ?? []).find(t => t.tab_id == w.active_tab_id) ?? {}).focused_pane_id
+  })))
+  // What can be selected: each agent, and a workspace without one as its shell.
+  let entries = flatten(spaces.map(x => (len(x.agents) > 0 ? x.agents : (x.m.snap.panes ?? []).filter(p => p.pane_id == x.focus)).map((p, i) => {
+    key: "${x.m.key}|${p.pane_id}",
+    mid: x.m.id,
+    mkey: x.m.key,
+    machine: x.m.name,
+    ws: x.w.number,
+    label: x.w.label ?? "",
+    pane: p.pane_id,
+    agent: p.agent,
+    kind: p.agent != null ? "agent" : "pane",
+    status: p.agent != null ? p.agent_status ?? "unknown" : "shell",
+    title: p.terminal_title_stripped ?? "",
+    cwd: last(split(p.foreground_cwd ?? p.cwd ?? "", "/")) ?? "",
+    tag: len(x.agents) > 1 ? sub("abcdefghijklmnopqrstuvwxyz", i, i + 1) : ""
+  })))
+  let agents = entries.filter(e => e.agent != null)
+  let blocked = count(agents, a => a.status == "blocked")
+  let working = count(agents, a => a.status == "working")
+  let done = count(agents, a => a.status == "done")
+  // Who to show when nothing is picked: whoever waits for you, then whoever works, then the rest.
+  let best = entries.sortBy(e => e.status == "blocked" ? 0 : e.status == "working" ? 1 : e.status == "done" ? 2 : e.agent != null ? 3 : 4)[0]
+  let picked = entries.find(e => e.key == sel)
+  // A machine that didn't answer this time keeps its agent picked.
+  let selAway = sel != "" && any(machines, m => m.snap == null && startsWith(sel, m.key + "|"))
+  let cur = picked ?? (selAway ? null : best)
+  when picked == null && !selAway && best != null { sel = best.key }
+  on sel { sendOut = null; waitFor = 0 }
+
+  // The selected pane's screen as it shows now (never more than its viewport: herdr would scroll an
+  // idle agent's own history to read more), with its state and key on the first line.
+  let readScript = """
+    hd() { if [ -n "$1" ]; then m=$1; shift; herdr --machine "$m" "$@"; else shift; herdr "$@"; fi; }
+    t=$(mktemp) || exit 0
+    [ "$3" = agent ] && hd "$1" agent get "$2" >"$t" 2>/dev/null &
+    s=$(hd "$1" "$3" read "$2" --source visible --lines 80 2>&1); r=$?
+    wait
+    printf '%s %s %s\n' "$r" "$4" "$(grep -o '"agent_status":"[a-z]*"' "$t" | head -n 1 | cut -d'"' -f4)"
+    rm -f "$t"
+    printf '%s\n' "$s"
+  """
+  // A message: an agent gets it as a prompt (typed and submitted, refused while it waits for an
+  // answer), a shell as a command line. Keys go as herdr names them (enter, esc, up, 1, ...).
+  let sendScript = """
+    hd() { if [ -n "$1" ]; then m=$1; shift; herdr --machine "$m" "$@"; else shift; herdr "$@"; fi; }
+    if [ "$3" = agent ]; then o=$(hd "$1" agent prompt "$2" "$4" 2>&1); else o=$(hd "$1" pane run "$2" "$4" 2>&1); fi
+    r=$?
+    printf '%s %s\n%s\n' "$r" "$5" "$o"
+  """
+  let keyScript = """
+    hd() { if [ -n "$1" ]; then m=$1; shift; herdr --machine "$m" "$@"; else shift; herdr "$@"; fi; }
+    o=$(hd "$1" "$3" send-keys "$2" "$4" 2>&1)
+    printf '%s %s\n%s\n' "$?" "$5" "$o"
+  """
+  let target = cur == null ? null : "set -- ${sh(cur.mid)} ${sh(cur.pane)} ${sh(cur.kind)} ${sh(cur.key)}; "
+
+  source screenText = cmd(target == null ? null : target + readScript) every 2s timeout 15s
+
+  // split, not lines(): blank lines are kept, as paragraphs on its screen.
+  let shot = split(screenText ?? "", "\n")
+  let head = words(shot[0] ?? "")
+  // The screen read is the selected pane's (a switch shows the new one a moment later).
+  let fresh = cur != null && head[1] == cur.key
+  let readOk = fresh && head[0] == "0"
+  let agentState = cur == null ? "" : cur.agent == null ? "shell" : fresh && len(head) > 2 ? head[2] : cur.status
+  let raw = fresh ? drop(shot, 1) : []
+  // Blank runs as one blank line, none at either end; newest first, for a list that grows upward.
+  let kept = raw.filter((l, i) => trim(l) != "" || (i > 0 && trim(raw[i - 1]) != ""))
+  let trimmed = len(kept) > 0 && trim(kept[0]) == "" ? drop(kept, 1) : kept
+  // Agents' own bullets that phone fonts often lack, as their nearest common shapes.
+  let shown = reverse(len(trimmed) > 0 && trim(last(trimmed)) == "" ? take(trimmed, len(trimmed) - 1) : trimmed)
+    .map(l => replace(replace(replace(replace(replace(l, "⏺", "●"), "⎿", "└"), "⏵", "▸"), "⏸", "‖"), "⏹", "■"))
+  let readError = fresh && !readOk ? (parseJson(join(raw, "")).error.message ?? trim(join(raw, " "))) : null
+
+  let sent = lines(sendOut ?? "")
+  let sendCode = words(sent[0] ?? "")[0]
+  let sending = waitFor != 0 && (words(sent[0] ?? "")[1] ?? "") != "${waitFor}"
+  let sendError = sending || sendOut == null || sendCode == "0" ? null : parseJson(join(drop(sent, 1), "")).error.message ?? trim(join(drop(sent, 1), " "))
+
+  let compact = (tileHeight ?? 400) < 300
+  let narrow = (tileWidth ?? 400) < 300
+  let showKeys = cur != null && (agentState == "blocked" || keys)
+  let manyMachines = count(machines, m => any(entries, e => e.mkey == m.key && e.agent != null)) > 1
+
+  component Dot(st, px = 10) {
+    Text {
+      text: st == "working" ? "◆" : "●"
+      fontSize: px
+      color: st == "blocked" ? red : st == "working" ? accent : st == "done" ? green : st == "shell" ? alpha(muted, 0.6) : muted
+    }
+  }
+
+  // A chip in the strip: the agent's state, its workspace's number and name.
+  component Chip(e) {
+    Row {
+      gap: 5
+      align: center
+      padding: [8, 4]
+      background: cur != null && e.key == cur.key ? alpha(accent, 0.2) : alpha(background, 0.45)
+      border: 1
+      borderColor: cur != null && e.key == cur.key ? accent : e.status == "blocked" ? alpha(red, 0.7) : alpha(muted, 0.35)
+      radius: 4 * corners
+      onTap: sel = e.key
+      Dot { st: e.status; px: 9 }
+      Text {
+        text: "${e.ws}${e.tag} ${sub(e.label != "" ? e.label : e.agent ?? "shell", 0, 12)}"
+        fontSize: 12
+        maxLines: 1
+        color: cur != null && e.key == cur.key ? foreground : mix(foreground, muted, 0.35)
+      }
+    }
+  }
+
+  // Which agent this is, where, and what it's doing.
+  component Header(big = false) {
+    Row {
+      gap: 6
+      align: center
+      Dot { st: agentState; px: big ? 12 : 10 }
+      Text {
+        text: agentState == "blocked" ? "needs you" : agentState == "unknown" ? "?" : agentState
+        fontSize: big ? 12 : 11
+        bold: true
+        color: agentState == "blocked" ? red : agentState == "working" ? accent : agentState == "done" ? green : muted
+      }
+      Text { text: cur.agent ?? "shell"; fontSize: big ? 15 : 13; bold: true; maxLines: 1 }
+      Text {
+        text: narrow && !big ? cur.machine : "${cur.machine} · ${cur.ws}${cur.label != "" ? " " + cur.label : ""}${cur.cwd != "" && cur.cwd != cur.label ? " · " + cur.cwd : ""}"
+        fontSize: big ? 12 : 11
+        color: muted
+        maxLines: 1
+        weight: 1
+      }
+      if !big {
+        Text { text: "⤢"; fontSize: 15; color: muted; padding: [12, 0, 2, 0]; onTap: screen() }
+      }
+    }
+  }
+
+  // The pane's screen, newest line at the bottom; drag to read further up.
+  component Live(fsz) {
+    Box {
+      weight: 1
+      fill: width
+      background: alpha(background, 0.55)
+      border: 1
+      borderColor: alpha(muted, 0.25)
+      radius: 4 * corners
+      clip: true
+      if len(shown) > 0 {
+        Column {
+          lazy: true
+          reverse: true
+          fill: true
+          gap: 1
+          padding: [8, 6]
+          for l, i in shown key i {
+            let t = trim(l)
+            if match(t, '^[─━═]{4,}$') != null {
+              Box { height: 1; fill: width; background: alpha(muted, 0.35) }
+            } else {
+              Text {
+                text: l
+                fontSize: fsz
+                maxLines: 6
+                color: startsWith(t, "└") ? mix(foreground, muted, 0.5) : startsWith(t, ">") || startsWith(t, "❯") ? accent : foreground
+              }
+            }
+          }
+        }
+      } else {
+        Text {
+          text: readError != null ? "can't read it: ${readError}" : fresh ? "nothing on its screen yet" : "reading ${cur.agent ?? "the shell"} on ${cur.machine}…"
+          fontSize: 12
+          color: readError != null ? red : muted
+          align: center
+          padding: 16
+        }
+      }
+    }
+  }
+
+  // Keys for a question or menu on its screen: digits pick, arrows move, enter confirms, esc backs out.
+  component Keys() {
+    Row {
+      gap: narrow ? 4 : 6
+      for k in [{l: "1", k: "1"}, {l: "2", k: "2"}, {l: "3", k: "3"}, {l: "↑", k: "up"}, {l: "↓", k: "down"}, {l: "⏎", k: "enter"}, {l: "esc", k: "esc"}] key k.k {
+        Box {
+          weight: 1
+          height: 30
+          align: center
+          background: alpha(background, 0.45)
+          border: 1
+          borderColor: agentState == "blocked" ? alpha(red, 0.6) : alpha(muted, 0.35)
+          radius: 4 * corners
+          onTap: {
+            let n = random(1, 999999)
+            waitFor = n
+            sendOut = run("set -- ${sh(cur.mid)} ${sh(cur.pane)} ${sh(cur.kind)} ${sh(k.k)} ${n}; " + keyScript)
+          }
+          Text { text: k.l; fontSize: narrow ? 11 : 13; color: foreground; align: center; maxLines: 1 }
+        }
+      }
+    }
+  }
+
+  // The bar: type, Enter sends it to the selected agent.
+  component Bar() {
+    Row {
+      gap: 8
+      align: center
+      padding: [10, 2]
+      background: alpha(background, 0.6)
+      border: 1
+      borderColor: sendError != null ? alpha(red, 0.7) : alpha(accent, 0.5)
+      radius: 4 * corners
+      Text { text: "›"; fontSize: 16; color: accent; bold: true }
+      Input {
+        weight: 1
+        clear: true
+        underline: false
+        fontSize: 13
+        placeholder: agentState == "blocked" ? "it's asking: answer with the keys" : "message ${cur.agent ?? "the shell"} on ${cur.machine}"
+        onSubmit: {
+          if trim(value) != "" {
+            let n = random(1, 999999)
+            waitFor = n
+            sendOut = run("set -- ${sh(cur.mid)} ${sh(cur.pane)} ${sh(cur.kind)} ${sh(value)} ${n}; " + sendScript)
+          }
+        }
+      }
+      Text {
+        text: sending ? "sending…" : sendError != null ? "not sent" : sendOut != null ? "sent" : ""
+        fontSize: 11
+        color: sendError != null ? red : muted
+      }
+      Text { text: "⌨"; fontSize: 14; color: showKeys ? accent : muted; onTap: keys = !keys }
+    }
+  }
+
+  Column {
+    gap: 6
+    fill: true
+    if missing {
+      Text { text: "herdr"; style: muted }
+      Text { text: "herdr isn't installed: curl -fsSL https://herdr.dev/install.sh | sh"; style: small; color: muted }
+    } else if cur == null {
+      Row {
+        gap: 8
+        Text { text: "herdr"; style: muted; weight: 1 }
+        Text { text: herdr == null ? "looking…" : len(machines) == 0 ? "no server" : selAway ? "can't reach it" : "no agents"; style: small; color: muted }
+      }
+      for m in machines key m.key {
+        Text { text: "${m.name}: ${m.snap == null ? "can't reach it" : len(m.snap.workspaces ?? []) == 0 ? "no workspaces" : "nothing running"}"; style: small; color: m.snap == null ? red : muted }
+      }
+      Spacer { weight: 1 }
+      Button { text: "open herdr"; onTap: terminal("herdr", "herdr") }
+    } else {
+      if !compact {
+        Flow {
+          gap: 6
+          for m in machines key m.key {
+            if manyMachines || m.snap == null {
+              Text { text: m.snap == null ? "${m.name} offline" : upper(m.name); fontSize: 10; color: m.snap == null ? red : muted; padding: [0, 6, 0, 0] }
+            }
+            for e in entries.filter(e => e.mkey == m.key && (e.agent != null || e.key == cur.key)) key e.key {
+              Chip { e: e }
+            }
+          }
+        }
+      }
+      Box {
+        // A tap opens the whole view; on a small tile it steps through the agents instead of the strip.
+        onTap: {
+          if compact && len(entries) > 1 {
+            sel = entries[(indexOf(entries.map(e => e.key), cur.key) + 1) % len(entries)].key
+          } else {
+            screen()
+          }
+        }
+        Header { }
+      }
+      Live { fsz: fs }
+      if showKeys {
+        Keys { }
+      }
+      if sendError != null {
+        Text { text: sendError; fontSize: 11; color: red; maxLines: 2 }
+      }
+      Bar { }
+    }
+  }
+
+  screen {
+    title: cur == null ? "herdr" : "herdr · ${cur.agent ?? "shell"} on ${cur.machine}"
+    Column {
+      gap: 8
+      fill: true
+      // herdr's sidebar: every machine, its workspaces and their agents. Tap one to watch it.
+      Column {
+        scroll: true
+        height: max(120, (screenHeight ?? 800) * 0.3)
+        gap: 3
+        for m in machines key m.key {
+          Row {
+            gap: 6
+            Text { text: upper(m.name); fontSize: 11; color: m.snap != null ? muted : red; weight: 1; maxLines: 1 }
+            Text {
+              text: m.snap == null ? "offline" : len(m.snap.workspaces ?? []) == 0 ? "no workspaces" : ""
+              fontSize: 11
+              color: m.snap == null ? red : muted
+            }
+          }
+          for x in spaces.filter(x => x.m.key == m.key) key x.w.workspace_id {
+            Row {
+              gap: 8
+              onTap: {
+                let hit = entries.find(e => e.mkey == m.key && e.ws == x.w.number)
+                if hit != null { sel = hit.key }
+              }
+              Dot { st: x.w.agent_status == "unknown" && len(x.agents) == 0 ? "shell" : x.w.agent_status }
+              Text { text: "${x.w.number} ${x.w.label ?? ""}"; fontSize: 13; maxLines: 1; weight: 1 }
+              Text { text: x.w.agent_status == "blocked" ? "needs you" : x.w.agent_status == "unknown" ? "" : x.w.agent_status ?? ""; fontSize: 11; color: x.w.agent_status == "blocked" ? red : muted }
+            }
+            for e in entries.filter(e => e.mkey == m.key && e.ws == x.w.number) key e.key {
+              Row {
+                gap: 8
+                padding: [16, 2, 0, 2]
+                background: cur != null && e.key == cur.key ? alpha(accent, 0.15) : transparent
+                onTap: sel = e.key
+                Dot { st: e.status; px: 9 }
+                Text { text: e.agent ?? "shell"; fontSize: 12; maxLines: 1 }
+                Text { text: e.title != "" ? e.title : e.cwd; fontSize: 11; color: muted; maxLines: 1; weight: 1 }
+                Text { text: e.status == "blocked" ? "needs you" : e.status == "unknown" || e.status == "shell" ? "" : e.status; fontSize: 11; color: e.status == "blocked" ? red : muted }
+              }
+            }
+          }
+        }
+      }
+      if cur != null {
+        Header { big: true }
+        Live { fsz: fs + 1 }
+        Keys { }
+        if sendError != null {
+          Text { text: sendError; fontSize: 11; color: red; maxLines: 3 }
+        }
+        Bar { }
+      } else {
+        Spacer { weight: 1 }
+      }
+      Row {
+        gap: 8
+        Button { text: "A−"; onTap: fs = max(8, fs - 1) }
+        Button { text: "A+"; onTap: fs = min(16, fs + 1) }
+        Spacer { weight: 1 }
+        Button { text: "open herdr"; onTap: terminal("herdr", "herdr") }
+      }
+    }
+  }
+}

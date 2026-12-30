@@ -13,7 +13,8 @@ import java.nio.charset.StandardCharsets;
  * watcher as root:
  *   am broadcast -n org.omarchy.mobile.keyboard/.ReplyReceiver
  *       --es package PACKAGE --es title64 BASE64 --es text64 BASE64
- * (title and text are UTF-8 in base64). The receiver needs
+ * (title and text are UTF-8 in base64), or a notification dismissed there:
+ *   ... --es op dismiss --es package PACKAGE --es title64 BASE64 The receiver needs
  * WRITE_SECURE_SETTINGS, which no ordinary app holds, so other Android apps
  * cannot send messages through it.
  */
@@ -34,6 +35,15 @@ public class ReplyReceiver extends BroadcastReceiver {
         String title = decode(intent.getStringExtra("title64"));
         String text = decode(intent.getStringExtra("text64"));
         ReplyService service = ReplyService.instance;
+        if ("dismiss".equals(intent.getStringExtra("op"))) {
+            if (packageName == null)
+                Log.w(ReplyService.TAG, "dismiss: no package");
+            else if (service == null)
+                Log.w(ReplyService.TAG, "dismiss " + packageName + ": the listener is not connected");
+            else
+                Log.i(ReplyService.TAG, "dismiss " + packageName + ": " + service.dismiss(packageName, title));
+            return;
+        }
         if (packageName == null || text.isEmpty()) {
             Log.w(ReplyService.TAG, "reply: no package or text");
         } else if (service == null) {

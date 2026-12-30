@@ -1,0 +1,85 @@
+// SPDX-License-Identifier: BSD-3-Clause
+/*
+ * The alert slider and the IR LED, as stock wires them:
+ * - AK09970 three-axis hall sensor at 0x10 on I2C hub 9, 1.8 V from L1B
+ *   (stock "oplus,dhall-ak09970"; its interrupt on TLMM 97 is unused, the
+ *   driver polls from deferrable work);
+ * - IR LED on SPI 5 (QUP1 SE5, GPIOs 52-55), chip select 0, up to 5 MHz,
+ *   L9B (2.96-3.104 V, shared with the fingerprint sensor; stock
+ *   "oplus,kookong_ir_spi" and its "kookong_ir_core" supply), driven by
+ *   mainline ir-spi;
+ * - the NFC controller's VEN line, TLMM 34 (NXP SN220, stock "qcom,sn-nci"),
+ *   which oneplus13-nfc holds low until the shell switches NFC on;
+ * - the rear flash/torch: PM8550's four-channel flash block, whose channels 0
+ *   and 1 stock's main camera uses (stock limits 1.5 A flash, 500 mA torch
+ *   per channel), as one white LED for mainline leds-qcom-flash.
+ */
+#include <dt-bindings/leds/common.h>
+#include "sm8750-oneplus13-modem.dts"
+
+/ {
+	nfc-power {
+		compatible = "omarchy,cph2655-nfc-power";
+		ven-gpios = <&tlmm 34 GPIO_ACTIVE_HIGH>;
+	};
+};
+
+&apps_rsc {
+	regulators-0 {
+		vreg_l1b_1p8: ldo1 {
+			regulator-name = "vreg_l1b_1p8";
+			regulator-min-microvolt = <1800000>;
+			regulator-max-microvolt = <1800000>;
+			regulator-initial-mode = <RPMH_REGULATOR_MODE_HPM>;
+		};
+
+		/* Stock's range. A fixed 3.06 V (the IR core's request) is off this
+		 * LDO's 8 mV grid: the regulator failed and took the whole PM8550
+		 * group, USB's supplies included, down with it. */
+		vreg_l9b_3p0: ldo9 {
+			regulator-name = "vreg_l9b_3p0";
+			regulator-min-microvolt = <2960000>;
+			regulator-max-microvolt = <3104000>;
+			regulator-initial-mode = <RPMH_REGULATOR_MODE_HPM>;
+		};
+	};
+};
+
+&i2c_hub_9 {
+	status = "okay";
+
+	magnetometer@10 {
+		compatible = "omarchy,cph2655-alert-slider";
+		reg = <0x10>;
+		vdd-supply = <&vreg_l1b_1p8>;
+		/* stock default_position_xtolen */
+		omarchy,up-x = <4000>;
+		omarchy,down-x = <5000>;
+	};
+};
+
+&spi5 {
+	status = "okay";
+
+	irled@0 {
+		compatible = "ir-spi-led";
+		reg = <0>;
+		spi-max-frequency = <5000000>;
+		power-supply = <&vreg_l9b_3p0>;
+		duty-cycle = /bits/ 8 <50>;
+	};
+};
+
+&pm8550_flash {
+	status = "okay";
+
+	led-0 {
+		function = LED_FUNCTION_FLASH;
+		color = <LED_COLOR_ID_WHITE>;
+		led-sources = <1>, <2>;
+		/* Torch range across both channels; the shell's flashlight uses half. */
+		led-max-microamp = <500000>;
+		flash-max-microamp = <1500000>;
+		flash-max-timeout-us = <1280000>;
+	};
+};

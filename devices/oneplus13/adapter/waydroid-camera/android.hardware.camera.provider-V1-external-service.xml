@@ -1,0 +1,14 @@
+<!--
+  omarchy-mobile: declares the AIDL external camera provider (README.md here).
+  servicemanager registers only declared instances, and cameraserver looks
+  for AIDL providers among them. The image's manifest.xml also lists a HIDL
+  @2.7 external/0 that nothing provides: cameraserver finds it unavailable
+  and goes on to this one.
+-->
+<manifest version="1.0" type="device">
+    <hal format="aidl">
+        <name>android.hardware.camera.provider</name>
+        <version>1</version>
+        <fqname>ICameraProvider/external/0</fqname>
+    </hal>
+</manifest>

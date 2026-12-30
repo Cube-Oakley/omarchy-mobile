@@ -16,6 +16,11 @@ import Quickshell.Io
 //   on Android, Volume Down waits 150 ms for Power before it steps, and
 //   neither key then does its own thing.
 // - A volume key held repeats.
+// - Two quick presses open the camera (cameraGesture, prefs powerCamera), as
+//   on Android: the second press within doubleWindow ms of the first. A lit
+//   screen then goes off only once that window has passed, so the camera
+//   opens over it without the screen going dark in between; from a dark
+//   screen the first press lights it as before.
 // The change itself is omarchy-mobile-display's.
 Scope {
     id: key
@@ -25,8 +30,15 @@ Scope {
     property bool ringing: false
     signal silence()
     signal powerMenu()
-    signal volume(string action)
+    // repeat: from a key held down, after its press
+    signal volume(string action, bool repeat)
     signal screenshot()
+    property bool cameraGesture: true
+    signal camera()
+    readonly property int doubleWindow: 400
+    // The previous press, if it may start a double press (not a chord, a
+    // silenced call or a held key): its time, else 0.
+    property double lastPress: 0
 
     readonly property string display: Quickshell.env("HOME") + "/.local/bin/omarchy-mobile-display"
     property bool down: false
@@ -60,10 +72,22 @@ Scope {
     }
 
     function press() {
+        const now = Date.now();
         down = true;
         held = false;
         consumed = false;
+        if (cameraGesture && lastPress > 0 && now - lastPress <= doubleWindow && !ringing && !volumeDown) {
+            lastPress = 0;
+            offWait.stop();
+            consumed = true;
+            held = true;
+            hold.stop();
+            camera();
+            return;
+        }
+        lastPress = now;
         if (volumeDown && lit && !ambient) {
+            lastPress = 0;
             chord();
             return;
         }
@@ -74,6 +98,7 @@ Scope {
         if (ringing) {
             silence();
             consumed = true;
+            lastPress = 0;
             return;
         }
         if (!lit || ambient) {
@@ -86,12 +111,21 @@ Scope {
         down = false;
         hold.stop();
         if (consumed || held) return;
-        run(alwaysOn ? "ambient" : "off");
+        // Off once a second press can no longer come.
+        const left = cameraGesture && lastPress > 0 ? doubleWindow - (Date.now() - lastPress) : 0;
+        if (left > 0) {
+            offWait.interval = left;
+            offWait.restart();
+        } else run(alwaysOn ? "ambient" : "off");
+    }
+    Timer {
+        id: offWait
+        onTriggered: key.run(key.alwaysOn ? "ambient" : "off")
     }
     Timer {
         id: hold
         interval: 2000
-        onTriggered: if (key.down) { key.held = true; key.powerMenu(); }
+        onTriggered: if (key.down) { key.held = true; key.lastPress = 0; key.powerMenu(); }
     }
 
     // ---- volume keys
@@ -100,6 +134,7 @@ Scope {
     property bool chorded: false
     property string repeating: ""
     function chord() {
+        lastPress = 0;
         consumed = true;
         held = true;
         hold.stop();
@@ -127,7 +162,7 @@ Scope {
             // A quick tap: it steps now, without waiting out the chord.
             if (volumeWait.running) {
                 volumeWait.stop();
-                if (!chorded) volume("down");
+                if (!chorded) volume("down", false);
             }
         }
         if (repeating === action) {
@@ -136,7 +171,7 @@ Scope {
         }
     }
     function step(action) {
-        volume(action);
+        volume(action, false);
         repeating = action;
         volumeRepeat.interval = 400;
         volumeRepeat.restart();
@@ -152,7 +187,7 @@ Scope {
         repeat: true
         onTriggered: {
             interval = 100;
-            if (key.repeating !== "") key.volume(key.repeating);
+            if (key.repeating !== "") key.volume(key.repeating, true);
         }
     }
     GlobalShortcut {
@@ -173,6 +208,6 @@ Scope {
         appid: "omarchy-mobile"
         name: "volume-mute"
         description: "Phone mute"
-        onPressed: key.volume("mute")
+        onPressed: key.volume("mute", false)
     }
 }

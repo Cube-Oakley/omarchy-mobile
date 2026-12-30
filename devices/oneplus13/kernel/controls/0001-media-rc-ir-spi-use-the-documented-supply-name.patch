@@ -1,0 +1,20 @@
+Subject: [PATCH] media: rc: ir-spi: use the documented supply name
+
+The binding (leds/irled/ir-spi-led.yaml) documents "power-supply", and
+its example uses it, but the driver asks for "irda_regulator", so a
+board that follows the binding gets a dummy regulator and its IR LED is
+never powered. Ask for "power".
+
+Found on the OnePlus 13, whose IR LED is supplied by PM8550 L9B.
+---
+--- a/drivers/media/rc/ir-spi.c
++++ b/drivers/media/rc/ir-spi.c
+@@ -135,7 +135,7 @@
+ 	if (!idata)
+ 		return -ENOMEM;
+ 
+-	idata->regulator = devm_regulator_get(dev, "irda_regulator");
++	idata->regulator = devm_regulator_get(dev, "power");
+ 	if (IS_ERR(idata->regulator))
+ 		return PTR_ERR(idata->regulator);
+ 

@@ -1,0 +1,56 @@
+diff --git i/src/libssc-sensor-light.c w/src/libssc-sensor-light.c
+index d6426da..45ae8c5 100644
+--- i/src/libssc-sensor-light.c
++++ w/src/libssc-sensor-light.c
+@@ -57,6 +57,28 @@ emit_signal (gpointer user_data) {
+ 	return G_SOURCE_REMOVE;
+ }
+ 
++/* Devices without a standard "ambient_light" sensor can name another SSC
++ * data type whose float payload carries lux, e.g. LIBSSC_LIGHT_DATA_TYPE=wise_rgb
++ * with LIBSSC_LIGHT_INDEX=9 for an under-display RGB sensor. */
++static const gchar *
++light_data_type (void)
++{
++	const gchar *type = g_getenv ("LIBSSC_LIGHT_DATA_TYPE");
++
++	return type && *type ? type : "ambient_light";
++}
++
++static gsize
++light_index (void)
++{
++	const gchar *index = g_getenv ("LIBSSC_LIGHT_INDEX");
++	guint64 value = 0;
++
++	if (index && g_ascii_string_to_unsigned (index, 10, 0, 63, &value, NULL))
++		return value;
++	return 0;
++}
++
+ static void
+ report_received (SSCClient *self, guint32 msg_id, guint64 uid_high, guint64 uid_low, GArray *buf, gpointer user_data)
+ {
+@@ -80,9 +102,10 @@ report_received (SSCClient *self, guint32 msg_id, guint64 uid_high, guint64 uid_
+ 			return;
+ 		}
+ 
+-		/* Only report intensity in Lux, raw sensor values are ignored */
+-		if (msg->n_intensity >= 1) {
+-			intensity = msg->intensity[0];
++		/* Only report intensity in Lux, raw sensor values are ignored.
++		 * Vendor sensors may carry lux at another index (LIBSSC_LIGHT_INDEX). */
++		if (msg->n_intensity > light_index ()) {
++			intensity = msg->intensity[light_index ()];
+ 
+ 			/* Emit signal in main context instead of thread's context if intensity is positive */
+ 			if (intensity >= 0.0) {
+@@ -270,7 +293,7 @@ ssc_sensor_light_new (GCancellable *cancellable, GAsyncReadyCallback callback, g
+ 			cancellable,
+ 			callback,
+ 			user_data,
+-			SSC_SENSOR_DATA_TYPE, "ambient_light",
++			SSC_SENSOR_DATA_TYPE, light_data_type (),
+ 			NULL);
+ }
+ 

@@ -28,6 +28,24 @@ TestCase {
         motion.begin(); motion.update(90, 1000); motion.finish();
         tryCompare(motion, "progress", 1); verify(motion.settledOpen);
     }
+    // The shell reads "settledOpen || opening" as the drawer open (the
+    // keyboard up with it): neither may dip false as the motion ends, or the
+    // keyboard hides and comes back within a few frames (October 20).
+    property var openedOrOpening: []
+    Connections {
+        target: motion
+        function onOpeningChanged() { test.openedOrOpening.push(motion.settledOpen || motion.opening); }
+        function onSettledOpenChanged() { test.openedOrOpening.push(motion.settledOpen || motion.opening); }
+    }
+    function test_drawer_open_never_dips_as_it_settles() {
+        openedOrOpening = [];
+        motion.animateTo(1);
+        verify(motion.opening);
+        tryCompare(motion, "progress", 1);
+        tryVerify(() => motion.settledOpen);
+        verify(motion.opening);
+        compare(openedOrOpening.indexOf(false), -1, "open read false on the way: " + JSON.stringify(openedOrOpening));
+    }
     function test_drawer_held_fling_expires() {
         motion.begin(); motion.update(90, 1000); wait(120); motion.finish();
         tryCompare(motion, "progress", 0);

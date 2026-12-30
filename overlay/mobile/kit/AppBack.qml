@@ -9,7 +9,7 @@ import Quickshell.Io
 Item {
     id: watch
     property string windowTitle: ""
-    property string ownPid: ""
+    property string ownPid: String(Quickshell.processId)
     signal back()
     property string stamp: ""
     property bool ready: false
@@ -26,20 +26,24 @@ Item {
         }
         return false;
     }
+    // The stamp file, watched: the shell rewrites it in place, so the watch
+    // sees each gesture (a watch needs the file, so it is made first). It
+    // was read every 160 ms before, a process six times a second for as
+    // long as an app stayed open (October 16).
+    readonly property string stampPath: (Quickshell.env("XDG_RUNTIME_DIR") || "/tmp") + "/omarchy-mobile/back"
     Process {
-        id: who
-        command: ["sh", "-c", "echo $PPID"]
-        stdout: StdioCollector {}
+        id: prepare
+        command: ["sh", "-c", "mkdir -p \"${1%/*}\" && { [ -e \"$1\" ] || : > \"$1\"; }", "omarchy-back", watch.stampPath]
         running: true
-        onExited: watch.ownPid = stdout.text.trim()
+        onExited: stampFile.path = watch.stampPath
     }
-    Process {
-        id: read
-        command: ["cat", (Quickshell.env("XDG_RUNTIME_DIR") || "/tmp") + "/omarchy-mobile/back"]
-        stdout: StdioCollector {}
-        stderr: StdioCollector {}
-        onExited: {
-            const text = stdout.text.trim();
+    FileView {
+        id: stampFile
+        watchChanges: true
+        printErrors: false
+        onFileChanged: reload()
+        onLoaded: {
+            const text = stampFile.text().trim();
             if (!watch.ready) {
                 watch.stamp = text;
                 watch.ready = true;
@@ -49,11 +53,5 @@ Item {
             watch.stamp = text;
             if (watch.focused()) watch.back();
         }
-    }
-    Timer {
-        interval: 160
-        repeat: true
-        running: true
-        onTriggered: if (!read.running) read.running = true
     }
 }

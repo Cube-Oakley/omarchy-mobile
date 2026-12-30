@@ -1,0 +1,50 @@
+Subject: [PATCH] media: i2c: imx615: default to 15 fps
+
+libcamera's simple pipeline exposes only up to the current frame length,
+and its software ISP needs about 63 ms per full-size frame. At the mode's
+60 fps the front camera was therefore capped at 16 ms in dim light (gain
+pegged at 64x, frames far too dark) while delivering no more frames than
+15 fps does. Default the frame length to 15 fps: up to 66 ms of
+exposure, the same 15.8 fps delivered. Shorter frames remain available
+through VBLANK.
+
+---
+--- a/drivers/media/i2c/imx615.c
++++ b/drivers/media/i2c/imx615.c
+@@ -68,6 +68,7 @@
+ 
+ /* VT pixel clock of the 24 MHz preview table; distinct from CSI link rate. */
+ #define IMX615_PIXEL_RATE 597600000ULL
++#define IMX615_DEFAULT_FPS 15
+ 
+ static const char * const imx615_supply_names[] = {
+ 	"vio",
+@@ -644,8 +645,18 @@
+ 			  0, IMX615_PIXEL_RATE, 1,
+ 			  IMX615_PIXEL_RATE);
+ 
++	/*
++	 * Default to IMX615_DEFAULT_FPS rather than the mode's 60 fps: libcamera's
++	 * simple pipeline only exposes up to the current frame length, and its
++	 * software ISP takes about 63 ms per full-size frame, so 60 fps capped
++	 * dim scenes at 16 ms while delivering no more frames than 15 fps does
++	 * (66 ms now; at 20 fps the ISP drops every other frame). Shorter frames
++	 * remain available.
++	 */
+ 	vblank_min = mode->vts_min - mode->height;
+-	vblank_def = mode->vts_min - mode->height;
++	vblank_def = max_t(u32, vblank_min,
++			   DIV_ROUND_UP_ULL(IMX615_PIXEL_RATE,
++					    (u64)mode->hts * IMX615_DEFAULT_FPS) - mode->height);
+ 	vblank_max = IMX615_VTS_MAX - mode->height;
+ 	v4l2_ctrl_new_std(hdlr, &imx615_ctrl_ops, V4L2_CID_VBLANK,
+ 			  vblank_min, vblank_max, 1, vblank_def);
+@@ -658,7 +669,7 @@
+ 	imx615->exposure =
+ 		v4l2_ctrl_new_std(hdlr, &imx615_ctrl_ops, V4L2_CID_EXPOSURE,
+ 				  IMX615_EXPOSURE_MIN,
+-				  mode->vts_min - mode->exposure_margin,
++				  mode->height + vblank_def - mode->exposure_margin,
+ 				  1, IMX615_EXPOSURE_DEFAULT);
+ 
+ 	v4l2_ctrl_new_std(hdlr, &imx615_ctrl_ops, V4L2_CID_ANALOGUE_GAIN,

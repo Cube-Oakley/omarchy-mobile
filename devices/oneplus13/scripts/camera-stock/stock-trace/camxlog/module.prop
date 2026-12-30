@@ -1,0 +1,6 @@
+id=camxlog
+name=CamX verbose log
+version=1
+versionCode=1
+author=omarchy-mobile
+description=camxoverridesettings.txt (logVerboseMask) for a camera trace

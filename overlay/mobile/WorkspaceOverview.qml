@@ -21,6 +21,19 @@ Item {
     property real lift: 0
     property real home: 0
     readonly property real present: Math.min(2, openness + home)
+    // The front card's face, and hiding it while the app it shows shrinks
+    // into its icon (shell.qml closeIntoIcon) in its place.
+    property Item frontFace: null
+    property bool hideFront: false
+    // The cards' live captures of their windows. A swipe from an app starts
+    // without them (its card is the screen copy) until it is held for the
+    // switcher: each capture is the window drawn off screen at full size,
+    // and starting one as a quick swipe home began stalled the close
+    // (October 21, 160-190 ms). Every other way in captures at once.
+    property bool capturing: true
+    // Screen copies asked for (takeWarm): a picture taken of the copy later
+    // is still the same one while this is unchanged.
+    property int warmCount: 0
     signal minimized()
     property int closingAt: -1
     property int closingId: 0
@@ -103,6 +116,7 @@ Item {
             rects[String(window.address)] = Qt.rect(info.at[0], info.at[1], info.size[0], info.size[1]);
         });
         warmRects = rects;
+        warmCount++;
         warm.captureFrame();
     }
     Timer { id: warmDelay; interval: 350; onTriggered: overview.takeWarm() }
@@ -278,10 +292,10 @@ Item {
         homeAnim.duration = duration;
         homeAnim.start();
     }
-    function minimizeHome() {
+    function minimizeHome(duration) {
         homeAnim.stop();
         homeAnim.to = Math.max(0, 2 - openness);
-        homeAnim.duration = 260;
+        homeAnim.duration = duration === undefined ? 260 : Math.max(1, duration);
         homeAnim.start();
     }
     function finishClose(id, at) {
@@ -291,6 +305,8 @@ Item {
         closeWatch.restart();
     }
     onActiveChanged: {
+        if (!active) capturing = true;
+        hideFront = false;
         snapping = false;
         snap.stop();
         homeAnim.stop();
@@ -426,6 +442,12 @@ Item {
                     property bool closing: false
                     readonly property bool expanding: overview.expandingId === groupId
                     readonly property real thrown: swipeOffset < 0 ? Math.min(1, -swipeOffset / Math.max(1, height)) : 0
+                    // It shrinks only once let go: shrinking under the finger
+                    // left its top edge, which the eye follows, behind the
+                    // finger (October 21: "not as fast as you drag it").
+                    property real releaseThrown: 0
+                    readonly property real shrink: closing
+                        ? 1 - 0.2 * Math.max(0, (thrown - releaseThrown) / Math.max(0.01, 1 - releaseThrown)) : 1
                     width: overview.cardW
                     height: overview.cardH
                     z: expanding || closing ? 8 : 0
@@ -436,6 +458,7 @@ Item {
                     }
                     // velocity: the finger's upward release speed, pixels a second.
                     function endSwipe(close, velocity) {
+                        releaseThrown = thrown;
                         closing = close;
                         const travel = close ? -(height + 160) : 0;
                         dismiss.to = travel;
@@ -469,6 +492,7 @@ Item {
                         width: parent.width
                         height: parent.height
                         readonly property bool front: card.index === overview.index && !overview.expandingId
+                        Binding { target: overview; property: "frontFace"; value: face; when: face.front }
                         readonly property real pose: card.expanding ? overview.lift : (front && overview.present <= 1 ? (1 - overview.present) : 0)
                         // A card tapped off to the side slides to the middle as it
                         // grows, landing where its window will appear.
@@ -476,7 +500,7 @@ Item {
                         y: card.swipeOffset + overview.tileNudge(pose)
                         transformOrigin: Item.Center
                         readonly property real sx: {
-                            const shrink = 1 - card.thrown * 0.2;
+                            const shrink = card.shrink;
                             if (card.expanding) return (1 + (overview.tileX - 1) * overview.lift) * shrink;
                             if (!front) return (card.targeted ? 0.96 : 1) * shrink;
                             const amount = overview.present;
@@ -484,7 +508,7 @@ Item {
                             return base * shrink;
                         }
                         readonly property real sy: {
-                            const shrink = 1 - card.thrown * 0.2;
+                            const shrink = card.shrink;
                             if (card.expanding) return (1 + (overview.tileY - 1) * overview.lift) * shrink;
                             if (!front) return (card.targeted ? 0.96 : 1) * shrink;
                             const amount = overview.present;
@@ -500,6 +524,7 @@ Item {
                         opacity: {
                             const fade = card.thrown < 0.62 ? 1 : Math.max(0, 1 - (card.thrown - 0.62) / 0.38);
                             const other = overview.expandingId && !card.expanding ? (1 - overview.lift) : 1;
+                            if (overview.hideFront && front) return 0;
                             const homeFade = front
                                 ? (overview.present <= 1 ? 1 : Math.max(0, 1 - (overview.present - 1)))
                                 : (overview.present <= 1 ? Math.max(0, Math.min(1, (overview.present - 0.3) / 0.7))
@@ -556,7 +581,8 @@ Item {
                                                 // zoom-out has nearly landed; each stays latched for this
                                                 // opening so a partial drag back does not blank them.
                                                 readonly property bool open: overview.active && !card.closing && window && window.wayland
-                                                readonly property bool due: open && (card.index === overview.index || overview.openness > 0.9)
+                                                readonly property bool due: open && overview.capturing
+                                                    && (card.index === overview.index || overview.openness > 0.9)
                                                 property bool started: false
                                                 onDueChanged: if (due) started = true
                                                 onOpenChanged: if (!open) { started = false; settled = false; fresh = false; }

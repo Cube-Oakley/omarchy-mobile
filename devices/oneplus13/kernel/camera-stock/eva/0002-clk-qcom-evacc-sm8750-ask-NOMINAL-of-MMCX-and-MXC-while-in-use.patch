@@ -1,0 +1,59 @@
+Subject: [PATCH] clk: qcom: evacc-sm8750: ask NOMINAL of MMCX and MXC while in use
+
+[omarchy] As power/0009 does for camcc: mainline sets no voltage per clock
+rate and the device tree asks only LOW_SVS, while stock's evacc table
+needs SVS from 1350 MHz and NOMINAL at EVA's top 1650 MHz. With the display
+off nothing else holds MMCX up. Ask NOMINAL of MMCX's and MXC's virtual
+genpd devices; genpd applies it only while the controller is in use.
+---
+--- a/drivers/clk/qcom/evacc-sm8750.c
++++ b/drivers/clk/qcom/evacc-sm8750.c
+@@ -10,6 +10,7 @@
+ #include <linux/clk-provider.h>
+ #include <linux/module.h>
+ #include <linux/platform_device.h>
++#include <linux/pm_domain.h>
+ #include <linux/pm_runtime.h>
+ #include <linux/regmap.h>
+ 
+@@ -434,9 +435,39 @@
+ };
+ MODULE_DEVICE_TABLE(of, eva_cc_sm8750_match_table);
+ 
++/*
++ * Mainline sets no voltage per clock rate, and the device tree asks only
++ * LOW_SVS of MMCX and MXC; stock's evacc table needs SVS from 1350 MHz and
++ * NOMINAL at EVA's top 1650 MHz (as camcc-sm8750.c, where IPE failed on
++ * LOW_SVS once the display stopped holding MMCX up). While EVA's clocks
++ * are in use, ask NOMINAL of both.
++ */
++static void eva_cc_sm8750_vote_nominal(struct device *dev)
++{
++	struct device_link *link;
++
++	list_for_each_entry(link, &dev->links.suppliers, c_node) {
++		struct device *pd_dev = link->supplier;
++
++		/* "genpd:N:<this device>": MMCX's and MXC's virtual devices */
++		const char *name = strchr(dev_name(pd_dev), ':');
++
++		if (strncmp(dev_name(pd_dev), "genpd:", 6) || !name ||
++		    !(name = strchr(name + 1, ':')) || strcmp(name + 1, dev_name(dev)))
++			continue;
++		if (dev_pm_genpd_set_performance_state(pd_dev, 256))	/* NOM */
++			dev_warn(dev, "%s: NOMINAL not set\n", dev_name(pd_dev));
++	}
++}
++
+ static int eva_cc_sm8750_probe(struct platform_device *pdev)
+ {
+-	return qcom_cc_probe(pdev, &eva_cc_sm8750_desc);
++	int ret;
++
++	ret = qcom_cc_probe(pdev, &eva_cc_sm8750_desc);
++	if (!ret)
++		eva_cc_sm8750_vote_nominal(&pdev->dev);
++	return ret;
+ }
+ 
+ /*

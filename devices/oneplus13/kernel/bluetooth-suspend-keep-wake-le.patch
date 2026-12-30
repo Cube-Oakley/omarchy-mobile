@@ -1,0 +1,157 @@
+--- a/net/bluetooth/hci_sync.c
++++ b/net/bluetooth/hci_sync.c
+@@ -6,6 +6,7 @@
+  * Copyright 2023 NXP
+  */
+ 
++#include <linux/module.h>
+ #include <linux/property.h>
+ 
+ #include <net/bluetooth/bluetooth.h>
+@@ -19,6 +20,12 @@
+ #include "msft.h"
+ #include "aosp.h"
+ #include "leds.h"
++
++/* Opt in only on ports with a verified controller-to-host wake path. */
++static bool suspend_keep_wake_le;
++module_param(suspend_keep_wake_le, bool, 0644);
++MODULE_PARM_DESC(suspend_keep_wake_le,
++		 "Keep connected remote-wakeup LE devices during system suspend");
+ 
+ static void hci_cmd_sync_complete(struct hci_dev *hdev, u8 result, u16 opcode,
+ 				  struct sk_buff *skb)
+@@ -4231,11 +4238,10 @@
+ 	if (lmp_bredr_capable(hdev)) {
+ 		events[4] |= 0x01; /* Flow Specification Complete */
+ 
+-		/* Don't set Disconnect Complete and mode change when
+-		 * suspended as that would wakeup the host when disconnecting
+-		 * due to suspend.
++		/* Suppress disconnect/mode events after all links were torn
++		 * down for suspend. A retained link must report link loss.
+ 		 */
+-		if (hdev->suspended) {
++		if (hdev->suspended && !hci_conn_count(hdev)) {
+ 			events[0] &= 0xef;
+ 			events[2] &= 0xf7;
+ 		}
+@@ -4255,7 +4261,7 @@
+ 			 * would wakeup the host when disconnecting due to
+ 			 * suspend.
+ 			 */
+-			if (!hdev->suspended)
++			if (!hdev->suspended || hci_conn_count(hdev))
+ 				events[0] |= 0x10; /* Disconnection Complete */
+ 			events[2] |= 0x04; /* Number of Completed Packets */
+ 			events[3] |= 0x02; /* Data Buffer Overflow */
+@@ -6017,26 +6023,47 @@
+ 	return err;
+ }
+ 
+-static int hci_disconnect_all_sync(struct hci_dev *hdev, u8 reason)
+-{
+-	struct list_head *head = &hdev->conn_hash.list;
+-	struct hci_conn *conn;
+-
+-	rcu_read_lock();
+-	while ((conn = list_first_or_null_rcu(head, struct hci_conn, list))) {
+-		/* Make sure the connection is not freed while unlocking */
+-		conn = hci_conn_get(conn);
++/* Caller holds hdev->lock. Keep only established LE connections whose
++ * owner explicitly allowed remote wakeup. Pending connects and other links
++ * still follow the normal suspend teardown. Power-off never retains a link.
++ */
++static bool hci_keep_wake_conn(struct hci_dev *hdev, struct hci_conn *conn)
++{
++	struct hci_conn_params *params;
++
++	if (conn->type != LE_LINK || conn->state != BT_CONNECTED)
++		return false;
++
++	params = hci_conn_params_lookup(hdev, &conn->dst, conn->dst_type);
++	return params && (READ_ONCE(params->flags) & HCI_CONN_FLAG_REMOTE_WAKEUP);
++}
++
++static int hci_disconnect_all_sync(struct hci_dev *hdev, u8 reason,
++				   bool keep_wake_le)
++{
++	struct hci_conn *conn, *drop;
++
++	for (;;) {
++		drop = NULL;
++		hci_dev_lock(hdev);
++		rcu_read_lock();
++		list_for_each_entry_rcu(conn, &hdev->conn_hash.list, list) {
++			if (keep_wake_le && hci_keep_wake_conn(hdev, conn))
++				continue;
++			drop = hci_conn_get(conn);
++			break;
++		}
+ 		rcu_read_unlock();
+-		/* Disregard possible errors since hci_conn_del shall have been
+-		 * called even in case of errors had occurred since it would
+-		 * then cause hci_conn_failed to be called which calls
+-		 * hci_conn_del internally.
++		hci_dev_unlock(hdev);
++		if (!drop)
++			break;
++
++		/* Abort deletes the connection, including on command failure.
++		 * Restart the traversal after dropping locks and waiting for HCI.
+ 		 */
+-		hci_abort_conn_sync(hdev, conn, reason);
+-		hci_conn_put(conn);
+-		rcu_read_lock();
+-	}
+-	rcu_read_unlock();
++		hci_abort_conn_sync(hdev, drop, reason);
++		hci_conn_put(drop);
++	}
+ 
+ 	return 0;
+ }
+@@ -6074,7 +6101,7 @@
+ 		goto out;
+ 
+ 	/* Terminated due to Power Off */
+-	err = hci_disconnect_all_sync(hdev, HCI_ERROR_REMOTE_POWER_OFF);
++	err = hci_disconnect_all_sync(hdev, HCI_ERROR_REMOTE_POWER_OFF, false);
+ 	if (err)
+ 		goto out;
+ 
+@@ -6502,7 +6529,7 @@
+  * Pause discovery (active scanning/inquiry)
+  * Pause Directed Advertising/Advertising
+  * Pause Scanning (passive scanning in case discovery was not active)
+- * Disconnect all connections
++ * Disconnect connections (optionally retain wake-enabled LE links)
+  * Set suspend_status to BT_SUSPEND_DISCONNECT if hdev cannot wakeup
+  * otherwise:
+  * Update event mask (only set events that are allowed to wake up the host)
+@@ -6534,8 +6561,12 @@
+ 	hci_pause_scan_sync(hdev);
+ 
+ 	if (hci_conn_count(hdev)) {
+-		/* Soft disconnect everything (power off) */
+-		err = hci_disconnect_all_sync(hdev, HCI_ERROR_REMOTE_POWER_OFF);
++		/* A wake-capable controller can maintain selected LE links in
++		 * hardware and wake the host for GATT traffic or link loss.
++		 */
++		err = hci_disconnect_all_sync(hdev, HCI_ERROR_REMOTE_POWER_OFF,
++					      READ_ONCE(suspend_keep_wake_le) &&
++					      hdev->wakeup && hdev->wakeup(hdev));
+ 		if (err) {
+ 			/* Set state to BT_RUNNING so resume doesn't notify */
+ 			hdev->suspend_state = BT_RUNNING;
+@@ -6543,8 +6574,8 @@
+ 			return err;
+ 		}
+ 
+-		/* Update event mask so only the allowed event can wakeup the
+-		 * host.
++		/* Retained links must also report Disconnection Complete so
++		 * link loss wakes the host to re-arm discovery.
+ 		 */
+ 		hci_set_event_mask_sync(hdev);
+ 	}

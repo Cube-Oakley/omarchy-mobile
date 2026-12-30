@@ -1,0 +1,114 @@
+--- a/src/managers/SeatManager.cpp
++++ b/src/managers/SeatManager.cpp
+@@ -17,6 +17,15 @@
+ #include <algorithm>
+ #include <hyprutils/utils/ScopeGuard.hpp>
+ #include <ranges>
++#include <unordered_map>
++
++// Which client each touch point went down on (Omarchy Mobile). One touch focus
++// serves every finger here, so with fingers on two clients a lift went to the
++// newest finger's client: the other never heard its finger lift. Qt then kept
++// it pressed and ignored every later touch on that client: the shell's
++// gestures and lock screen stopped answering while an app scrolled on (OnePlus
++// 13, October 23). A lift now goes to the client its finger went down on.
++static std::unordered_map<int32_t, WP<CWLSurfaceResource>> s_touchPoints;
+ 
+ using namespace Hyprutils::Utils;
+ 
+@@ -464,13 +473,48 @@
+ 
+     m_listeners.touchSurfaceDestroy = surf->m_events.destroy.listen([this, timeMs, id] { sendTouchUp(timeMs + 10, id); });
+ 
++    s_touchPoints[id] = surf;
+     m_touchLocks++;
+ 
+     if (m_touchLocks <= 1)
+         m_events.touchFocusChange.emit();
+ }
+ 
++// A lift the input manager would drop (its event bus said cancelled, a
++// workspace swipe had it, or no surface had the focus any more): the client its
++// finger went down on still gets it, so no point stays pressed there.
++void omarchyTouchLiftLost(uint32_t timeMs, int32_t id) {
++    // sendTouchUp routes it by the point's client (and copes with no focus).
++    if (s_touchPoints.contains(id))
++        g_pSeatManager->sendTouchUp(timeMs, id);
++}
++
+ void CSeatManager::sendTouchUp(uint32_t timeMs, int32_t id) {
++    // A finger that went down on another client than the focused one: its lift
++    // (and a frame, which Qt waits for) goes there.
++    const auto POINT = s_touchPoints.find(id);
++    if (POINT != s_touchPoints.end()) {
++        const auto SURF = POINT->second.lock();
++        s_touchPoints.erase(POINT);
++        if (SURF && (!m_state.touchFocusResource || SURF->client() != m_state.touchFocusResource->client())) {
++            for (auto const& r : m_seatResources) {
++                if (r->resource->client() != SURF->client())
++                    continue;
++                for (auto const& t : r->resource->m_touches) {
++                    if (!t)
++                        continue;
++                    t->sendUp(timeMs, id);
++                    t->sendFrame();
++                }
++            }
++            if (m_touchLocks > 0)
++                m_touchLocks--;
++            if (m_touchLocks <= 0)
++                m_events.touchFocusChange.emit();
++            return;
++        }
++    }
++
+     if (!m_state.touchFocusResource || m_touchLocks <= 0)
+         return;
+ 
+@@ -547,6 +591,11 @@
+     // A cancel ends every touch point of the client (Omarchy Mobile: the
+     // back strip takes a touch over from an app with it).
+     m_touchLocks = 0;
++    const auto CANCELLED = m_state.touchFocusResource->client();
++    std::erase_if(s_touchPoints, [CANCELLED](const auto& point) {
++        const auto SURF = point.second.lock();
++        return !SURF || SURF->client() == CANCELLED;
++    });
+ }
+ 
+ void CSeatManager::sendTouchShape(int32_t id, const Vector2D& shape) {
+--- a/src/managers/input/Touch.cpp
++++ b/src/managers/input/Touch.cpp
+@@ -22,6 +22,7 @@
+ // gets wl_touch.cancel and the strip gets the touch, from where it landed.
+ // A strip's input region is where its swipe may start.
+ extern Desktop::View::CLayerSurface* g_omarchyHitTestSkip; // ViewHitTester.cpp
++void omarchyTouchLiftLost(uint32_t timeMs, int32_t id);    // SeatManager.cpp
+ 
+ namespace {
+     // The strips' layer names and the way into the screen from each.
+@@ -215,18 +216,23 @@
+     Event::SCallbackInfo info;
+     if (!CLAIMED)
+         Event::bus()->m_events.input.touch.up.emit(e, info);
+-    if (info.cancelled)
++    if (info.cancelled) {
++        omarchyTouchLiftLost(e.timeMs, e.touchID);
+         return;
++    }
+ 
+     if (g_pUnifiedWorkspaceSwipe->isGestureInProgress()) {
+         // If there was a swipe from this finger, end it.
+         if (e.touchID == g_pUnifiedWorkspaceSwipe->m_touchID)
+             g_pUnifiedWorkspaceSwipe->end();
++        omarchyTouchLiftLost(e.timeMs, e.touchID);
+         return;
+     }
+ 
+     if (m_touchData.touchFocusSurface)
+         g_pSeatManager->sendTouchUp(e.timeMs, e.touchID);
++    else
++        omarchyTouchLiftLost(e.timeMs, e.touchID);
+ }
+ 
+ void CInputManager::onTouchMove(ITouch::SMotionEvent e) {

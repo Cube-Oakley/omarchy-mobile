@@ -1,0 +1,1210 @@
+omarchy-mobile: AOSP's AIDL external camera provider (android15-release,
+hardware/interfaces camera/{device,provider,common}/default) for Waydroid on
+the OnePlus 13. Applied by scripts/build-waydroid-camera.sh; README.md here
+explains each change. In short:
+
+- cameras by V4L2 node in external_camera_config.xml (Provider/Camera: id,
+  facing front/back/external, sensor orientation); unlisted nodes ignored;
+  configured nodes that are not capture devices yet are probed again
+- portrait YUYV frames turned into landscape sensor frames by the
+  orientation (SupportedV4L2Format::rotation; V4L2 ioctls keep the V4L2 size)
+- V4L2_PIX_FMT_YUYV input next to MJPEG (libyuv)
+- Device/ExtraSizes: smaller sizes cropped and scaled from the largest mode
+- Device/PrivateFormat: IMPLEMENTATION_DEFINED streams as RGBA_8888
+- the HIDL mapper replaced by src/HandleImporter (AHardwareBuffer): the
+  lock calls say which format and size they expect; a buffer gralloc cannot
+  lock fails as a buffer error instead of a device error; flexible YUV
+  layouts written generically
+- fixes: null bufPtr when cameraserver has no buffer, acquire fence -1
+  instead of fd 0, 500 ms buffer request timeout, STREAMON retry count, the
+  JPEG stream's own buffer size, poll() timeouts before DQBUF, no Android 14
+  sensor.readoutTimestamp key, Android 13 header include order, the
+  provider's camera map read under its lock in setCallback, no
+  CAMERA_OUTPUT producer usage (minigbm's gbm_mesa refuses it)
+
+diff --git a/camera/common/default/VendorTagDescriptor.cpp b/camera/common/default/VendorTagDescriptor.cpp
+index fba9caa..611eaa5 100644
+--- a/camera/common/default/VendorTagDescriptor.cpp
++++ b/camera/common/default/VendorTagDescriptor.cpp
+@@ -16,9 +16,10 @@
+ 
+ #define LOG_TAG "CamComm1.0-VTDesc"
+ 
+-#include <camera_metadata_hidden.h>
+ #include <log/log.h>
+ #include <system/camera_metadata.h>
++// omarchy-mobile: after camera_metadata.h, which Android 13's version needs
++#include <camera_metadata_hidden.h>
+ #include <utils/Errors.h>
+ #include <utils/Mutex.h>
+ #include <utils/SortedVector.h>
+diff --git a/camera/device/default/ExternalCameraDevice.cpp b/camera/device/default/ExternalCameraDevice.cpp
+index 8e84748..64b165b 100644
+--- a/camera/device/default/ExternalCameraDevice.cpp
++++ b/camera/device/default/ExternalCameraDevice.cpp
+@@ -39,8 +39,14 @@ namespace {
+ // Other formats to consider in the future:
+ // * V4L2_PIX_FMT_YVU420 (== YV12)
+ // * V4L2_PIX_FMT_YVYU (YVYU: can be converted to YV12 or other YUV420_888 formats)
+-const std::array<uint32_t, /*size*/ 2> kSupportedFourCCs{
+-        {V4L2_PIX_FMT_MJPEG, V4L2_PIX_FMT_Z16}};  // double braces required in C++11
++// omarchy-mobile: and YUYV, what v4l2loopback webcams such as the OnePlus 13's
++// camera bridge (adapter/webcam) give.
++const std::array<uint32_t, /*size*/ 3> kSupportedFourCCs{
++        {V4L2_PIX_FMT_MJPEG, V4L2_PIX_FMT_YUYV, V4L2_PIX_FMT_Z16}};
++
++bool isColorFourcc(uint32_t fourcc) {
++    return fourcc == V4L2_PIX_FMT_MJPEG || fourcc == V4L2_PIX_FMT_YUYV;
++}
+ 
+ constexpr int MAX_RETRY = 5;                  // Allow retry v4l2 open failures a few times.
+ constexpr int OPEN_RETRY_SLEEP_US = 100'000;  // 100ms * MAX_RETRY = 0.5 seconds
+@@ -54,7 +60,9 @@ ExternalCameraDevice::ExternalCameraDevice(const std::string& devicePath,
+                                            const ExternalCameraConfig& config)
+     : mCameraId("-1"), mDevicePath(devicePath), mCfg(config) {
+     std::smatch sm;
+-    if (std::regex_match(mDevicePath, sm, kDevicePathRE)) {
++    if (const auto* node = mCfg.cameraNode(mDevicePath)) {
++        mCameraId = node->id;  // omarchy-mobile: the configured id
++    } else if (std::regex_match(mDevicePath, sm, kDevicePathRE)) {
+         mCameraId = std::to_string(mCfg.cameraIdOffset + std::stoi(sm[1]));
+     } else {
+         ALOGE("%s: device path match failed for %s", __FUNCTION__, mDevicePath.c_str());
+@@ -208,12 +216,24 @@ bool ExternalCameraDevice::isInitFailedLocked() {
+ }
+ 
+ void ExternalCameraDevice::initSupportedFormatsLocked(int fd) {
+-    std::vector<SupportedV4L2Format> horizontalFmts =
+-            getCandidateSupportedFormatsLocked(fd, HORIZONTAL, mCfg.fpsLimits, mCfg.depthFpsLimits,
+-                                               mCfg.minStreamSize, mCfg.depthEnabled);
+-    std::vector<SupportedV4L2Format> verticalFmts =
+-            getCandidateSupportedFormatsLocked(fd, VERTICAL, mCfg.fpsLimits, mCfg.depthFpsLimits,
+-                                               mCfg.minStreamSize, mCfg.depthEnabled);
++    // omarchy-mobile: a portrait webcam's frames are upright as the device is
++    // held; turned counterclockwise by the configured sensor orientation they
++    // become the landscape frame the HAL expects, which Android turns back.
++    uint32_t portraitRotation = 0;
++    if (const auto* node = mCfg.cameraNode(mDevicePath)) {
++        if (node->orientation == 90 || node->orientation == 270) {
++            portraitRotation = 360 - node->orientation;
++        }
++    }
++    std::vector<SupportedV4L2Format> horizontalFmts = getCandidateSupportedFormatsLocked(
++            fd, HORIZONTAL, mCfg.fpsLimits, mCfg.depthFpsLimits, mCfg.minStreamSize,
++            mCfg.depthEnabled, portraitRotation);
++    std::vector<SupportedV4L2Format> verticalFmts = getCandidateSupportedFormatsLocked(
++            fd, VERTICAL, mCfg.fpsLimits, mCfg.depthFpsLimits, mCfg.minStreamSize,
++            mCfg.depthEnabled, portraitRotation);
++    // Before the choice below, so it counts the sizes each cropping can give.
++    addDerivedFormats(HORIZONTAL, mCfg.extraSizes, &horizontalFmts);
++    addDerivedFormats(VERTICAL, mCfg.extraSizes, &verticalFmts);
+ 
+     size_t horiSize = horizontalFmts.size();
+     size_t vertSize = verticalFmts.size();
+@@ -332,6 +352,7 @@ status_t ExternalCameraDevice::initAvailableCapabilities(
+                 hasDepth = true;
+                 break;
+             case V4L2_PIX_FMT_MJPEG:
++            case V4L2_PIX_FMT_YUYV:
+                 hasColor = true;
+                 break;
+             default:
+@@ -420,7 +441,9 @@ status_t ExternalCameraDevice::initDefaultCharsKeys(
+     const uint8_t opticalStabilizationMode = ANDROID_LENS_OPTICAL_STABILIZATION_MODE_OFF;
+     UPDATE(ANDROID_LENS_INFO_AVAILABLE_OPTICAL_STABILIZATION, &opticalStabilizationMode, 1);
+ 
+-    const uint8_t facing = ANDROID_LENS_FACING_EXTERNAL;
++    // omarchy-mobile: front or back when the node is configured as one.
++    const auto* node = mCfg.cameraNode(mDevicePath);
++    const uint8_t facing = node != nullptr ? node->facing : ANDROID_LENS_FACING_EXTERNAL;
+     UPDATE(ANDROID_LENS_FACING, &facing, 1);
+ 
+     // android.noiseReduction
+@@ -473,7 +496,8 @@ status_t ExternalCameraDevice::initDefaultCharsKeys(
+     // natural display orientation. For devices with natural landscape display (ex: tablet/TV), the
+     // orientation should be 0. For devices with natural portrait display (phone), the orientation
+     // should be 270.
+-    const int32_t orientation = mCfg.orientation;
++    const int32_t orientation =
++            node != nullptr && node->orientation >= 0 ? node->orientation : mCfg.orientation;
+     UPDATE(ANDROID_SENSOR_ORIENTATION, &orientation, 1);
+ 
+     // android.shading
+@@ -497,8 +521,8 @@ status_t ExternalCameraDevice::initDefaultCharsKeys(
+     const int32_t maxLatency = ANDROID_SYNC_MAX_LATENCY_UNKNOWN;
+     UPDATE(ANDROID_SYNC_MAX_LATENCY, &maxLatency, 1);
+ 
+-    const uint8_t sensorReadoutTimestamp = ANDROID_SENSOR_READOUT_TIMESTAMP_NOT_SUPPORTED;
+-    UPDATE(ANDROID_SENSOR_READOUT_TIMESTAMP, &sensorReadoutTimestamp, 1);
++    // omarchy-mobile: no android.sensor.readoutTimestamp, an Android 14 key
++    // Android 13's camera service does not know.
+ 
+     /* Other sensor/RAW related keys:
+      * android.sensor.info.colorFilterArrangement -> no need if we don't do RAW
+@@ -636,7 +660,7 @@ status_t ExternalCameraDevice::initOutputCharsKeys(
+ 
+     // For V4L2_PIX_FMT_Z16
+     std::array<int, /*size*/ 1> halDepthFormats{{HAL_PIXEL_FORMAT_Y16}};
+-    // For V4L2_PIX_FMT_MJPEG
++    // For V4L2_PIX_FMT_MJPEG and V4L2_PIX_FMT_YUYV
+     std::array<int, /*size*/ 3> halFormats{{HAL_PIXEL_FORMAT_BLOB, HAL_PIXEL_FORMAT_YCbCr_420_888,
+                                             HAL_PIXEL_FORMAT_IMPLEMENTATION_DEFINED}};
+ 
+@@ -646,6 +670,7 @@ status_t ExternalCameraDevice::initOutputCharsKeys(
+                 hasDepth = true;
+                 break;
+             case V4L2_PIX_FMT_MJPEG:
++            case V4L2_PIX_FMT_YUYV:
+                 hasColor = true;
+                 break;
+             default:
+@@ -721,11 +746,17 @@ status_t ExternalCameraDevice::initOutputCharsKeysByFormat(
+     std::vector<int64_t> minFrameDurations;
+     std::vector<int64_t> stallDurations;
+ 
++    std::set<std::pair<int32_t, int32_t>> sizesDone;
+     for (const auto& supportedFormat : mSupportedFormats) {
+-        if (supportedFormat.fourcc != fourcc) {
++        // omarchy-mobile: all color 4CCs (MJPEG, YUYV) give the color formats.
++        if (supportedFormat.fourcc != fourcc &&
++            !(isColorFourcc(supportedFormat.fourcc) && isColorFourcc(fourcc))) {
+             // Skip 4CCs not meant for the halFormats
+             continue;
+         }
++        if (!sizesDone.insert({supportedFormat.width, supportedFormat.height}).second) {
++            continue;  // the same size from another 4CC
++        }
+         for (const auto& format : halFormats) {
+             streamConfigurations.push_back(format);
+             streamConfigurations.push_back(supportedFormat.width);
+@@ -814,8 +845,8 @@ void ExternalCameraDevice::getFrameRateList(int fd, double fpsUpperBound,
+     v4l2_frmivalenum frameInterval{
+             .index = 0,
+             .pixel_format = format->fourcc,
+-            .width = static_cast<__u32>(format->width),
+-            .height = static_cast<__u32>(format->height),
++            .width = static_cast<__u32>(format->v4l2Width()),
++            .height = static_cast<__u32>(format->v4l2Height()),
+     };
+ 
+     for (frameInterval.index = 0;
+@@ -879,7 +910,7 @@ std::vector<SupportedV4L2Format> ExternalCameraDevice::getCandidateSupportedForm
+         int fd, CroppingType cropType,
+         const std::vector<ExternalCameraConfig::FpsLimitation>& fpsLimits,
+         const std::vector<ExternalCameraConfig::FpsLimitation>& depthFpsLimits,
+-        const Size& minStreamSize, bool depthEnabled) {
++        const Size& minStreamSize, bool depthEnabled, uint32_t portraitRotation) {
+     std::vector<SupportedV4L2Format> outFmts;
+     struct v4l2_fmtdesc fmtdesc {
+         .index = 0, .type = V4L2_BUF_TYPE_VIDEO_CAPTURE
+@@ -913,23 +944,27 @@ std::vector<SupportedV4L2Format> ExternalCameraDevice::getCandidateSupportedForm
+                       (fmtdesc.pixelformat >> 16) & 0xFF, (fmtdesc.pixelformat >> 24) & 0xFF,
+                       frameSize.discrete.width, frameSize.discrete.height);
+ 
+-                // Disregard h > w formats so all aspect ratio (h/w) <= 1.0
+-                // This will simplify the crop/scaling logic down the road
+-                if (frameSize.discrete.height > frameSize.discrete.width) {
+-                    continue;
+-                }
+-
+-                // Discard all formats which is smaller than minStreamSize
+-                if (frameSize.discrete.width < minStreamSize.width ||
+-                    frameSize.discrete.height < minStreamSize.height) {
+-                    continue;
+-                }
+-
+                 SupportedV4L2Format format{
+                         .width = static_cast<int32_t>(frameSize.discrete.width),
+                         .height = static_cast<int32_t>(frameSize.discrete.height),
+                         .fourcc = fmtdesc.pixelformat};
+ 
++                // Disregard h > w formats so all aspect ratio (h/w) <= 1.0
++                // This will simplify the crop/scaling logic down the road
++                // omarchy-mobile: unless they are turned into landscape ones.
++                if (format.height > format.width) {
++                    if (portraitRotation == 0 || format.fourcc != V4L2_PIX_FMT_YUYV) {
++                        continue;
++                    }
++                    std::swap(format.width, format.height);
++                    format.rotation = portraitRotation;
++                }
++
++                // Discard all formats which is smaller than minStreamSize
++                if (format.width < minStreamSize.width || format.height < minStreamSize.height) {
++                    continue;
++                }
++
+                 if (format.fourcc == V4L2_PIX_FMT_Z16 && depthEnabled) {
+                     updateFpsBounds(fd, cropType, depthFpsLimits, format, outFmts);
+                 } else {
+@@ -943,26 +978,63 @@ std::vector<SupportedV4L2Format> ExternalCameraDevice::getCandidateSupportedForm
+     return outFmts;
+ }
+ 
++void ExternalCameraDevice::sortFormats(CroppingType cropType,
++                                       std::vector<SupportedV4L2Format>& sortedFmts) {
++    if (cropType == VERTICAL) {
++        std::stable_sort(sortedFmts.begin(), sortedFmts.end(),
++                         [](const SupportedV4L2Format& a, const SupportedV4L2Format& b) -> bool {
++                             if (a.width == b.width) {
++                                 return a.height < b.height;
++                             }
++                             return a.width < b.width;
++                         });
++    } else {
++        std::stable_sort(sortedFmts.begin(), sortedFmts.end(),
++                         [](const SupportedV4L2Format& a, const SupportedV4L2Format& b) -> bool {
++                             if (a.height == b.height) {
++                                 return a.width < b.width;
++                             }
++                             return a.height < b.height;
++                         });
++    }
++}
++
++void ExternalCameraDevice::addDerivedFormats(CroppingType cropType, const std::vector<Size>& sizes,
++                                             std::vector<SupportedV4L2Format>* pFmts) {
++    std::vector<SupportedV4L2Format>& fmts = *pFmts;
++    if (fmts.empty()) {
++        return;
++    }
++    const SupportedV4L2Format largest = fmts.back();
++    const float largestAr = ASPECT_RATIO(largest);
++    for (const auto& sz : sizes) {
++        if (sz.width > largest.width || sz.height > largest.height) {
++            continue;  // only scaled down
++        }
++        if (std::any_of(fmts.begin(), fmts.end(), [&](const SupportedV4L2Format& f) {
++                return f.width == sz.width && f.height == sz.height;
++            })) {
++            continue;
++        }
++        // The same cropping rule as trimSupportedFormats.
++        const float ar = ASPECT_RATIO(sz);
++        if (!isAspectRatioClose(ar, largestAr) &&
++            !(cropType == HORIZONTAL && ar < largestAr) && !(cropType == VERTICAL && ar > largestAr)) {
++            continue;
++        }
++        SupportedV4L2Format derived = largest;
++        derived.width = sz.width;
++        derived.height = sz.height;
++        derived.derived = true;
++        fmts.push_back(derived);
++    }
++    sortFormats(cropType, fmts);
++}
++
+ void ExternalCameraDevice::trimSupportedFormats(CroppingType cropType,
+                                                 std::vector<SupportedV4L2Format>* pFmts) {
+     std::vector<SupportedV4L2Format>& sortedFmts = *pFmts;
+-    if (cropType == VERTICAL) {
+-        std::sort(sortedFmts.begin(), sortedFmts.end(),
+-                  [](const SupportedV4L2Format& a, const SupportedV4L2Format& b) -> bool {
+-                      if (a.width == b.width) {
+-                          return a.height < b.height;
+-                      }
+-                      return a.width < b.width;
+-                  });
+-    } else {
+-        std::sort(sortedFmts.begin(), sortedFmts.end(),
+-                  [](const SupportedV4L2Format& a, const SupportedV4L2Format& b) -> bool {
+-                      if (a.height == b.height) {
+-                          return a.width < b.width;
+-                      }
+-                      return a.height < b.height;
+-                  });
+-    }
++    sortFormats(cropType, sortedFmts);
+ 
+     if (sortedFmts.empty()) {
+         ALOGE("%s: input format list is empty!", __FUNCTION__);
+diff --git a/camera/device/default/ExternalCameraDevice.h b/camera/device/default/ExternalCameraDevice.h
+index bcae194..7f92ee6 100644
+--- a/camera/device/default/ExternalCameraDevice.h
++++ b/camera/device/default/ExternalCameraDevice.h
+@@ -114,15 +114,25 @@ class ExternalCameraDevice : public BnCameraDevice {
+                                 std::vector<SupportedV4L2Format>& outFmts);
+ 
+     // Get candidate supported formats list of input cropping type.
++    // omarchy-mobile: portraitRotation turns portrait frames (taller than
++    // wide, which AOSP drops) into landscape sensor frames; 0 drops them.
+     static std::vector<SupportedV4L2Format> getCandidateSupportedFormatsLocked(
+             int fd, CroppingType cropType,
+             const std::vector<ExternalCameraConfig::FpsLimitation>& fpsLimits,
+             const std::vector<ExternalCameraConfig::FpsLimitation>& depthFpsLimits,
+-            const Size& minStreamSize, bool depthEnabled);
++            const Size& minStreamSize, bool depthEnabled, uint32_t portraitRotation);
+     // Trim supported format list by the cropping type. Also sort output formats by width/height
+     static void trimSupportedFormats(CroppingType cropType,
+                                      /*inout*/ std::vector<SupportedV4L2Format>* pFmts);
+ 
++    // omarchy-mobile: sort as trimSupportedFormats does.
++    static void sortFormats(CroppingType cropType, std::vector<SupportedV4L2Format>& fmts);
++
++    // omarchy-mobile: add the configured extra sizes that can be cropped
++    // (by cropType) and scaled down from the largest format.
++    static void addDerivedFormats(CroppingType cropType, const std::vector<Size>& sizes,
++                                  /*inout*/ std::vector<SupportedV4L2Format>* pFmts);
++
+     Mutex mLock;
+     bool mInitialized = false;
+     bool mInitFailed = false;
+diff --git a/camera/device/default/ExternalCameraDeviceSession.cpp b/camera/device/default/ExternalCameraDeviceSession.cpp
+index 91196d4..d99809a 100644
+--- a/camera/device/default/ExternalCameraDeviceSession.cpp
++++ b/camera/device/default/ExternalCameraDeviceSession.cpp
+@@ -35,6 +35,7 @@
+ #include <aidlcommonsupport/NativeHandle.h>
+ #include <convert.h>
+ #include <linux/videodev2.h>
++#include <poll.h>
+ #include <sync/sync.h>
+ #include <utils/Trace.h>
+ #include <deque>
+@@ -65,6 +66,24 @@ constexpr int IOCTL_RETRY_SLEEP_US = 33000;  // 33ms * MAX_RETRY = 0.5 seconds
+ static constexpr int kDumpLockRetries = 50;
+ static constexpr int kDumpLockSleep = 60000;
+ 
++// omarchy-mobile: a v4l2loopback webcam has no frames while its writer waits
++// for the camera (adapter/webcam: while Omarchy Camera has it), and a
++// blocking DQBUF would then hold the session, and cameraserver's calls into
++// it, until the camera is free. Wait this long, then fail the request.
++constexpr int kFirstFrameTimeoutMs = 5000;  // the bridge opens the camera on demand
++constexpr int kFrameTimeoutMs = 3000;
++
++bool waitForFrame(int fd, int timeoutMs) {
++    pollfd pfd = {.fd = fd, .events = POLLIN};
++    int ret = TEMP_FAILURE_RETRY(poll(&pfd, 1, timeoutMs));
++    if (ret <= 0 || !(pfd.revents & POLLIN)) {
++        ALOGE("%s: no V4L2 frame in %d ms (%s)", __FUNCTION__, timeoutMs,
++              ret < 0 ? strerror(errno) : "timeout");
++        return false;
++    }
++    return true;
++}
++
+ bool tryLock(Mutex& mutex) {
+     bool locked = false;
+     for (int i = 0; i < kDumpLockRetries; ++i) {
+@@ -362,6 +381,9 @@ ScopedAStatus ExternalCameraDeviceSession::configureStreams(
+     // Find the smallest format that matches the desired aspect ratio and is wide/high enough
+     SupportedV4L2Format v4l2Fmt{.width = 0, .height = 0};
+     for (const auto& fmt : mSupportedFormats) {
++        if (fmt.derived) {
++            continue;  // omarchy-mobile: scaled from a V4L2 mode, not one
++        }
+         uint32_t dim = (mCroppingType == VERTICAL) ? fmt.width : fmt.height;
+         if (dim >= maxDim) {
+             float aspectRatio = ASPECT_RATIO(fmt);
+@@ -377,6 +399,9 @@ ScopedAStatus ExternalCameraDeviceSession::configureStreams(
+     if (v4l2Fmt.width == 0) {
+         // Cannot find exact good aspect ratio candidate, try to find a close one
+         for (const auto& fmt : mSupportedFormats) {
++            if (fmt.derived) {
++                continue;
++            }
+             uint32_t dim = (mCroppingType == VERTICAL) ? fmt.width : fmt.height;
+             if (dim >= maxDim) {
+                 float aspectRatio = ASPECT_RATIO(fmt);
+@@ -418,6 +443,13 @@ ScopedAStatus ExternalCameraDeviceSession::configureStreams(
+         return fromStatus(Status::INTERNAL_ERROR);
+     }
+ 
++    // omarchy-mobile: the JPEG stream's buffer size as cameraserver allocated
++    // it, which gralloc checks when the buffer is imported (HandleImporter).
++    for (const auto& stream : in_requestedConfiguration.streams) {
++        if (stream.format == PixelFormat::BLOB && stream.bufferSize > 0) {
++            blobBufferSize = static_cast<uint32_t>(stream.bufferSize);
++        }
++    }
+     mBlobBufferSize = blobBufferSize;
+     status = mOutputThread->allocateIntermediateBuffers(
+             v4lSize, mMaxThumbResolution, in_requestedConfiguration.streams, blobBufferSize);
+@@ -431,11 +463,12 @@ ScopedAStatus ExternalCameraDeviceSession::configureStreams(
+     for (size_t i = 0; i < in_requestedConfiguration.streams.size(); i++) {
+         out[i].overrideDataSpace = in_requestedConfiguration.streams[i].dataSpace;
+         out[i].id = in_requestedConfiguration.streams[i].id;
+-        // TODO: double check should we add those CAMERA flags
++        // omarchy-mobile: no CAMERA_OUTPUT. The frames are written by the CPU,
++        // and minigbm's gbm_mesa backend refuses to allocate any buffer that
++        // asks for camera usage (the app's preview fails to dequeue).
+         mStreamMap[in_requestedConfiguration.streams[i].id].usage = out[i].producerUsage =
+                 static_cast<BufferUsage>(((int64_t)in_requestedConfiguration.streams[i].usage) |
+-                                         ((int64_t)BufferUsage::CPU_WRITE_OFTEN) |
+-                                         ((int64_t)BufferUsage::CAMERA_OUTPUT));
++                                         ((int64_t)BufferUsage::CPU_WRITE_OFTEN));
+         out[i].consumerUsage = static_cast<BufferUsage>(0);
+         out[i].maxBuffers = static_cast<int32_t>(mV4L2BufferCount);
+ 
+@@ -452,7 +485,9 @@ ScopedAStatus ExternalCameraDeviceSession::configureStreams(
+                 // This should look at the Stream's dataspace flag to determine the format or leave
+                 // it as is if the rest of the system knows how to handle a private format. To keep
+                 // this HAL generic, this is being overridden to YUV420
+-                out[i].overrideFormat = PixelFormat::YCBCR_420_888;
++                // omarchy-mobile: or to the configured format (RGBA_8888 for
++                // Waydroid, whose grallocs cannot always allocate or map YUV).
++                out[i].overrideFormat = static_cast<PixelFormat>(mCfg.privateFormat);
+                 // Save overridden format in mStreamMap
+                 mStreamMap[in_requestedConfiguration.streams[i].id].format = out[i].overrideFormat;
+                 break;
+@@ -663,7 +698,9 @@ Status ExternalCameraDeviceSession::processOneCaptureRequest(const CaptureReques
+         halBuf.format = stream.format;
+         halBuf.usage = stream.usage;
+         halBuf.bufPtr = nullptr;  // threadloop will request buffer from cameraservice
+-        halBuf.acquireFence = 0;  // threadloop will request fence from cameraservice
++        // omarchy-mobile: -1, not 0, which a failed buffer request would
++        // otherwise hand back to cameraserver as a fence fd.
++        halBuf.acquireFence = -1;  // threadloop will request fence from cameraservice
+         halBuf.fenceTimeout = false;
+     }
+     {
+@@ -1062,8 +1099,8 @@ int ExternalCameraDeviceSession::configureV4l2StreamLocked(const SupportedV4L2Fo
+     // VIDIOC_S_FMT w/h/fmt
+     v4l2_format fmt;
+     fmt.type = V4L2_BUF_TYPE_VIDEO_CAPTURE;
+-    fmt.fmt.pix.width = v4l2Fmt.width;
+-    fmt.fmt.pix.height = v4l2Fmt.height;
++    fmt.fmt.pix.width = v4l2Fmt.v4l2Width();  // omarchy-mobile: before any rotation
++    fmt.fmt.pix.height = v4l2Fmt.v4l2Height();
+     fmt.fmt.pix.pixelformat = v4l2Fmt.fourcc;
+ 
+     {
+@@ -1085,11 +1122,11 @@ int ExternalCameraDeviceSession::configureV4l2StreamLocked(const SupportedV4L2Fo
+         }
+     }
+ 
+-    if (v4l2Fmt.width != fmt.fmt.pix.width || v4l2Fmt.height != fmt.fmt.pix.height ||
++    if (v4l2Fmt.v4l2Width() != fmt.fmt.pix.width || v4l2Fmt.v4l2Height() != fmt.fmt.pix.height ||
+         v4l2Fmt.fourcc != fmt.fmt.pix.pixelformat) {
+         ALOGE("%s: S_FMT expect %c%c%c%c %dx%d, got %c%c%c%c %dx%d instead!", __FUNCTION__,
+               v4l2Fmt.fourcc & 0xFF, (v4l2Fmt.fourcc >> 8) & 0xFF, (v4l2Fmt.fourcc >> 16) & 0xFF,
+-              (v4l2Fmt.fourcc >> 24) & 0xFF, v4l2Fmt.width, v4l2Fmt.height,
++              (v4l2Fmt.fourcc >> 24) & 0xFF, v4l2Fmt.v4l2Width(), v4l2Fmt.v4l2Height(),
+               fmt.fmt.pix.pixelformat & 0xFF, (fmt.fmt.pix.pixelformat >> 8) & 0xFF,
+               (fmt.fmt.pix.pixelformat >> 16) & 0xFF, (fmt.fmt.pix.pixelformat >> 24) & 0xFF,
+               fmt.fmt.pix.width, fmt.fmt.pix.height);
+@@ -1180,6 +1217,7 @@ int ExternalCameraDeviceSession::configureV4l2StreamLocked(const SupportedV4L2Fo
+             if (numAttempt == MAX_RETRY) {
+                 break;
+             }
++            numAttempt++;  // omarchy-mobile: as in AOSP main, or a failing STREAMON spins forever
+             if (ret < 0) {
+                 ALOGW("%s: VIDIOC_STREAMON failed, wait 33ms and try again", __FUNCTION__);
+                 usleep(IOCTL_RETRY_SLEEP_US);  // sleep 100 ms and try again
+@@ -1194,6 +1232,12 @@ int ExternalCameraDeviceSession::configureV4l2StreamLocked(const SupportedV4L2Fo
+ 
+     // Swallow first few frames after streamOn to account for bad frames from some devices
+     for (int i = 0; i < kBadFramesAfterStreamOn; i++) {
++        if (!waitForFrame(mV4l2Fd.get(), kFirstFrameTimeoutMs)) {
++            // Stream off again, so the next configuration starts clean.
++            mV4l2Streaming = true;
++            v4l2StreamOffLocked();
++            return -ETIMEDOUT;
++        }
+         v4l2_buffer buffer{};
+         buffer.type = V4L2_BUF_TYPE_VIDEO_CAPTURE;
+         buffer.memory = V4L2_MEMORY_MMAP;
+@@ -1232,6 +1276,9 @@ std::unique_ptr<V4L2Frame> ExternalCameraDeviceSession::dequeueV4l2FrameLocked(n
+         }
+     }
+ 
++    if (!waitForFrame(mV4l2Fd.get(), kFrameTimeoutMs)) {
++        return ret;
++    }
+     ATRACE_BEGIN("VIDIOC_DQBUF");
+     v4l2_buffer buffer{};
+     buffer.type = V4L2_BUF_TYPE_VIDEO_CAPTURE;
+@@ -1272,9 +1319,13 @@ std::unique_ptr<V4L2Frame> ExternalCameraDeviceSession::dequeueV4l2FrameLocked(n
+         mNumDequeuedV4l2Buffers++;
+     }
+ 
+-    return std::make_unique<V4L2Frame>(mV4l2StreamingFmt.width, mV4l2StreamingFmt.height,
+-                                       mV4l2StreamingFmt.fourcc, buffer.index, mV4l2Fd.get(),
+-                                       buffer.bytesused, buffer.m.offset);
++    // omarchy-mobile: the frame as V4L2 gives it, and how to turn it.
++    auto frame = std::make_unique<V4L2Frame>(
++            mV4l2StreamingFmt.v4l2Width(), mV4l2StreamingFmt.v4l2Height(),
++            mV4l2StreamingFmt.fourcc, buffer.index, mV4l2Fd.get(), buffer.bytesused,
++            buffer.m.offset);
++    frame->mRotation = mV4l2StreamingFmt.rotation;
++    return frame;
+ }
+ 
+ void ExternalCameraDeviceSession::enqueueV4l2Frame(const std::shared_ptr<V4L2Frame>& frame) {
+@@ -2740,7 +2791,8 @@ bool ExternalCameraDeviceSession::OutputThread::threadLoop() {
+         return false;
+     };
+ 
+-    if (req->frameIn->mFourcc != V4L2_PIX_FMT_MJPEG && req->frameIn->mFourcc != V4L2_PIX_FMT_Z16) {
++    if (req->frameIn->mFourcc != V4L2_PIX_FMT_MJPEG && req->frameIn->mFourcc != V4L2_PIX_FMT_YUYV &&
++        req->frameIn->mFourcc != V4L2_PIX_FMT_Z16) {
+         return onDeviceError("%s: do not support V4L2 format %c%c%c%c", __FUNCTION__,
+                              req->frameIn->mFourcc & 0xFF, (req->frameIn->mFourcc >> 8) & 0xFF,
+                              (req->frameIn->mFourcc >> 16) & 0xFF,
+@@ -2788,7 +2840,8 @@ bool ExternalCameraDeviceSession::OutputThread::threadLoop() {
+     }
+ 
+     // TODO: in some special case maybe we can decode jpg directly to gralloc output?
+-    if (req->frameIn->mFourcc == V4L2_PIX_FMT_MJPEG) {
++    // omarchy-mobile: and YUYV frames, turned to the sensor frame.
++    if (req->frameIn->mFourcc == V4L2_PIX_FMT_MJPEG || req->frameIn->mFourcc == V4L2_PIX_FMT_YUYV) {
+         ATRACE_BEGIN("MJPGtoI420");
+         res = 0;
+         if (mCameraMuted) {
+@@ -2799,6 +2852,10 @@ bool ExternalCameraDeviceSession::OutputThread::threadLoop() {
+                     static_cast<uint8_t*>(mYu12FrameLayout.cr), mYu12FrameLayout.cStride, 0, 0,
+                     mYu12Frame->mWidth, mYu12Frame->mHeight, mYu12Frame->mWidth,
+                     mYu12Frame->mHeight, libyuv::kRotate0, libyuv::FOURCC_RAW);
++        } else if (req->frameIn->mFourcc == V4L2_PIX_FMT_YUYV) {
++            res = convertYuyvToYu12(inData, inDataSize, req->frameIn->mWidth,
++                                    req->frameIn->mHeight, req->frameIn->mRotation,
++                                    mYu12FrameLayout, mYuyvScratch);
+         } else {
+             res = libyuv::MJPGToI420(
+                     inData, inDataSize, static_cast<uint8_t*>(mYu12FrameLayout.y),
+@@ -2846,7 +2903,8 @@ bool ExternalCameraDeviceSession::OutputThread::threadLoop() {
+     ALOGV("%s processing new request", __FUNCTION__);
+     const int kSyncWaitTimeoutMs = 500;
+     for (auto& halBuf : req->buffers) {
+-        if (*(halBuf.bufPtr) == nullptr) {
++        // omarchy-mobile: bufPtr stays null when cameraserver had no buffer.
++        if (halBuf.bufPtr == nullptr || *(halBuf.bufPtr) == nullptr) {
+             ALOGW("%s: buffer for stream %d missing", __FUNCTION__, halBuf.streamId);
+             halBuf.fenceTimeout = true;
+         } else if (halBuf.acquireFence >= 0) {
+@@ -2884,15 +2942,49 @@ bool ExternalCameraDeviceSession::OutputThread::threadLoop() {
+                     halBuf.acquireFence = relFence;
+                 }
+             } break;
++            case PixelFormat::RGBA_8888: {
++                // omarchy-mobile: IMPLEMENTATION_DEFINED streams given RGBA_8888.
++                uint32_t stride = 0;
++                void* rgba = sHandleImporter.lockRgba(*(halBuf.bufPtr),
++                                                      static_cast<uint64_t>(halBuf.usage),
++                                                      halBuf.width, halBuf.height, &stride);
++                if (rgba == nullptr) {
++                    ALOGE("%s: cannot lock stream %d's RGBA buffer", __FUNCTION__,
++                          halBuf.streamId);
++                    halBuf.fenceTimeout = true;  // returned as a buffer error
++                    continue;
++                }
++                YCbCrLayout cropAndScaled;
++                int ret = cropAndScaleLocked(mYu12Frame, Size{halBuf.width, halBuf.height},
++                                             &cropAndScaled);
++                if (ret == 0) {
++                    ret = convertYu12ToRgba(cropAndScaled, Size{halBuf.width, halBuf.height},
++                                            static_cast<uint8_t*>(rgba), stride);
++                }
++                int relFence = sHandleImporter.unlock(*(halBuf.bufPtr));
++                if (relFence >= 0) {
++                    halBuf.acquireFence = relFence;
++                }
++                if (ret != 0) {
++                    lk.unlock();
++                    return onDeviceError("%s: RGBA conversion failed!", __FUNCTION__);
++                }
++            } break;
+             case PixelFormat::YCBCR_420_888:
+             case PixelFormat::YV12: {
+-                android::Rect outRect{0, 0, static_cast<int32_t>(halBuf.width),
+-                                      static_cast<int32_t>(halBuf.height)};
+                 android_ycbcr result = sHandleImporter.lockYCbCr(
+-                        *(halBuf.bufPtr), static_cast<uint64_t>(halBuf.usage), outRect);
++                        *(halBuf.bufPtr), static_cast<uint64_t>(halBuf.usage),
++                        static_cast<int32_t>(halBuf.format), halBuf.width, halBuf.height);
+                 ALOGV("%s: outLayout y %p cb %p cr %p y_str %zu c_str %zu c_step %zu", __FUNCTION__,
+                       result.y, result.cb, result.cr, result.ystride, result.cstride,
+                       result.chroma_step);
++                if (result.y == nullptr) {
++                    // omarchy-mobile: gralloc could not map it; fail this
++                    // buffer, not the whole camera.
++                    ALOGE("%s: cannot lock stream %d's YUV buffer", __FUNCTION__, halBuf.streamId);
++                    halBuf.fenceTimeout = true;  // returned as a buffer error
++                    continue;
++                }
+                 if (result.ystride > UINT32_MAX || result.cstride > UINT32_MAX ||
+                     result.chroma_step > UINT32_MAX) {
+                     return onDeviceError("%s: lockYCbCr failed. Unexpected values!", __FUNCTION__);
+diff --git a/camera/device/default/ExternalCameraDeviceSession.h b/camera/device/default/ExternalCameraDeviceSession.h
+index 795b589..c38303e 100644
+--- a/camera/device/default/ExternalCameraDeviceSession.h
++++ b/camera/device/default/ExternalCameraDeviceSession.h
+@@ -24,9 +24,7 @@
+ #include <aidl/android/hardware/camera/device/BufferRequest.h>
+ #include <aidl/android/hardware/camera/device/Stream.h>
+ #include <android-base/unique_fd.h>
+-#include <android/hardware/graphics/mapper/2.0/IMapper.h>
+-#include <android/hardware/graphics/mapper/3.0/IMapper.h>
+-#include <android/hardware/graphics/mapper/4.0/IMapper.h>
++#include <MapperTypes.h>  // omarchy-mobile: no HIDL mapper, see HandleImporter.h
+ #include <fmq/AidlMessageQueue.h>
+ #include <utils/Thread.h>
+ #include <deque>
+@@ -153,7 +151,10 @@ class ExternalCameraDeviceSession : public BnCameraDeviceSession, public OutputT
+         // when requesting 1st buffer from a stream.
+         // TODO: consider a separate timeout for new vs. steady state?
+         // TODO: or make sure framework is warming up the pipeline during configure new stream?
+-        static const int kReqProcTimeoutMs = 66;
++        // omarchy-mobile: 66 ms in AOSP; a first buffer from Waydroid's
++        // gralloc can take longer, and a late reply then lands on the next
++        // request's buffers.
++        static const int kReqProcTimeoutMs = 500;
+ 
+         static const int kReqWaitTimeoutMs = 33;
+         static const int kReqWaitTimesWarn = 90;   // 33ms * 90 ~= 3 sec
+@@ -229,6 +230,7 @@ class ExternalCameraDeviceSession : public BnCameraDeviceSession, public OutputT
+         YCbCrLayout mYu12FrameLayout;
+         YCbCrLayout mYu12ThumbFrameLayout;
+         std::vector<uint8_t> mMuteTestPatternFrame;
++        std::vector<uint8_t> mYuyvScratch;  // omarchy-mobile: convertYuyvToYu12's
+         uint32_t mTestPatternData[4] = {0, 0, 0, 0};
+         bool mCameraMuted = false;
+         uint32_t mBlobBufferSize = 0;  // 0 -> HAL derive buffer size, else: use given size
+diff --git a/camera/device/default/ExternalCameraOfflineSession.cpp b/camera/device/default/ExternalCameraOfflineSession.cpp
+index 2d4e2e0..74bed31 100644
+--- a/camera/device/default/ExternalCameraOfflineSession.cpp
++++ b/camera/device/default/ExternalCameraOfflineSession.cpp
+@@ -389,7 +389,8 @@ bool ExternalCameraOfflineSession::OutputThread::threadLoop() {
+         return false;
+     };
+ 
+-    if (req->frameIn->mFourcc != V4L2_PIX_FMT_MJPEG && req->frameIn->mFourcc != V4L2_PIX_FMT_Z16) {
++    if (req->frameIn->mFourcc != V4L2_PIX_FMT_MJPEG && req->frameIn->mFourcc != V4L2_PIX_FMT_YUYV &&
++        req->frameIn->mFourcc != V4L2_PIX_FMT_Z16) {
+         return onDeviceError("%s: do not support V4L2 format %c%c%c%c", __FUNCTION__,
+                              req->frameIn->mFourcc & 0xFF, (req->frameIn->mFourcc >> 8) & 0xFF,
+                              (req->frameIn->mFourcc >> 16) & 0xFF,
+@@ -413,14 +414,22 @@ bool ExternalCameraOfflineSession::OutputThread::threadLoop() {
+     }
+ 
+     // TODO: in some special case maybe we can decode jpg directly to gralloc output?
+-    if (req->frameIn->mFourcc == V4L2_PIX_FMT_MJPEG) {
++    // omarchy-mobile: and YUYV frames, turned to the sensor frame.
++    if (req->frameIn->mFourcc == V4L2_PIX_FMT_MJPEG || req->frameIn->mFourcc == V4L2_PIX_FMT_YUYV) {
+         ATRACE_BEGIN("MJPGtoI420");
+-        int convRes = libyuv::MJPGToI420(
+-                inData, inDataSize, static_cast<uint8_t*>(mYu12FrameLayout.y),
+-                mYu12FrameLayout.yStride, static_cast<uint8_t*>(mYu12FrameLayout.cb),
+-                mYu12FrameLayout.cStride, static_cast<uint8_t*>(mYu12FrameLayout.cr),
+-                mYu12FrameLayout.cStride, mYu12Frame->mWidth, mYu12Frame->mHeight,
+-                mYu12Frame->mWidth, mYu12Frame->mHeight);
++        int convRes =
++                req->frameIn->mFourcc == V4L2_PIX_FMT_YUYV
++                        ? convertYuyvToYu12(inData, inDataSize, req->frameIn->mWidth,
++                                            req->frameIn->mHeight, req->frameIn->mRotation,
++                                            mYu12FrameLayout, mYuyvScratch)
++                        : libyuv::MJPGToI420(
++                                  inData, inDataSize, static_cast<uint8_t*>(mYu12FrameLayout.y),
++                                  mYu12FrameLayout.yStride,
++                                  static_cast<uint8_t*>(mYu12FrameLayout.cb),
++                                  mYu12FrameLayout.cStride,
++                                  static_cast<uint8_t*>(mYu12FrameLayout.cr),
++                                  mYu12FrameLayout.cStride, mYu12Frame->mWidth,
++                                  mYu12Frame->mHeight, mYu12Frame->mWidth, mYu12Frame->mHeight);
+         ATRACE_END();
+ 
+         if (convRes != 0) {
+@@ -449,7 +458,8 @@ bool ExternalCameraOfflineSession::OutputThread::threadLoop() {
+     ALOGV("%s processing new request", __FUNCTION__);
+     const int kSyncWaitTimeoutMs = 500;
+     for (auto& halBuf : req->buffers) {
+-        if (*(halBuf.bufPtr) == nullptr) {
++        // omarchy-mobile: bufPtr stays null when cameraserver had no buffer.
++        if (halBuf.bufPtr == nullptr || *(halBuf.bufPtr) == nullptr) {
+             ALOGW("%s: buffer for stream %d missing", __FUNCTION__, halBuf.streamId);
+             halBuf.fenceTimeout = true;
+         } else if (halBuf.acquireFence >= 0) {
+@@ -489,10 +499,9 @@ bool ExternalCameraOfflineSession::OutputThread::threadLoop() {
+             } break;
+             case PixelFormat::YCBCR_420_888:
+             case PixelFormat::YV12: {
+-                android::Rect outRect{0, 0, static_cast<int32_t>(halBuf.width),
+-                                      static_cast<int32_t>(halBuf.height)};
+                 android_ycbcr result = sHandleImporter.lockYCbCr(
+-                        *(halBuf.bufPtr), static_cast<uint64_t>(halBuf.usage), outRect);
++                        *(halBuf.bufPtr), static_cast<uint64_t>(halBuf.usage),
++                        static_cast<int32_t>(halBuf.format), halBuf.width, halBuf.height);
+                 ALOGV("%s: outLayout y %p cb %p cr %p y_str %zu c_str %zu c_step %zu", __FUNCTION__,
+                       result.y, result.cb, result.cr, result.ystride, result.cstride,
+                       result.chroma_step);
+diff --git a/camera/device/default/ExternalCameraUtils.cpp b/camera/device/default/ExternalCameraUtils.cpp
+index 2dc3c77..5fed75b 100644
+--- a/camera/device/default/ExternalCameraUtils.cpp
++++ b/camera/device/default/ExternalCameraUtils.cpp
+@@ -26,6 +26,7 @@
+ #include <algorithm>
+ #include <cinttypes>
+ #include <cmath>
++#include <cstring>
+ 
+ #define HAVE_JPEG  // required for libyuv.h to export MJPEG decode APIs
+ #include <libyuv.h>
+@@ -79,6 +80,36 @@ ExternalCameraConfig ExternalCameraConfig::loadFromCfg(const char* cfgPath) {
+         ret.cameraIdOffset = std::atoi(cameraIdOffset->GetText());
+     }
+ 
++    // omarchy-mobile: cameras by node, read before the ignore list, whose
++    // absence ends the parsing below.
++    for (XMLElement* camera = providerCfg->FirstChildElement("Camera"); camera != nullptr;
++         camera = camera->NextSiblingElement("Camera")) {
++        const char* node = camera->Attribute("node");
++        const char* id = camera->Attribute("id");
++        const char* facing = camera->Attribute("facing");
++        CameraNode entry{.facing = ANDROID_LENS_FACING_EXTERNAL,
++                         .orientation = camera->IntAttribute("orientation", -1)};
++        if (node == nullptr || id == nullptr) {
++            ALOGE("%s: a Camera needs a node and an id", __FUNCTION__);
++            continue;
++        }
++        entry.node = node;
++        entry.id = id;
++        if (facing == nullptr || !strcmp(facing, "external")) {
++            entry.facing = ANDROID_LENS_FACING_EXTERNAL;
++        } else if (!strcmp(facing, "front")) {
++            entry.facing = ANDROID_LENS_FACING_FRONT;
++        } else if (!strcmp(facing, "back")) {
++            entry.facing = ANDROID_LENS_FACING_BACK;
++        } else {
++            ALOGE("%s: camera %s: unknown facing '%s'", __FUNCTION__, node, facing);
++            continue;
++        }
++        ALOGI("%s: camera %s is id %s, facing %s", __FUNCTION__, node, id,
++              facing != nullptr ? facing : "external");
++        ret.cameraNodes.push_back(entry);
++    }
++
+     XMLElement* ignore = providerCfg->FirstChildElement("ignore");
+     if (ignore == nullptr) {
+         ALOGI("%s: no internal ignored device specified", __FUNCTION__);
+@@ -101,6 +132,31 @@ ExternalCameraConfig ExternalCameraConfig::loadFromCfg(const char* cfgPath) {
+         return ret;
+     }
+ 
++    // omarchy-mobile: read first, as some of the checks below end the parsing.
++    XMLElement* extraSizes = deviceCfg->FirstChildElement("ExtraSizes");
++    for (XMLElement* size = extraSizes != nullptr ? extraSizes->FirstChildElement("Size") : nullptr;
++         size != nullptr; size = size->NextSiblingElement("Size")) {
++        Size sz{static_cast<int32_t>(size->UnsignedAttribute("width", 0)),
++                static_cast<int32_t>(size->UnsignedAttribute("height", 0))};
++        // The HAL crops and scales landscape frames of even sizes.
++        if (sz.height <= 0 || sz.width < sz.height || sz.width % 2 || sz.height % 2) {
++            ALOGE("%s: unusable extra size %dx%d", __FUNCTION__, sz.width, sz.height);
++            continue;
++        }
++        ret.extraSizes.push_back(sz);
++    }
++    XMLElement* privateFormat = deviceCfg->FirstChildElement("PrivateFormat");
++    if (privateFormat != nullptr) {
++        const char* format = privateFormat->Attribute("format");
++        if (format != nullptr && !strcmp(format, "RGBA_8888")) {
++            ret.privateFormat = static_cast<int32_t>(PixelFormat::RGBA_8888);
++        } else if (format != nullptr && !strcmp(format, "YCBCR_420_888")) {
++            ret.privateFormat = static_cast<int32_t>(PixelFormat::YCBCR_420_888);
++        } else {
++            ALOGE("%s: unknown PrivateFormat '%s'", __FUNCTION__, format ? format : "");
++        }
++    }
++
+     XMLElement* jpegBufSz = deviceCfg->FirstChildElement("MaxJpegBufferSize");
+     if (jpegBufSz == nullptr) {
+         ALOGI("%s: no max jpeg buffer size specified", __FUNCTION__);
+@@ -221,6 +277,7 @@ ExternalCameraConfig::ExternalCameraConfig()
+       numStillBuffers(kDefaultNumStillBuffer),
+       depthEnabled(false),
+       orientation(kDefaultOrientation) {
++    privateFormat = static_cast<int32_t>(PixelFormat::YCBCR_420_888);
+     fpsLimits.push_back({/* size */ {/* width */ 640, /* height */ 480}, /* fpsUpperBound */ 30.0});
+     fpsLimits.push_back({/* size */ {/* width */ 1280, /* height */ 720}, /* fpsUpperBound */ 7.5});
+     fpsLimits.push_back(
+@@ -228,6 +285,35 @@ ExternalCameraConfig::ExternalCameraConfig()
+     minStreamSize = {0, 0};
+ }
+ 
++const ExternalCameraConfig::CameraNode* ExternalCameraConfig::cameraNode(
++        const std::string& devicePath) const {
++    for (const auto& camera : cameraNodes) {
++        if (camera.node == devicePath) {
++            return &camera;
++        }
++    }
++    return nullptr;
++}
++
++const ExternalCameraConfig::CameraNode* ExternalCameraConfig::cameraNodeById(
++        const std::string& id) const {
++    for (const auto& camera : cameraNodes) {
++        if (camera.id == id) {
++            return &camera;
++        }
++    }
++    return nullptr;
++}
++
++bool ExternalCameraConfig::ignoresNode(const std::string& name) const {
++    const std::string prefix = "video";
++    if (name.compare(0, prefix.size(), prefix) == 0 &&
++        mInternalDevices.count(name.substr(prefix.size())) != 0) {
++        return true;
++    }
++    return !cameraNodes.empty() && cameraNode("/dev/" + name) == nullptr;
++}
++
+ }  // namespace common
+ }  // namespace external
+ 
+@@ -554,12 +640,32 @@ int formatConvert(const YCbCrLayout& in, const YCbCrLayout& out, Size sz, uint32
+                 return ret;
+             }
+             break;
+-        case FLEX_YUV_GENERIC:
++        case FLEX_YUV_GENERIC: {
+             // TODO: b/72261744 write to arbitrary flexible YUV layout. Slow.
+-            ALOGE("%s: unsupported flexible yuv layout"
+-                  " y %p cb %p cr %p y_str %d c_str %d c_step %d",
+-                  __FUNCTION__, out.y, out.cb, out.cr, out.yStride, out.cStride, out.chromaStep);
+-            return -1;
++            // omarchy-mobile: done for any layout gralloc describes; the
++            // chroma pixel by pixel.
++            if (out.y == nullptr || out.cb == nullptr || out.cr == nullptr ||
++                out.chromaStep == 0) {
++                ALOGE("%s: unsupported flexible yuv layout"
++                      " y %p cb %p cr %p y_str %d c_str %d c_step %d",
++                      __FUNCTION__, out.y, out.cb, out.cr, out.yStride, out.cStride,
++                      out.chromaStep);
++                return -1;
++            }
++            libyuv::CopyPlane(static_cast<uint8_t*>(in.y), static_cast<int>(in.yStride),
++                              static_cast<uint8_t*>(out.y), static_cast<int>(out.yStride),
++                              sz.width, sz.height);
++            for (int32_t row = 0; row < sz.height / 2; row++) {
++                const uint8_t* inCb = static_cast<uint8_t*>(in.cb) + row * in.cStride;
++                const uint8_t* inCr = static_cast<uint8_t*>(in.cr) + row * in.cStride;
++                uint8_t* outCb = static_cast<uint8_t*>(out.cb) + row * out.cStride;
++                uint8_t* outCr = static_cast<uint8_t*>(out.cr) + row * out.cStride;
++                for (int32_t col = 0; col < sz.width / 2; col++) {
++                    outCb[col * out.chromaStep] = inCb[col];
++                    outCr[col * out.chromaStep] = inCr[col];
++                }
++            }
++        } break;
+         default:
+             ALOGE("%s: unknown YUV format 0x%x!", __FUNCTION__, format);
+             return -1;
+@@ -567,6 +673,44 @@ int formatConvert(const YCbCrLayout& in, const YCbCrLayout& out, Size sz, uint32
+     return 0;
+ }
+ 
++int convertYuyvToYu12(const uint8_t* in, size_t inSize, int32_t width, int32_t height,
++                      uint32_t rotation, const YCbCrLayout& out, std::vector<uint8_t>& scratch) {
++    if (inSize < static_cast<size_t>(width) * height * 2) {
++        ALOGE("%s: YUYV frame of %zu bytes is short for %dx%d", __FUNCTION__, inSize, width,
++              height);
++        return -1;
++    }
++    uint8_t* y = static_cast<uint8_t*>(out.y);
++    uint8_t* cb = static_cast<uint8_t*>(out.cb);
++    uint8_t* cr = static_cast<uint8_t*>(out.cr);
++    const int yStride = static_cast<int>(out.yStride), cStride = static_cast<int>(out.cStride);
++    if (rotation == 0) {
++        return libyuv::YUY2ToI420(in, width * 2, y, yStride, cb, cStride, cr, cStride, width,
++                                  height);
++    }
++    const size_t ySize = static_cast<size_t>(width) * height;
++    scratch.resize(ySize * 3 / 2);
++    uint8_t* tmpY = scratch.data();
++    uint8_t* tmpU = tmpY + ySize;
++    uint8_t* tmpV = tmpU + ySize / 4;
++    int ret = libyuv::YUY2ToI420(in, width * 2, tmpY, width, tmpU, width / 2, tmpV, width / 2,
++                                 width, height);
++    if (ret != 0) {
++        return ret;
++    }
++    return libyuv::I420Rotate(tmpY, width, tmpU, width / 2, tmpV, width / 2, y, yStride, cb,
++                              cStride, cr, cStride, width, height,
++                              static_cast<libyuv::RotationMode>(rotation));
++}
++
++int convertYu12ToRgba(const YCbCrLayout& in, Size sz, uint8_t* out, uint32_t outStrideBytes) {
++    // libyuv's ABGR is R, G, B, A in memory: Android's RGBA_8888.
++    return libyuv::J420ToABGR(static_cast<uint8_t*>(in.y), static_cast<int>(in.yStride),
++                              static_cast<uint8_t*>(in.cb), static_cast<int>(in.cStride),
++                              static_cast<uint8_t*>(in.cr), static_cast<int>(in.cStride), out,
++                              static_cast<int>(outStrideBytes), sz.width, sz.height);
++}
++
+ int encodeJpegYU12(const Size& inSz, const YCbCrLayout& inLayout, int jpegQuality,
+                    const void* app1Buffer, size_t app1Size, void* out, size_t maxOutSize,
+                    size_t& actualCodeSize) {
+@@ -826,6 +970,7 @@ status_t fillCaptureResultCommon(CameraMetadata& md, nsecs_t timestamp,
+ 
+ AllocatedV4L2Frame::AllocatedV4L2Frame(std::shared_ptr<V4L2Frame> frameIn)
+     : Frame(frameIn->mWidth, frameIn->mHeight, frameIn->mFourcc) {
++    mRotation = frameIn->mRotation;
+     uint8_t* dataIn;
+     size_t dataSize;
+     if (frameIn->getData(&dataIn, &dataSize) != 0) {
+diff --git a/camera/device/default/ExternalCameraUtils.h b/camera/device/default/ExternalCameraUtils.h
+index d434905..22c8dce 100644
+--- a/camera/device/default/ExternalCameraUtils.h
++++ b/camera/device/default/ExternalCameraUtils.h
+@@ -25,9 +25,8 @@
+ #include <aidl/android/hardware/camera/device/NotifyMsg.h>
+ #include <aidl/android/hardware/graphics/common/BufferUsage.h>
+ #include <aidl/android/hardware/graphics/common/PixelFormat.h>
+-#include <android/hardware/graphics/mapper/2.0/IMapper.h>
+-#include <android/hardware/graphics/mapper/3.0/IMapper.h>
+-#include <android/hardware/graphics/mapper/4.0/IMapper.h>
++#include <MapperTypes.h>  // omarchy-mobile: no HIDL mapper, see HandleImporter.h
++#include <utils/Timers.h>  // nsecs_t, which the mapper headers brought along
+ #include <tinyxml2.h>
+ #include <map>
+ #include <unordered_map>
+@@ -107,6 +106,31 @@ struct ExternalCameraConfig {
+     // The value of android.sensor.orientation
+     int32_t orientation;
+ 
++    // omarchy-mobile: cameras named by V4L2 node (Provider/Camera elements),
++    // with the camera id, android.lens.facing and android.sensor.orientation
++    // to report for each. When any are listed, other nodes are not used.
++    struct CameraNode {
++        std::string node;     // e.g. /dev/video21
++        std::string id;       // the camera id cameraserver shows apps
++        uint8_t facing;       // ANDROID_LENS_FACING_*
++        int32_t orientation;  // degrees
++    };
++    std::vector<CameraNode> cameraNodes;
++    const CameraNode* cameraNode(const std::string& devicePath) const;  // nullptr if not listed
++    const CameraNode* cameraNodeById(const std::string& id) const;
++    // Whether the provider leaves /dev/<name> alone (ignore list, or not listed).
++    bool ignoresNode(const std::string& name) const;
++
++    // omarchy-mobile: smaller output sizes cropped and scaled from the V4L2
++    // frames (Device/ExtraSizes), for apps that ask for common sizes the
++    // webcam does not produce itself.
++    std::vector<Size> extraSizes;
++
++    // omarchy-mobile: the format IMPLEMENTATION_DEFINED streams (previews,
++    // video encoders) are given (Device/PrivateFormat): YCBCR_420_888 as in
++    // AOSP, or RGBA_8888, which every gralloc can allocate, map and display.
++    int32_t privateFormat;
++
+   private:
+     ExternalCameraConfig();
+     static bool updateFpsList(tinyxml2::XMLElement* fpsList, std::vector<FpsLimitation>& fpsLimits);
+@@ -132,6 +156,16 @@ struct SupportedV4L2Format {
+         double getFramesPerSecond() const;  // FPS as double.        Ex: 30.0
+     };
+     std::vector<FrameRate> frameRates;
++
++    // omarchy-mobile: width and height above are the sensor frame the camera
++    // reports. rotation is the clockwise turn (0, 90 or 270 degrees) from the
++    // V4L2 frame to it: portrait webcams are turned to a landscape sensor
++    // frame, as the HAL's cropping assumes. derived sizes are no V4L2 mode
++    // but are cropped and scaled from the largest one.
++    uint32_t rotation = 0;
++    bool derived = false;
++    int32_t v4l2Width() const { return rotation % 180 ? height : width; }
++    int32_t v4l2Height() const { return rotation % 180 ? width : height; }
+ };
+ 
+ // A Base class with basic information about a frame
+@@ -142,6 +176,7 @@ struct Frame : public std::enable_shared_from_this<Frame> {
+     const int32_t mWidth;
+     const int32_t mHeight;
+     const uint32_t mFourcc;
++    uint32_t mRotation = 0;  // omarchy-mobile: SupportedV4L2Format::rotation of a V4L2 frame
+ 
+     // getData might involve map/allocation
+     virtual int getData(uint8_t** outData, size_t* dataSize) = 0;
+@@ -247,6 +282,16 @@ int getCropRect(CroppingType ct, const Size& inSize, const Size& outSize, IMappe
+ 
+ int formatConvert(const YCbCrLayout& in, const YCbCrLayout& out, Size sz, uint32_t format);
+ 
++// omarchy-mobile: a V4L2_PIX_FMT_YUYV frame of width x height into the YU12
++// frame out, turned clockwise by rotation (0, 90 or 270); scratch holds the
++// unturned frame between the two steps.
++int convertYuyvToYu12(const uint8_t* in, size_t inSize, int32_t width, int32_t height,
++                      uint32_t rotation, const YCbCrLayout& out, std::vector<uint8_t>& scratch);
++
++// omarchy-mobile: a YU12 frame into an RGBA_8888 buffer (full-range BT.601,
++// as the stock camera's frames are).
++int convertYu12ToRgba(const YCbCrLayout& in, Size sz, uint8_t* out, uint32_t outStrideBytes);
++
+ int encodeJpegYU12(const Size& inSz, const YCbCrLayout& inLayout, int jpegQuality,
+                    const void* app1Buffer, size_t app1Size, void* out, size_t maxOutSize,
+                    size_t& actualCodeSize);
+diff --git a/camera/provider/default/ExternalCameraProvider.cpp b/camera/provider/default/ExternalCameraProvider.cpp
+index 54875ab..85e2a63 100644
+--- a/camera/provider/default/ExternalCameraProvider.cpp
++++ b/camera/provider/default/ExternalCameraProvider.cpp
+@@ -48,20 +48,38 @@ constexpr char kPrefix[] = "video";
+ constexpr int kPrefixLen = sizeof(kPrefix) - 1;
+ constexpr int kDevicePrefixLen = sizeof(kDevicePath) + kPrefixLen - 1;
+ 
+-bool matchDeviceName(int cameraIdOffset, const std::string& deviceName, std::string* deviceVersion,
+-                     std::string* cameraDevicePath) {
++bool matchDeviceName(const ExternalCameraConfig& cfg, const std::string& deviceName,
++                     std::string* deviceVersion, std::string* cameraDevicePath) {
+     std::smatch sm;
+     if (std::regex_match(deviceName, sm, kDeviceNameRE)) {
+         if (deviceVersion != nullptr) {
+             *deviceVersion = sm[1];
+         }
+         if (cameraDevicePath != nullptr) {
+-            *cameraDevicePath = "/dev/video" + std::to_string(std::stoi(sm[2]) - cameraIdOffset);
++            // omarchy-mobile: configured cameras have their own ids.
++            if (const auto* node = cfg.cameraNodeById(sm[2])) {
++                *cameraDevicePath = node->node;
++            } else {
++                *cameraDevicePath =
++                        "/dev/video" + std::to_string(std::stoi(sm[2]) - cfg.cameraIdOffset);
++            }
+         }
+         return true;
+     }
+     return false;
+ }
++
++// omarchy-mobile: the configured id, else the node number plus the offset.
++std::string cameraIdFor(const ExternalCameraConfig& cfg, const char* devName) {
++    if (const auto* node = cfg.cameraNode(devName)) {
++        return node->id;
++    }
++    return std::to_string(cfg.cameraIdOffset + std::atoi(devName + kDevicePrefixLen));
++}
++
++// omarchy-mobile: how often (in 250 ms polls) configured cameras that are not
++// there yet are probed again.
++constexpr int kRetryPolls = 40;
+ }  // namespace
+ 
+ ExternalCameraProvider::ExternalCameraProvider() : mCfg(ExternalCameraConfig::loadFromCfg()) {
+@@ -79,13 +97,18 @@ ndk::ScopedAStatus ExternalCameraProvider::setCallback(
+         return fromStatus(Status::ILLEGAL_ARGUMENT);
+     }
+ 
++    // omarchy-mobile: the map copied under the lock, as the hotplug thread
++    // (and its retries) may be adding cameras now; ones added after the copy
++    // are reported by addExternalCamera, which sees the new callback.
++    std::unordered_map<std::string, CameraDeviceStatus> statuses;
+     {
+         Mutex::Autolock _l(mLock);
+         mCallback = in_callback;
++        statuses = mCameraStatusMap;
+     }
+ 
+-    for (const auto& pair : mCameraStatusMap) {
+-        mCallback->cameraDeviceStatusChange(pair.first, pair.second);
++    for (const auto& pair : statuses) {
++        in_callback->cameraDeviceStatusChange(pair.first, pair.second);
+     }
+     return fromStatus(Status::OK);
+ }
+@@ -116,8 +139,7 @@ ndk::ScopedAStatus ExternalCameraProvider::getCameraDeviceInterface(
+         return fromStatus(Status::ILLEGAL_ARGUMENT);
+     }
+     std::string cameraDevicePath, deviceVersion;
+-    bool match = matchDeviceName(mCfg.cameraIdOffset, in_cameraDeviceName, &deviceVersion,
+-                                 &cameraDevicePath);
++    bool match = matchDeviceName(mCfg, in_cameraDeviceName, &deviceVersion, &cameraDevicePath);
+ 
+     if (!match) {
+         *_aidl_return = nullptr;
+@@ -176,8 +198,7 @@ void ExternalCameraProvider::addExternalCamera(const char* devName) {
+     ALOGV("%s: ExtCam: adding %s to External Camera HAL!", __FUNCTION__, devName);
+     Mutex::Autolock _l(mLock);
+     std::string deviceName;
+-    std::string cameraId =
+-            std::to_string(mCfg.cameraIdOffset + std::atoi(devName + kDevicePrefixLen));
++    std::string cameraId = cameraIdFor(mCfg, devName);
+     deviceName =
+             std::string("device@") + ExternalCameraDevice::kDeviceVersion + "/external/" + cameraId;
+     mCameraStatusMap[deviceName] = CameraDeviceStatus::PRESENT;
+@@ -221,8 +242,7 @@ void ExternalCameraProvider::deviceAdded(const char* devName) {
+ void ExternalCameraProvider::deviceRemoved(const char* devName) {
+     Mutex::Autolock _l(mLock);
+     std::string deviceName;
+-    std::string cameraId =
+-            std::to_string(mCfg.cameraIdOffset + std::atoi(devName + kDevicePrefixLen));
++    std::string cameraId = cameraIdFor(mCfg, devName);
+ 
+     deviceName =
+             std::string("device@") + ExternalCameraDevice::kDeviceVersion + "/external/" + cameraId;
+@@ -238,6 +258,25 @@ void ExternalCameraProvider::deviceRemoved(const char* devName) {
+     }
+ }
+ 
++// omarchy-mobile: a v4l2loopback node (exclusive_caps) is a capture device
++// only while its writer runs, so a webcam whose bridge was not up yet is
++// probed again.
++void ExternalCameraProvider::addMissingCameras() {
++    for (const auto& camera : mCfg.cameraNodes) {
++        const std::string deviceName =
++                std::string("device@") + ExternalCameraDevice::kDeviceVersion + "/external/" + camera.id;
++        {
++            Mutex::Autolock _l(mLock);
++            if (mCameraStatusMap.count(deviceName) != 0) {
++                continue;
++            }
++        }
++        if (access(camera.node.c_str(), F_OK) == 0) {
++            deviceAdded(camera.node.c_str());
++        }
++    }
++}
++
+ void ExternalCameraProvider::updateAttachedCameras() {
+     ALOGV("%s start scanning for existing V4L2 devices", __FUNCTION__);
+ 
+@@ -252,8 +291,8 @@ void ExternalCameraProvider::updateAttachedCameras() {
+     while ((de = readdir(devdir)) != nullptr) {
+         // Find external v4l devices that's existing before we start watching and add them
+         if (!strncmp(kPrefix, de->d_name, kPrefixLen)) {
+-            std::string deviceId(de->d_name + kPrefixLen);
+-            if (mCfg.mInternalDevices.count(deviceId) == 0) {
++            // omarchy-mobile: also skips nodes the config does not list
++            if (!mCfg.ignoresNode(de->d_name)) {
+                 ALOGV("Non-internal v4l device %s found", de->d_name);
+                 char v4l2DevicePath[kMaxDevicePathLen];
+                 snprintf(v4l2DevicePath, kMaxDevicePathLen, "%s%s", kDevicePath, de->d_name);
+@@ -312,6 +351,10 @@ bool ExternalCameraProvider::HotplugThread::threadLoop() {
+     if (pollRet == 0) {
+         // no read event in 100ms
+         mPollFd.revents = 0;
++        if (++mIdlePolls >= kRetryPolls) {
++            mIdlePolls = 0;
++            mParent->addMissingCameras();
++        }
+         return true;
+     } else if (pollRet < 0) {
+         ALOGE("%s: error while polling for /dev/*: %d", __FUNCTION__, errno);
+@@ -355,8 +398,7 @@ bool ExternalCameraProvider::HotplugThread::threadLoop() {
+             continue;
+         }
+ 
+-        std::string deviceId = event->name + kPrefixLen;
+-        if (mInternalDevices.count(deviceId) != 0) {
++        if (mParent->mCfg.ignoresNode(event->name)) {
+             // update to an internal device. ignore.
+             continue;
+         }
+diff --git a/camera/provider/default/ExternalCameraProvider.h b/camera/provider/default/ExternalCameraProvider.h
+index 347a53c..438f699 100644
+--- a/camera/provider/default/ExternalCameraProvider.h
++++ b/camera/provider/default/ExternalCameraProvider.h
+@@ -72,6 +72,7 @@ class ExternalCameraProvider : public BnCameraProvider {
+     void deviceAdded(const char* devName);
+     void deviceRemoved(const char* devName);
+     void updateAttachedCameras();
++    void addMissingCameras();  // omarchy-mobile
+ 
+     // A separate thread to monitor '/dev' directory for '/dev/video*' entries
+     // This thread calls back into ExternalCameraProvider when an actionable change is detected.
+@@ -95,6 +96,7 @@ class ExternalCameraProvider : public BnCameraProvider {
+ 
+         int mINotifyFD = -1;
+         int mWd = -1;
++        int mIdlePolls = 0;  // omarchy-mobile: polls since configured cameras were probed
+ 
+         // struct to wrap mINotifyFD and poll it with timeout
+         struct pollfd mPollFd = {};

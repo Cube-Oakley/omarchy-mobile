@@ -1,0 +1,60 @@
+Subject: [PATCH] watchdog: gunyah: optionally start at probe
+
+Gunyah counts each vCPU's run time since the last ping (idle time does
+not count; a ping from any vCPU resets all), so the watchdog core's
+real-time worker is a fitting pinger: started at probe and marked
+running, it resets the system when a CPU stops idling and scheduling,
+without a userspace daemon. Off by default (start=1).
+
+---
+--- a/drivers/watchdog/gunyah_wdt.c
++++ b/drivers/watchdog/gunyah_wdt.c
+@@ -31,6 +31,16 @@
+ #define WDT_CTRL_ENABLE  (BIT(1) | BIT(0))
+ #define WDT_CTRL_DISABLE BIT(1)
+ 
++/*
++ * Gunyah keeps one run-time counter per vCPU (idle time does not count) and a
++ * ping from any vCPU resets them all. Started at probe, the watchdog core's
++ * real-time worker pings it until userspace takes over, so a CPU that stops
++ * idling and scheduling (a hang) resets the system without a daemon.
++ */
++static bool start;
++module_param(start, bool, 0444);
++MODULE_PARM_DESC(start, "Start the watchdog at probe, kept alive by the watchdog core");
++
+ enum gunyah_error {
+ 	GUNYAH_ERROR_OK				= 0,
+ 	GUNYAH_ERROR_UNIMPLEMENTED		= -1,
+@@ -199,6 +209,13 @@
+ 	platform_set_drvdata(pdev, wdd);
+ 	watchdog_set_restart_priority(wdd, 0);
+ 
++	if (start) {
++		ret = gunyah_wdt_start(wdd);
++		if (ret)
++			return ret;
++		set_bit(WDOG_HW_RUNNING, &wdd->status);
++	}
++
+ 	return devm_watchdog_register_device(dev, wdd);
+ }
+ 
+@@ -213,7 +230,7 @@
+ {
+ 	struct watchdog_device *wdd = dev_get_drvdata(dev);
+ 
+-	if (watchdog_active(wdd))
++	if (watchdog_active(wdd) || watchdog_hw_running(wdd))
+ 		gunyah_wdt_stop(wdd);
+ 
+ 	return 0;
+@@ -223,7 +240,7 @@
+ {
+ 	struct watchdog_device *wdd = dev_get_drvdata(dev);
+ 
+-	if (watchdog_active(wdd))
++	if (watchdog_active(wdd) || watchdog_hw_running(wdd))
+ 		gunyah_wdt_start(wdd);
+ 
+ 	return 0;

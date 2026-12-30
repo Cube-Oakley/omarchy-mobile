@@ -52,5 +52,6 @@ private:
     QFileSystemWatcher m_texts;
     QTimer m_textsSettle;
     bool m_textsPrimed = false;
+    QString m_textsStamp; // the database's and its log's size and time at the last look
     uint m_ringNote = 0;
 };

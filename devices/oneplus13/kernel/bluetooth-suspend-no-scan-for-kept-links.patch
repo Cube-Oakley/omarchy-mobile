@@ -1,0 +1,30 @@
+Bluetooth: no suspend scan for a device whose link is kept
+
+[omarchy] On top of bluetooth-suspend-keep-wake-le.patch (and -acl): the
+accept list keeps a connected device, which upstream never meets in a
+suspend (every link is torn down first). With the car's link kept, its
+advertisements (the peer advertises while connected) passed the suspend
+scan and woke the phone again and again: 8 wakes in 43 s on a desk next to
+the car (October 21; btmon: an LE Extended Advertising Report from the car
+within a second of each suspend). In a suspend that keeps links, a
+connected device leaves the accept list: its link wakes the host by itself.
+
+---
+--- a/net/bluetooth/hci_sync.c
++++ b/net/bluetooth/hci_sync.c
+@@ -2930,7 +2930,14 @@
+ 	list_for_each_entry_safe(b, t, &hdev->le_accept_list, list) {
+ 		rcu_read_lock();
+ 
+-		if (hci_conn_hash_lookup_le(hdev, &b->bdaddr, b->bdaddr_type)) {
++		/* A connected device stays in the accept list, except in a
++		 * suspend that keeps its link (suspend_keep_wake_le): the link
++		 * wakes the host by itself, and the device's advertisements,
++		 * reported by the suspend scan, would only wake it again and
++		 * again (a car advertises while connected).
++		 */
++		if (hci_conn_hash_lookup_le(hdev, &b->bdaddr, b->bdaddr_type) &&
++		    !(hdev->suspended && READ_ONCE(suspend_keep_wake_le))) {
+ 			rcu_read_unlock();
+ 			continue;
+ 		}

@@ -62,6 +62,23 @@ cmake -B build-aarch64 -G Ninja -DCMAKE_TOOLCHAIN_FILE=aarch64.toolchain.cmake \
 ninja -C build-aarch64 llama-server
 ```
 
+The OnePlus 13's Oryon cores also have the 8-bit matrix multiply (`i8mm`):
+the same build with `-DGGML_CPU_ARM_ARCH=armv8.6-a+dotprod+fp16+i8mm`
+(`build-op13`). Its models were copied from the laptop's cache and match the
+catalogue's SHA-256 sums. llama-bench there (October 15, screen off, 128-token
+prompt, 64 written):
+
+| Model | Cores | Reads | Writes |
+|---|---|---|---|
+| Qwen3-VL 2B | the two prime cores (6-7) | 122 tokens/s | 41 tokens/s |
+| Qwen3-VL 2B | 4-7 | 178 | 46 |
+| Qwen3-VL 2B | all eight | 228 | 46 |
+| Qwen3-VL 4B | 6-7 | 48 | 18 |
+| Qwen3-VL 4B | 4-7 | 63 | 20 |
+
+So the assistant's choice (writing on CPUs 6-7, reading on 4-7) suits it as
+well: two more cores add about 13% to writing.
+
 ## Speed on the Pixel 7 Pro
 
 Measured October 7 with the screen on; generation runs on the two big cores

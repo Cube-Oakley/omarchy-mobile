@@ -1,0 +1,179 @@
+Subject: [PATCH] ASoC: q6apm: opt in to calibrated CPH2655 speaker and VI graphs
+
+Load private amplifier processing and feedback as one managed graph.
+Copy q6apm-speaker.[ch] and the updated q6apm-voice.[ch] alongside this
+patch. Keep stock firmware and per-phone calibration external.
+
+---
+--- a/sound/soc/qcom/qdsp6/Makefile
++++ b/sound/soc/qcom/qdsp6/Makefile
+@@ -1,6 +1,6 @@
+ # SPDX-License-Identifier: GPL-2.0-only
+ snd-q6dsp-common-y := q6dsp-common.o q6dsp-lpass-ports.o q6dsp-lpass-clocks.o
+-snd-q6apm-y := q6apm.o audioreach.o topology.o q6apm-voice.o
++snd-q6apm-y := q6apm.o audioreach.o topology.o q6apm-voice.o q6apm-speaker.o
+ 
+ obj-$(CONFIG_SND_SOC_QDSP6_COMMON) += snd-q6dsp-common.o
+ obj-$(CONFIG_SND_SOC_QDSP6_CORE) += q6core.o
+--- a/sound/soc/qcom/qdsp6/q6apm.c
++++ b/sound/soc/qcom/qdsp6/q6apm.c
+@@ -12,12 +12,14 @@
+ #include <linux/slab.h>
+ #include <linux/soc/qcom/apr.h>
+ #include <linux/wait.h>
++#include <linux/unaligned.h>
+ #include <sound/soc.h>
+ #include <sound/soc-dapm.h>
+ #include <sound/pcm.h>
+ #include "audioreach.h"
+ #include "q6apm.h"
+ #include "q6apm-voice.h"
++#include "q6apm-speaker.h"
+ 
+ /* Graph Management */
+ struct apm_graph_mgmt_cmd {
+@@ -67,17 +69,25 @@
+ 	graph->info = info;
+ 	graph->id = graph_id;
+ 
+-	ret = q6apm_voice_load(graph);
++	ret = q6apm_speaker_load(graph);
+ 	if (ret) {
+ 		kfree(graph);
+ 		return ERR_PTR(ret);
+ 	}
+-	graph->graph = graph->voice ? q6apm_voice_graph_packet(graph) :
++	ret = q6apm_voice_load(graph);
++	if (ret) {
++		q6apm_speaker_free(graph);
++		kfree(graph);
++		return ERR_PTR(ret);
++	}
++	graph->graph = graph->speaker ? q6apm_speaker_packet(graph) :
++		graph->voice ? q6apm_voice_graph_packet(graph) :
+ 		audioreach_alloc_graph_pkt(apm, info);
+ 	if (IS_ERR(graph->graph)) {
+ 		void *err = graph->graph;
+ 
+ 		q6apm_voice_free(graph);
++		q6apm_speaker_free(graph);
+ 		kfree(graph);
+ 		return ERR_CAST(err);
+ 	}
+@@ -88,6 +98,7 @@
+ 		dev_err(apm->dev, "Unable to allocate graph id (%d)\n", graph_id);
+ 		kfree(graph->graph);
+ 		q6apm_voice_free(graph);
++		q6apm_speaker_free(graph);
+ 		kfree(graph);
+ 		mutex_unlock(&apm->lock);
+ 		return ERR_PTR(id);
+@@ -97,6 +108,7 @@
+ 	kref_init(&graph->refcount);
+ 
+ 	ret = q6apm_send_cmd_sync(apm, graph->graph, 0);
++	q6apm_speaker_result(graph, APM_CMD_GRAPH_OPEN, ret);
+ 	if (graph->voice)
+ 		dev_info(apm->dev, "voice graph %u open: %d\n", graph_id, ret);
+ 	if (ret) {
+@@ -105,6 +117,7 @@
+ 		mutex_unlock(&apm->lock);
+ 		kfree(graph->graph);
+ 		q6apm_voice_free(graph);
++		q6apm_speaker_free(graph);
+ 		kfree(graph);
+ 		return ERR_PTR(ret);
+ 	}
+@@ -115,7 +128,8 @@
+ static int audioreach_graph_mgmt_cmd(struct audioreach_graph *graph, uint32_t opcode)
+ {
+ 	struct audioreach_graph_info *info = graph->info;
+-	int num_sub_graphs = graph->voice ? graph->voice->num_sgs : info->num_sub_graphs;
++	int num_sub_graphs = graph->speaker ? 2 :
++		graph->voice ? graph->voice->num_sgs : info->num_sub_graphs;
+ 	struct apm_module_param_data *param_data;
+ 	struct apm_graph_mgmt_cmd *mgmt_cmd;
+ 	struct audioreach_sub_graph *sg;
+@@ -135,7 +149,10 @@
+ 	param_data->param_id = APM_PARAM_ID_SUB_GRAPH_LIST;
+ 	param_data->param_size = payload_size - APM_MODULE_PARAM_DATA_SIZE;
+ 
+-	if (graph->voice) {
++	if (graph->speaker) {
++		for (i = 0; i < num_sub_graphs; i++)
++			mgmt_cmd->sub_graph_id_list[i] = le32_to_cpu(graph->speaker->sgs[i]);
++	} else if (graph->voice) {
+ 		for (i = 0; i < num_sub_graphs; i++)
+ 			mgmt_cmd->sub_graph_id_list[i] = le32_to_cpu(graph->voice->sgs[i]);
+ 	} else {
+@@ -144,6 +161,7 @@
+ 	}
+ 
+ 	int ret = q6apm_send_cmd_sync(apm, pkt, 0);
++	q6apm_speaker_result(graph, opcode, ret);
+ 	if (graph->voice)
+ 		dev_info(apm->dev, "voice graph %u management %#x: %d\n", graph->id, opcode, ret);
+ 	return ret;
+@@ -153,13 +171,17 @@
+ {
+ 	struct audioreach_graph *graph;
+ 	struct q6apm *apm;
++	int closed;
+ 
+ 	graph = container_of(ref, struct audioreach_graph, refcount);
+ 	apm = graph->apm;
+ 
+ 	q6apm_voice_release(graph);
+-	audioreach_graph_mgmt_cmd(graph, APM_CMD_GRAPH_CLOSE);
++	q6apm_speaker_closing(graph);
++	closed = audioreach_graph_mgmt_cmd(graph, APM_CMD_GRAPH_CLOSE);
++	q6apm_speaker_release(graph, closed);
+ 	q6apm_voice_free(graph);
++	q6apm_speaker_free(graph);
+ 
+ 	mutex_lock(&apm->lock);
+ 	graph = idr_remove(&apm->graph_idr, graph->id);
+@@ -495,7 +517,7 @@
+ 		}
+ 	}
+ 
+-	return 0;
++	return q6apm_speaker_configure(graph);
+ 
+ }
+ EXPORT_SYMBOL_GPL(q6apm_graph_media_format_pcm);
+@@ -968,6 +990,12 @@
+ 		apm->state = result->opcode;
+ 		wake_up(&apm->wait);
+ 		break;
++	case APM_CMD_RSP_GET_CFG:
++		apm->result.opcode = hdr->opcode;
++		apm->result.status = data->payload_size >= 4 ?
++			get_unaligned_le32(data->payload) : 2;
++		wake_up(&apm->wait);
++		break;
+ 	case GPR_BASIC_RSP_RESULT:
+ 		switch (result->opcode) {
+ 		case APM_CMD_SHARED_MEM_MAP_REGIONS:
+@@ -979,6 +1007,7 @@
+ 		case APM_CMD_GRAPH_STOP:
+ 		case 0x01001008: /* APM_CMD_REGISTER_CFG */
+ 		case 0x01001009: /* APM_CMD_DEREGISTER_CFG */
++		case APM_CMD_GET_CFG:
+ 		case APM_CMD_SET_CFG:
+ 			apm->result.opcode = result->opcode;
+ 			apm->result.status = result->status;
+--- a/sound/soc/qcom/qdsp6/q6apm.h
++++ b/sound/soc/qcom/qdsp6/q6apm.h
+@@ -83,9 +83,11 @@
+ };
+ 
+ struct q6apm_voice;
++struct q6apm_speaker;
+ 
+ struct audioreach_graph {
+ 	struct q6apm_voice *voice;
++	struct q6apm_speaker *speaker;
+ 	struct audioreach_graph_info *info;
+ 	uint32_t id;
+ 	int state;

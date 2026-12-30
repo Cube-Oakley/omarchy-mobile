@@ -205,6 +205,48 @@ class PhoneTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             self.phone.audio_set('volume', 'on')
 
+    def test_live_call_retries_failed_audio_setup(self):
+        self.adapter()
+        recorder = self.phone.Recorder()
+        self.modem.set(1, 'active')
+        with patch.object(self.phone, 'run_adapter', side_effect=['DSP not ready', '']) as run:
+            self.step(recorder)
+            self.assertFalse(self.phone.audio_state()['running'])
+            self.assertEqual(self.phone.audio_state()['error'], 'DSP not ready')
+            self.step(recorder)
+            self.assertTrue(self.phone.audio_state()['running'])
+            self.assertEqual(self.phone.audio_state()['error'], '')
+            self.step(recorder)
+            self.assertEqual(run.call_args_list, [(('start',),), (('start',),)])
+
+    def test_failed_audio_stop_remains_retryable(self):
+        self.adapter()
+        self.phone.audio_start()
+        self.phone.audio_set('mute', 'on')
+        with patch.object(self.phone, 'run_adapter', side_effect=['DSP busy', '']) as run:
+            self.phone.audio_stop()
+            self.assertTrue(self.phone.audio_state()['running'])
+            self.assertTrue(self.phone.audio_state()['mute'])
+            self.assertEqual(self.phone.audio_state()['error'], 'DSP busy')
+            self.phone.audio_stop()
+            self.assertFalse(self.phone.audio_state()['running'])
+            self.assertFalse(self.phone.audio_state()['mute'])
+            self.assertEqual(self.phone.audio_state()['error'], '')
+            self.phone.audio_stop()
+            self.assertEqual(run.call_count, 2)
+
+    def test_failed_audio_setup_is_cleaned_up_when_call_ends(self):
+        self.adapter()
+        recorder = self.phone.Recorder()
+        self.modem.set(1, 'active')
+        with patch.object(self.phone, 'run_adapter', side_effect=['DSP not ready', '']) as run:
+            self.step(recorder)
+            self.modem.set(1, 'terminated')
+            self.step(recorder)
+            self.assertEqual(run.call_args_list, [(('start',),), (('stop',),)])
+            self.assertFalse(self.phone.audio_state()['running'])
+            self.assertEqual(self.phone.audio_state()['error'], '')
+
     def test_ringtone_is_made_once(self):
         path = self.phone.ringtone()
         with wave.open(str(path)) as sound:

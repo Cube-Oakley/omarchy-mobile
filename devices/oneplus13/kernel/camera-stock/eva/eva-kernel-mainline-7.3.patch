@@ -1,0 +1,50 @@
+--- a/msm/eva/cvp_comm_def.h
++++ b/msm/eva/cvp_comm_def.h
+@@ -45,9 +45,12 @@
+ 
+ #if defined(CONFIG_EVA_SUN) && !defined(USE_PRESIL)
+ #define CVP_SYNX_ENABLED 1
++/* Mainline probe: FastRPC, the DSP path and MMRM have no drivers here. */
++#ifndef CVP_MAINLINE_PROBE
+ #define CVP_FASTRPC_ENABLED 1
+ #define CVP_DSP_ENABLED 1
+ #define CVP_MMRM_ENABLED 1
++#endif
+ #endif /* End of CONFIG_EVA_SUN*/
+ 
+ #if defined(CONFIG_EVA_WAIPIO) && !defined(USE_PRESIL)
+--- a/msm/eva/cvp_smem.c
++++ b/msm/eva/cvp_smem.c
+@@ -87,11 +87,11 @@
+ 		 * We do the required cache operations separately for the
+ 		 * required buffer size
+ 		 */
+-		attach->dma_map_attrs |= DMA_ATTR_SKIP_CPU_SYNC;
++		cam_compat_dma_attrs |= DMA_ATTR_SKIP_CPU_SYNC;
+ 		if (flags & SMEM_CAMERA)
+-			attach->dma_map_attrs |= DMA_ATTR_QTI_SMMU_PROXY_MAP;
++			cam_compat_dma_attrs |= DMA_ATTR_QTI_SMMU_PROXY_MAP;
+ 		if (res->sys_cache_present)
+-			attach->dma_map_attrs |=
++			cam_compat_dma_attrs |=
+ 				DMA_ATTR_IOMMU_USE_UPSTREAM_HINT;
+ 
+ 		table = __cvp_dma_buf_map_attachment(attach, DMA_BIDIRECTIONAL);
+--- a/msm/Kbuild
++++ b/msm/Kbuild
+@@ -1,3 +1,6 @@
++ifneq ($(KBUILD_EXTRA_CONFIGS),)
++include $(KBUILD_EXTRA_CONFIGS)
++endif
+ LINUXINCLUDE    += -I$(EVA_ROOT)/include \
+                    -I$(EVA_ROOT)/include/uapi \
+ 				   -I$(EVA_ROOT)/include/uapi/eva
+@@ -66,5 +69,8 @@
+ 	eva/vm/cvp_vm_main.o \
+ 	eva/vm/cvp_vm_msgq.o \
+ 	eva/vm/cvp_vm_resource.o
++# Mainline probe: Android's in-kernel dma-heap allocation, as camera.ko's
++# compat layer provides it.
++msm-eva-objs += ../compat/eva_compat_heap.o
+ obj-m += msm-eva.o
+ 

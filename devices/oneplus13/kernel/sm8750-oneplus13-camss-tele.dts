@@ -1,0 +1,102 @@
+// SPDX-License-Identifier: BSD-3-Clause
+/*
+ * The 3x telephoto, a Sony LYT-600 (kernel/camera/sensors/0004), on CSIPHY3
+ * in C-PHY mode: three trios at 1440 or 2004 Msps from a 19.2 MHz MCLK
+ * (OPPO's MediaTek tables), on top of the main camera's tree: all four
+ * cameras. CAMSS registers only once every linked sensor binds.
+ */
+#include "sm8750-oneplus13-camss-main.dts"
+
+&soc {
+	csiphy3: phy@adaf000 {
+		compatible = "qcom,sm8750-csi2-phy", "qcom,kaanapali-csi2-phy";
+		reg = <0x0 0x0adaf000 0x0 0x2000>;
+		clocks = <&camcc CAM_CC_CSIPHY3_CLK>,
+			 <&camcc CAM_CC_CSI3PHYTIMER_CLK>,
+			 <&camcc CAM_CC_CORE_AHB_CLK>;
+		clock-names = "core", "timer", "ahb";
+		interrupts = <GIC_SPI 448 IRQ_TYPE_EDGE_RISING>;
+		operating-points-v2 = <&csiphy_opp_table>;
+		power-domains = <&camcc CAM_CC_TITAN_TOP_GDSC>,
+				<&rpmhpd RPMHPD_MMCX>,
+				<&rpmhpd RPMHPD_MXC>;
+		power-domain-names = "top", "mmcx", "mx";
+		vdda-0p9-supply = <&vreg_l1f_0p88>;
+		vdda-1p2-supply = <&vreg_l3g_1p2>;
+
+		ports {
+			#address-cells = <1>;
+			#size-cells = <0>;
+
+			port@0 {
+				reg = <0>;
+				csiphy3_in: endpoint {
+					bus-type = <MEDIA_BUS_TYPE_CSI2_CPHY>;
+					data-lanes = <1 2 3>;
+					remote-endpoint = <&tele_out>;
+				};
+			};
+
+			port@1 {
+				reg = <1>;
+				csiphy3_out: endpoint {
+					remote-endpoint = <&camss_csiphy3_ep>;
+				};
+			};
+		};
+	};
+};
+
+&camss {
+	ports {
+		port@3 {
+			reg = <3>;
+			camss_csiphy3_ep: endpoint {
+				bus-type = <MEDIA_BUS_TYPE_CSI2_CPHY>;
+				data-lanes = <1 2 3>;
+				remote-endpoint = <&csiphy3_out>;
+			};
+		};
+	};
+};
+
+/* The tele on CCI1 master 0: the LYT-600 driver and its AK7316 lens. */
+&cci1_i2c0 {
+	tele_af: lens@2d {
+		compatible = "asahi-kasei,ak7316";
+		reg = <0x2d>;
+		vdd-supply = <&vreg_l16b_3p0>;
+		vio-supply = <&vreg_l5m_1p8>;
+	};
+
+	camera@1a {
+		compatible = "sony,lyt600";
+		/*
+		 * Stock: sensor-position-roll 90 (back), Android's clockwise
+		 * convention; the binding counts anticlockwise, so 360 - 90. But
+		 * the periscope's prism mirrors the image along the sensor's
+		 * vertical axis, which stock leaves to its image processor, and
+		 * the sensor undoes a mirror on its horizontal axis
+		 * (sensors/0014): together a half turn, so the picture was upside
+		 * down (owner, October 15). A further half turn here: 270 - 180.
+		 */
+		orientation = <1>;
+		rotation = <90>;
+		/delete-property/ label;
+		/delete-property/ vaf-supply;
+		/delete-property/ omarchy,id-reg;
+		/delete-property/ omarchy,id;
+		/* The crystal clock, as stock: the BIST PLL's 24 MHz is noisy. */
+		assigned-clock-rates = <19200000>;
+		lens-focus = <&tele_af>;
+
+		port {
+			tele_out: endpoint {
+				bus-type = <MEDIA_BUS_TYPE_CSI2_CPHY>;
+				data-lanes = <1 2 3>;
+				link-frequencies = /bits/ 64 <1440000000 2004000000>;
+				remote-endpoint = <&csiphy3_in>;
+			};
+		};
+	};
+};

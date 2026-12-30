@@ -73,6 +73,11 @@ Scope {
     property var pendingFinger: null
     property bool ambientDown: false
     property bool authStarted: false
+    // Whether the sensor needs the screen lit to read (the Pixel's optical
+    // one lights the finger with the panel); the OnePlus 13's ultrasonic one
+    // takes the finger at once, while the screen comes up (the service's
+    // status says).
+    property bool sensorLight: true
     readonly property bool lit: screenOn && !ambient
     readonly property bool wantAuth: locked && !bouncer && useFinger && serviceUp
         && (lit || pendingFinger !== null)
@@ -127,8 +132,9 @@ Scope {
     onLitChanged: sendPending()
 
     // From the always-on display: the screen lights at once (unlock), and the
-    // finger goes to the sensor once authentication runs and the panel has
-    // left its low-power mode (it cannot light the circle in it).
+    // finger goes to the sensor once authentication runs, and for a sensor
+    // that needs light once the panel has left its low-power mode (it cannot
+    // light the circle in it).
     function ambientFinger(x, y) {
         if (!locked || !useFinger) return;
         pendingFinger = {x: x, y: y};
@@ -143,7 +149,7 @@ Scope {
         if (fingerPhase === "pressed") fingerPhase = "idle";
     }
     function sendPending() {
-        if (pendingFinger !== null && !ambientDown && authStarted && lit) {
+        if (pendingFinger !== null && !ambientDown && authStarted && (lit || !sensorLight)) {
             ambientDown = send("down " + pendingFinger.x + " " + pendingFinger.y);
         }
     }
@@ -497,6 +503,7 @@ Scope {
             pinLength = e.length;
             fingers = e.fingers || [];
             sensor = e.sensor || null;
+            sensorLight = e.light !== false;
             panel = e.panel || panel;
             saveState();
             if (locked && credential === "none") unlock();
@@ -504,6 +511,9 @@ Scope {
         case "started":
             if (e.operation === "auth") {
                 authErrors = 0;
+                // Running, whoever asked: a CANCELED just before it must not
+                // make syncAuth ask again (each ask cancels the running one).
+                authRunning = true;
                 authStarted = true;
                 sendPending();
             }

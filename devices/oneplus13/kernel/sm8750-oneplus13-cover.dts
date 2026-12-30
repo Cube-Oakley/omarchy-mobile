@@ -1,0 +1,23 @@
+// SPDX-License-Identifier: BSD-3-Clause
+#include "sm8750-oneplus13-nfc.dts"
+
+&apps_rsc {
+	regulators-0 {
+		/* Captured CPH2655 L2B range, on the PM8550's 8 mV grid. */
+		vreg_l2b_3p0: ldo2 {
+			regulator-name = "vreg_l2b_3p0";
+			regulator-min-microvolt = <3008000>;
+			regulator-max-microvolt = <3048000>;
+			regulator-initial-mode = <RPMH_REGULATOR_MODE_HPM>;
+		};
+	};
+};
+
+&i2c_hub_9 {
+	magnetometer@f {
+		compatible = "omarchy,cph2655-magnetic-cover";
+		reg = <0x0f>;
+		vddio-supply = <&vreg_l1b_1p8>;
+		vdd-supply = <&vreg_l2b_3p0>;
+	};
+};

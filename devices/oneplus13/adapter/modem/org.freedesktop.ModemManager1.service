@@ -1,0 +1,6 @@
+# Overrides the packaged activation file (found first in /usr/local/share):
+# without systemd the system bus runs the wrapper, which logs to /run.
+[D-BUS Service]
+Name=org.freedesktop.ModemManager1
+Exec=/usr/local/lib/omarchy-mobile/oneplus13/modemmanager.sh
+User=root

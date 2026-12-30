@@ -1,0 +1,261 @@
+Subject: [PATCH] misc: fastrpc: opt in to static process context selection
+
+Select the context after the requested process is known.
+Reject DMA and invokes before initialization in this profile.
+
+---
+--- a/drivers/misc/fastrpc.c
++++ b/drivers/misc/fastrpc.c
+@@ -290,6 +290,7 @@
+ struct fastrpc_session_ctx {
+ 	struct device *dev;
+ 	int sid;
++	u32 pd_type;
+ 	bool used;
+ 	bool valid;
+ };
+@@ -314,6 +315,7 @@
+ 	struct kref refcount;
+ 	/* Flag if dsp attributes are cached */
+ 	bool valid_attributes;
++	bool static_pd_contexts;
+ 	u32 dsp_attributes[FASTRPC_MAX_DSP_ATTRIBUTES];
+ 	struct fastrpc_device *secure_fdevice;
+ 	struct fastrpc_device *fdevice;
+@@ -347,6 +349,8 @@
+ 	int client_id;
+ 	int pd;
+ 	bool is_secure_dev;
++	bool init_attempted;
++	bool pd_ready;
+ 	/* Flags poll mode state */
+ 	bool poll_mode;
+ 	/* Lock for lists */
+@@ -1448,6 +1452,13 @@
+ 	return false;
+ }
+ 
++/* DT process types differ from the wire ROOT_PD/USER_PD/SENSORS_PD IDs. */
++#define FASTRPC_DT_ROOT_PD 1
++#define FASTRPC_DT_AUDIO_PD 2
++#define FASTRPC_DT_SENSORS_PD 3
++
++static int fastrpc_select_static_session(struct fastrpc_user *fl, u32 pd_type);
++
+ static int fastrpc_init_create_static_process(struct fastrpc_user *fl,
+ 					      char __user *argp)
+ {
+@@ -1482,6 +1493,18 @@
+ 	if (IS_ERR(name)) {
+ 		err = PTR_ERR(name);
+ 		goto err;
++	}
++	if (fl->cctx->static_pd_contexts) {
++		/* This opt-in profile currently provides root, audio and sensors. */
++		if (!fl->is_secure_dev || init.namelen != sizeof("audiopd") ||
++		    memcmp(name, "audiopd", sizeof("audiopd")) || !init.memlen) {
++			err = -EINVAL;
++			goto err_name;
++		}
++		err = fastrpc_select_static_session(fl, FASTRPC_DT_AUDIO_PD);
++		if (err)
++			goto err_name;
++		fl->pd = USER_PD;
+ 	}
+ 	inbuf.client_id = fl->client_id;
+ 	inbuf.namelen = init.namelen;
+@@ -1686,7 +1709,7 @@
+ }
+ 
+ static struct fastrpc_session_ctx *fastrpc_session_alloc(
+-					struct fastrpc_user *fl)
++					struct fastrpc_user *fl, u32 pd_type)
+ {
+ 	struct fastrpc_channel_ctx *cctx = fl->cctx;
+ 	struct fastrpc_session_ctx *session = NULL;
+@@ -1695,7 +1718,8 @@
+ 
+ 	spin_lock_irqsave(&cctx->lock, flags);
+ 	for (i = 0; i < cctx->sesscount; i++) {
+-		if (!cctx->session[i].used && cctx->session[i].valid) {
++		if (!cctx->session[i].used && cctx->session[i].valid &&
++		    (!cctx->static_pd_contexts || cctx->session[i].pd_type == pd_type)) {
+ 			cctx->session[i].used = true;
+ 			session = &cctx->session[i];
+ 			/* any non-zero ID will work, session_idx + 1 is the simplest one */
+@@ -1708,6 +1732,20 @@
+ 	return session;
+ }
+ 
++static int fastrpc_select_static_session(struct fastrpc_user *fl, u32 pd_type)
++{
++	if (!fl->cctx->static_pd_contexts)
++		return 0;
++	if (fl->sctx)
++		return -EALREADY;
++	fl->sctx = fastrpc_session_alloc(fl, pd_type);
++	if (!fl->sctx)
++		return -EBUSY;
++	dev_info(fl->sctx->dev, "FastRPC static process type %u uses SID %d\n",
++		 pd_type, fl->sctx->sid);
++	return 0;
++}
++
+ static void fastrpc_session_free(struct fastrpc_channel_ctx *cctx,
+ 				 struct fastrpc_session_ctx *session)
+ {
+@@ -1740,13 +1778,15 @@
+ 	struct fastrpc_channel_ctx *cctx = fl->cctx;
+ 	unsigned long flags;
+ 
+-	fastrpc_release_current_dsp_process(fl);
++	if (fl->sctx)
++		fastrpc_release_current_dsp_process(fl);
+ 
+ 	spin_lock_irqsave(&cctx->lock, flags);
+ 	list_del(&fl->user);
+ 	spin_unlock_irqrestore(&cctx->lock, flags);
+ 
+-	fastrpc_session_free(cctx, fl->sctx);
++	if (fl->sctx)
++		fastrpc_session_free(cctx, fl->sctx);
+ 	file->private_data = NULL;
+ 	/* Release the reference taken in fastrpc_device_open */
+ 	fastrpc_user_put(fl);
+@@ -1781,13 +1821,15 @@
+ 	fl->cctx = cctx;
+ 	fl->is_secure_dev = fdevice->secure;
+ 
+-	fl->sctx = fastrpc_session_alloc(fl);
+-	if (!fl->sctx) {
+-		dev_err(&cctx->rpdev->dev, "No session available\n");
+-		mutex_destroy(&fl->mutex);
+-		kfree(fl);
+-		fastrpc_channel_ctx_put(cctx);
+-		return -EBUSY;
++	if (!cctx->static_pd_contexts) {
++		fl->sctx = fastrpc_session_alloc(fl, 0);
++		if (!fl->sctx) {
++			dev_err(&cctx->rpdev->dev, "No session available\n");
++			mutex_destroy(&fl->mutex);
++			kfree(fl);
++			fastrpc_channel_ctx_put(cctx);
++			return -EBUSY;
++		}
+ 	}
+ 
+ 	spin_lock_irqsave(&cctx->lock, flags);
+@@ -1842,9 +1884,14 @@
+ static int fastrpc_init_attach(struct fastrpc_user *fl, int pd)
+ {
+ 	struct fastrpc_invoke_args args[1];
+-	int client_id = fl->client_id;
++	int client_id, ret;
+ 	u32 sc;
+ 
++	ret = fastrpc_select_static_session(fl, pd == SENSORS_PD ?
++			FASTRPC_DT_SENSORS_PD : FASTRPC_DT_ROOT_PD);
++	if (ret)
++		return ret;
++	client_id = fl->client_id;
+ 	args[0].ptr = (u64)(uintptr_t) &client_id;
+ 	args[0].length = sizeof(client_id);
+ 	args[0].fd = -1;
+@@ -2304,12 +2351,61 @@
+ 	return err;
+ }
+ 
++static int fastrpc_static_init_ioctl(struct fastrpc_user *fl, unsigned int cmd,
++				    char __user *argp)
++{
++	int ret;
++
++	mutex_lock(&fl->mutex);
++	if (fl->init_attempted) {
++		ret = -EALREADY;
++		goto out;
++	}
++	fl->init_attempted = true;
++	switch (cmd) {
++	case FASTRPC_IOCTL_INIT_ATTACH:
++		ret = fastrpc_init_attach(fl, ROOT_PD);
++		break;
++	case FASTRPC_IOCTL_INIT_ATTACH_SNS:
++		ret = fastrpc_init_attach(fl, SENSORS_PD);
++		break;
++	case FASTRPC_IOCTL_INIT_CREATE_STATIC:
++		ret = fastrpc_init_create_static_process(fl, argp);
++		break;
++	default:
++		ret = -EOPNOTSUPP;
++		break;
++	}
++	if (!ret) {
++		/* Publish the context and completed attachment before invokes. */
++		smp_store_release(&fl->pd_ready, true);
++	}
++out:
++	mutex_unlock(&fl->mutex);
++	return ret;
++}
++
+ static long fastrpc_device_ioctl(struct file *file, unsigned int cmd,
+ 				 unsigned long arg)
+ {
+ 	struct fastrpc_user *fl = (struct fastrpc_user *)file->private_data;
+ 	char __user *argp = (char __user *)arg;
+ 	int err;
++
++	if (fl->cctx->static_pd_contexts) {
++		switch (cmd) {
++		case FASTRPC_IOCTL_INIT_ATTACH:
++		case FASTRPC_IOCTL_INIT_ATTACH_SNS:
++		case FASTRPC_IOCTL_INIT_CREATE_STATIC:
++		case FASTRPC_IOCTL_INIT_CREATE:
++			return fastrpc_static_init_ioctl(fl, cmd, argp);
++		default:
++			/* Never allocate DMA or invoke with an arbitrary context. */
++			if (!smp_load_acquire(&fl->pd_ready))
++				return -ENOTCONN;
++			break;
++		}
++	}
+ 
+ 	switch (cmd) {
+ 	case FASTRPC_IOCTL_INVOKE:
+@@ -2371,13 +2467,17 @@
+ 	int i, sessions = 0;
+ 	unsigned long flags;
+ 	u32 dma_bits;
+-	u32 sid = 0;
++	u32 sid = 0, pd_type = 0;
+ 	int rc;
+ 
+ 	cctx = dev_get_drvdata(dev->parent);
+ 	if (!cctx)
+ 		return -EINVAL;
+ 
++	if (cctx->static_pd_contexts &&
++	    (of_property_read_u32(dev->of_node, "pd-type", &pd_type) ||
++	     pd_type < FASTRPC_DT_ROOT_PD || pd_type > FASTRPC_DT_SENSORS_PD))
++		return -EINVAL;
+ 	of_property_read_u32(dev->of_node, "qcom,nsessions", &sessions);
+ 	if (of_property_read_u32(dev->of_node, "reg", &sid))
+ 		dev_info(dev, "FastRPC Session ID not specified in DT\n");
+@@ -2395,6 +2495,7 @@
+ 	sess->dev = dev;
+ 	dev_set_drvdata(dev, sess);
+ 	sess->sid = sid;
++	sess->pd_type = pd_type;
+ 
+ 	if (cctx->domain_id == CDSP_DOMAIN_ID)
+ 		dma_bits = cctx->soc_data->dma_addr_bits_cdsp;
+@@ -2598,6 +2699,8 @@
+ 
+ 	secure_dsp = !(of_property_read_bool(rdev->of_node, "qcom,non-secure-domain"));
+ 	data->secure = secure_dsp;
++	data->static_pd_contexts = domain_id == ADSP_DOMAIN_ID &&
++		of_property_read_bool(rdev->of_node, "qcom,static-pd-contexts");
+ 	data->soc_data = soc_data;
+ 	data->poll_mode_supported = soc_data->poll_mode_supported ||
+ 		of_machine_get_match(fastrpc_poll_supported_machines);

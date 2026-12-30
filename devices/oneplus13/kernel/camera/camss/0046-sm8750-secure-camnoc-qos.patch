@@ -1,0 +1,116 @@
+Subject: [PATCH] media: qcom: camss: apply SM8750 secure camera QoS table
+
+The CPH2655 stock tree enables secure CAMNOC QoS updates. Direct writes to
+its priority LUTs do not latch, even after frames are flowing. The vendor
+CPAS power-on path instead asks SCM camera service 0x18, command 0x0a to
+apply its built-in static table (use case 0, no payload).
+
+Add that bounded operation to qcom_scm and call it with VFE's CAMNOC clocks
+and power domains held, before reset/stream startup. Propagate firmware
+errors through the existing clock/power cleanup. Other SoCs are unchanged.
+A first RAM-boot capture read back all five expected RT4 values and
+completed 180 frames, followed by sixty 300-frame front captures.
+Rapid front/ultrawide switching still reproduces a zero-frame ultrawide
+stall; this patch does not claim to fix that separate startup failure.
+This is a static-table operation only: no arbitrary register payloads,
+calibration writes or dynamic SmartQoS policy.
+
+Reference: OnePlusOSS/android_kernel_oneplus_sm8750 commit
+6028f47faddaa27700f8dd3a1d83906ea8f27170, function
+qcom_scm_camera_update_camnoc_qos;
+and android_kernel_modules_and_devicetree_oneplus_sm8750 commit
+d50b305f7da9e14715a25120a4ac7b1a4b8b97c3, cam_cpastop_poweron.
+
+---
+--- a/drivers/firmware/qcom/qcom_scm.c
++++ b/drivers/firmware/qcom/qcom_scm.c
+@@ -399,6 +399,32 @@
+ 
+ 	return ret ? false : !!res.result[0];
+ }
++
++/**
++ * qcom_scm_camera_set_qos() - Apply firmware's static camera QoS table
++ *
++ * The caller must hold the camera power domains and CAMNOC clocks on.
++ * Use case zero has no payload; firmware owns the register values.
++ * Return: zero on success, or a negative error code.
++ */
++int qcom_scm_camera_set_qos(void)
++{
++	const struct qcom_scm_desc desc = {
++		.svc = QCOM_SCM_SVC_CAMERA,
++		.cmd = QCOM_SCM_CAMERA_UPDATE_CAMNOC_QOS,
++		.owner = ARM_SMCCC_OWNER_SIP,
++		.arginfo = QCOM_SCM_ARGS(3, QCOM_SCM_VAL, QCOM_SCM_RW, QCOM_SCM_VAL),
++		.args = { 0, 0, 0 },
++	};
++
++	if (!__scm)
++		return -EPROBE_DEFER;
++	if (!__qcom_scm_is_call_available(__scm->dev, desc.svc, desc.cmd))
++		return -EOPNOTSUPP;
++
++	return qcom_scm_call(__scm->dev, &desc, NULL);
++}
++EXPORT_SYMBOL_GPL(qcom_scm_camera_set_qos);
+ 
+ static int qcom_scm_set_boot_addr(void *entry, const u8 *cpu_bits)
+ {
+--- a/drivers/firmware/qcom/qcom_scm.h
++++ b/drivers/firmware/qcom/qcom_scm.h
+@@ -150,6 +150,9 @@
+ #define QCOM_SCM_SMMU_CONFIG_ERRATA1		0x03
+ #define QCOM_SCM_SMMU_CONFIG_ERRATA1_CLIENT_ALL	0x02
+ 
++#define QCOM_SCM_SVC_CAMERA			0x18
++#define QCOM_SCM_CAMERA_UPDATE_CAMNOC_QOS	0x0a
++
+ #define QCOM_SCM_SVC_WAITQ			0x24
+ #define QCOM_SCM_WAITQ_RESUME			0x02
+ #define QCOM_SCM_WAITQ_GET_WQ_CTX		0x03
+--- a/include/linux/firmware/qcom/qcom_scm.h
++++ b/include/linux/firmware/qcom/qcom_scm.h
+@@ -60,6 +60,16 @@
+ #define QCOM_SCM_PERM_RWX (QCOM_SCM_PERM_RW | QCOM_SCM_PERM_EXEC)
+ 
+ bool qcom_scm_is_available(void);
++
++#if IS_REACHABLE(CONFIG_QCOM_SCM)
++int qcom_scm_camera_set_qos(void);
++#else
++static inline int qcom_scm_camera_set_qos(void)
++{
++	return -EOPNOTSUPP;
++}
++#endif
++
+ 
+ int qcom_scm_set_cold_boot_addr(void *entry);
+ int qcom_scm_set_warm_boot_addr(void *entry);
+--- a/drivers/media/platform/qcom/camss/camss-vfe.c
++++ b/drivers/media/platform/qcom/camss/camss-vfe.c
+@@ -10,6 +10,7 @@
+ #include <linux/clk.h>
+ #include <linux/completion.h>
+ #include <linux/interrupt.h>
++#include <linux/firmware/qcom/qcom_scm.h>
+ #include <linux/iommu.h>
+ #include <linux/mutex.h>
+ #include <linux/of.h>
+@@ -1139,6 +1140,15 @@
+ 		if (ret < 0)
+ 			goto error_pm_runtime_get;
+ 
++		/* SM8750's CAMNOC priority registers are secure-world owned. */
++		if (vfe->camss->res->version == CAMSS_8750) {
++			ret = qcom_scm_camera_set_qos();
++			if (ret) {
++				dev_err(vfe->camss->dev, "Camera QoS setup failed: %d\n", ret);
++				goto error_reset;
++			}
++		}
++
+ 		ret = vfe_reset(vfe);
+ 		if (ret < 0)
+ 			goto error_reset;

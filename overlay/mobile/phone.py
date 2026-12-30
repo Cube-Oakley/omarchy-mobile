@@ -319,18 +319,24 @@ def audio_start():
     state = audio_state()
     if state['running']:
         return
-    state.update(running=True, mute=False, speaker=False)
+    state.update(mute=False, speaker=False)
     state['error'] = run_adapter('start')
+    # Failed setup must remain retryable on the next live-call update.
+    state['running'] = not state['error']
     save_audio(state)
 
 
 def audio_stop():
     if device_backend(): return
     state = audio_state()
-    if not state['running']:
+    if not state['running'] and not state['error']:
         return
-    run_adapter('stop')
-    save_audio({'running': False, 'mute': False, 'speaker': False, 'error': ''})
+    error = run_adapter('stop')
+    if error:
+        state['error'] = error
+        save_audio(state)
+    else:
+        save_audio({'running': False, 'mute': False, 'speaker': False, 'error': ''})
 
 
 def audio_set(what, value):

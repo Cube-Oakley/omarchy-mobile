@@ -1,0 +1,138 @@
+// SPDX-License-Identifier: BSD-3-Clause
+/*
+ * Mainline display: MDSS with DPU 12.0, DSI0 and its 3 nm PHY, and the AA569
+ * panel (drivers/gpu/drm/panel/panel-oneplus-aa569.c, kernel/display), in
+ * place of the display probe and its bootloader-retained scanout. The panel
+ * rails come up boot-on: the bootloader leaves the panel running until the
+ * panel driver's first prepare resets and initialises it.
+ */
+/* All four cameras (CAMSS, CSI PHYs, sensors, lenses) on top of the power tree. */
+#include "sm8750-oneplus13-camss-tele.dts"
+
+/ {
+	/* PM8550VE (SPMI 5) GPIO 7 enables the panel's power IC (stock gpio1). */
+	vreg_disp_ic: regulator-disp-ic {
+		compatible = "regulator-fixed";
+		regulator-name = "vreg_disp_ic";
+		gpio = <&pm8550ve_f_gpios 7 GPIO_ACTIVE_HIGH>;
+		enable-active-high;
+		regulator-boot-on;
+		startup-delay-us = <3000>;
+	};
+};
+
+&apps_rsc {
+	regulators-0 {
+		vreg_l12b_1p8: ldo12 {
+			regulator-name = "vreg_l12b_1p8";
+			regulator-min-microvolt = <1800000>;
+			regulator-max-microvolt = <1800000>;
+			regulator-initial-mode = <RPMH_REGULATOR_MODE_HPM>;
+			regulator-boot-on;
+		};
+
+		vreg_l13b_3p0: ldo13 {
+			regulator-name = "vreg_l13b_3p0";
+			regulator-min-microvolt = <3000000>;
+			regulator-max-microvolt = <3000000>;
+			regulator-initial-mode = <RPMH_REGULATOR_MODE_HPM>;
+			regulator-boot-on;
+		};
+	};
+};
+
+/* All eight of this PMIC's GPIOs (the shared description maps six). */
+&pm8550ve_f_gpios {
+	gpio-ranges = <&pm8550ve_f_gpios 0 0 8>;
+};
+
+&tlmm {
+	mdp_vsync: mdp-vsync-state {
+		pins = "gpio86";
+		function = "mdp_vsync";
+		drive-strength = <2>;
+		bias-pull-down;
+	};
+
+	disp0_reset_n_active: disp0-reset-n-active-state {
+		pins = "gpio98";
+		function = "gpio";
+		drive-strength = <8>;
+		bias-disable;
+	};
+};
+
+/*
+ * Back to the upstream node (the display probe overlay replaced it), with the
+ * reset of the display's AXI port into the multimedia NoC (kernel/display/0004),
+ * which msm_mdss pulses after every MDSS power collapse (0005).
+ */
+&mdss {
+	compatible = "qcom,sm8750-mdss";
+	reg = <0x0 0x0ae00000 0x0 0x1000>;
+	reg-names = "mdss";
+	resets = <&dispcc DISP_CC_MDSS_CORE_BCR>,
+		 <&gcc GCC_DISP_HF_AXI_CLK_ARES>;
+	reset-names = "mdss", "axi";
+	iommus = <&apps_smmu 0x800 0x2>;
+	/delete-property/ required-opps;
+	status = "okay";
+};
+
+/*
+ * The panel is PenTile with host sub-pixel rendering (stock
+ * qcom,spr-pack-type = "pentile"): the bootloader's SPR v2.0 configuration
+ * (kernel/display/spr-bootloader-snapshot.txt, registers 0x004-0x0fc of the
+ * block at pingpong + 0x400), replayed into each DSPP's SPR block.
+ */
+&mdss_mdp {
+	omarchy,spr-init =
+		<0x004 0x00281127 0x008 0x00000001 0x00c 0x00000000 0x010 0x02d002d0
+		0x014 0x00000000 0x018 0x00000000 0x01c 0x00000000 0x020 0x00000000
+		0x024 0x0000005e 0x028 0x00000000 0x02c 0x000003c2 0x030 0x00000000
+		0x034 0x01000080 0x038 0x00000080 0x03c 0x00f10056 0x040 0x001500a4
+		0x044 0x00cc0034 0x048 0x003400cc 0x04c 0x00a40015 0x050 0x005600f1
+		0x054 0x01062080 0x058 0x00000000 0x05c 0x00000000 0x060 0x0000000f
+		0x064 0x00000000 0x068 0x00000000 0x06c 0x00000000 0x070 0x15555555
+		0x074 0x00000000 0x078 0x00000000 0x07c 0x00000000 0x080 0x00000000
+		0x084 0x00000000 0x088 0x00000000 0x08c 0x00000000 0x090 0x00000008
+		0x094 0x00000000 0x098 0x0000e401 0x09c 0x00000000 0x0a0 0x00800000
+		0x0a4 0x01800100 0x0a8 0x02800200 0x0ac 0x03800300 0x0b0 0x04800400
+		0x0b4 0x05800500 0x0b8 0x06800600 0x0bc 0x07800700 0x0c0 0x08800800
+		0x0c4 0x09800900 0x0c8 0x0a800a00 0x0cc 0x0b800b00 0x0d0 0x0c800c00
+		0x0d4 0x0d800d00 0x0d8 0x0e800e00 0x0dc 0x0f800f00 0x0e0 0x00000000
+		0x0e4 0x000000c0 0x0e8 0x00005d7f 0x0ec 0x000091b3 0x0f0 0x00006e4c
+		0x0f4 0x0000a280 0x0f8 0x00000000 0x0fc 0x00000000>;
+};
+
+&mdss_dsi0 {
+	vdda-supply = <&vreg_l3g_1p2>;
+	status = "okay";
+
+	panel@0 {
+		compatible = "oneplus,aa569";
+		reg = <0>;
+		reset-gpios = <&tlmm 98 GPIO_ACTIVE_LOW>;
+		vddio-supply = <&vreg_l12b_1p8>;
+		ic-supply = <&vreg_disp_ic>;
+		vci-supply = <&vreg_l13b_3p0>;
+		pinctrl-0 = <&disp0_reset_n_active>, <&mdp_vsync>;
+		pinctrl-names = "default";
+
+		port {
+			panel0_in: endpoint {
+				remote-endpoint = <&mdss_dsi0_out>;
+			};
+		};
+	};
+};
+
+&mdss_dsi0_out {
+	remote-endpoint = <&panel0_in>;
+	data-lanes = <0 1 2 3>;
+};
+
+&mdss_dsi0_phy {
+	vdds-supply = <&vreg_l3i_0p88>;
+	status = "okay";
+};

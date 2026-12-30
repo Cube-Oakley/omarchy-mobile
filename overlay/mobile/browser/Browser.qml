@@ -88,9 +88,133 @@ Window {
         if (!appMode) return "";
         if (siteOf(host.startUrl) === "snapchat.com")
             return "try { if (location.hostname === 'www.snapchat.com')"
-                + " localStorage.setItem('lastPreauthRedirect', String(Date.now())); } catch (e) {}";
+                + " localStorage.setItem('lastPreauthRedirect', String(Date.now())); } catch (e) {}\n"
+                + snapchatBackCamera + snapchatStill;
+        if (siteOf(host.startUrl) === "x.com") return xSignInErrors;
         return customTheme && typeof customTheme.script === "string" ? customTheme.script : "";
     }
+    // Snapchat's web client flips every camera (Camera Kit's MirrorX, as a
+    // desktop's webcam faces its user), so its back camera showed and sent
+    // flipped (October 21). The back camera comes to it flipped already,
+    // frame by frame (MediaStreamTrackProcessor to a canvas to a generator),
+    // and its own flip puts it the right way round, in the viewfinder and in
+    // the snap. The track keeps the camera's name, settings and facing, and
+    // stopping it stops the camera.
+    // Its chat camera asks for 406x720; Chromium gives frames that say so
+    // and still hold the whole 720x1280 picture, scaled only when drawn, and
+    // Camera Kit read them as 406x720: a quarter of the picture, zoomed, in
+    // its corner (October 21). It gets the cameras' own frames instead
+    // (resizeMode none), 9:16 as it asks.
+    readonly property string snapchatBackCamera: "
+        (function () {
+            var devices = navigator.mediaDevices;
+            if (!devices || !devices.getUserMedia || !window.MediaStreamTrackProcessor
+                || !window.MediaStreamTrackGenerator || !window.OffscreenCanvas) return;
+            var getUserMedia = devices.getUserMedia.bind(devices);
+            function flipped(stream) {
+                var source = stream.getVideoTracks()[0];
+                if (!source || !/\\bback camera\\b/i.test(source.label)) return stream;
+                var processor = new MediaStreamTrackProcessor({ track: source });
+                var generator = new MediaStreamTrackGenerator({ kind: 'video' });
+                var canvas = new OffscreenCanvas(1, 1), context = canvas.getContext('2d');
+                processor.readable.pipeThrough(new TransformStream({
+                    transform: function (frame, controller) {
+                        var width = frame.displayWidth, height = frame.displayHeight;
+                        if (canvas.width !== width || canvas.height !== height) {
+                            canvas.width = width;
+                            canvas.height = height;
+                        }
+                        context.setTransform(-1, 0, 0, 1, width, 0);
+                        context.drawImage(frame, 0, 0, width, height);
+                        var out = new VideoFrame(canvas, { timestamp: frame.timestamp });
+                        frame.close();
+                        controller.enqueue(out);
+                    }
+                })).pipeTo(generator.writable).catch(function () {}).then(function () { source.stop(); });
+                var stop = generator.stop.bind(generator);
+                Object.defineProperty(generator, 'label', { get: function () { return source.label; } });
+                generator.getSettings = function () {
+                    return Object.assign({}, source.getSettings(), { facingMode: 'environment' });
+                };
+                generator.getCapabilities = function () {
+                    return Object.assign({}, source.getCapabilities(), { facingMode: ['environment'] });
+                };
+                generator.stop = function () { stop(); source.stop(); };
+                return new MediaStream([generator].concat(stream.getAudioTracks()));
+            }
+            devices.getUserMedia = function (constraints) {
+                var video = constraints && constraints.video;
+                if (video && typeof video === 'object')
+                    constraints = Object.assign({}, constraints, { video: Object.assign({}, video, { resizeMode: 'none' }) });
+                return getUserMedia(constraints).then(flipped);
+            };
+        })();"
+    // Snapchat's web client is a desktop layout, wider than the phone in
+    // places (its camera preview by 21 px a side), so the whole page panned
+    // and scrolled under a finger, and a chat or the friends list carried on
+    // into the page at its end (October 21). In the client (/web), the page
+    // itself stays put; its lists still scroll, without carrying over.
+    readonly property string snapchatStill: "
+        (function () {
+            if (location.hostname !== 'www.snapchat.com' || !/^\\/web(\\/|$)/.test(location.pathname)) return;
+            var style = document.createElement('style');
+            style.textContent = 'html, body { overflow: hidden !important; overscroll-behavior: none !important; }'
+                + ' * { overscroll-behavior: contain !important; }';
+            var add = function () { (document.head || document.documentElement).appendChild(style); };
+            if (document.documentElement) add();
+            else document.addEventListener('readystatechange', add, { once: true });
+        })();"
+    // X's sign-in (its jf.x.com flow) puts a refusal on a field of an earlier
+    // step ("We've temporarily limited your login" on the username while the
+    // password step shows), so a refused Continue or Use password looked dead
+    // (October 19). Each answer of the flow's actions is read beside the
+    // page, and the sentences of one that carries an error are shown on top
+    // until tapped or for 15 s.
+    readonly property string xSignInErrors: [
+        "(() => {",
+        "  const fetch0 = window.fetch;",
+        "  if (!fetch0) return;",
+        "  const show = text => {",
+        "    const old = document.getElementById('omarchy-x-error'); if (old) old.remove();",
+        "    const box = document.createElement('div'); box.id = 'omarchy-x-error'; box.textContent = text;",
+        "    box.style.cssText = 'position:fixed;left:12px;right:12px;top:12px;z-index:2147483647;padding:14px 16px;'",
+        "      + 'border-radius:14px;background:#b3261e;color:#fff;font:15px/1.4 system-ui,sans-serif;'",
+        "      + 'box-shadow:0 4px 16px rgba(0,0,0,.4)';",
+        "    box.addEventListener('click', () => box.remove());",
+        "    (document.body || document.documentElement).appendChild(box);",
+        "    setTimeout(() => box.remove(), 15000);",
+        "  };",
+        "  window.fetch = function (input, init) {",
+        "    const p = fetch0.apply(this, arguments);",
+        "    const url = String(input && input.url || input);",
+        "    if (url.indexOf('/onboarding/web/actions/') < 0) return p;",
+        "    p.then(r => r.clone().text()).then(text => {",
+        "      if (!/error/i.test(text)) return;",
+        "      const said = (text.match(/[A-Z][^\\u0000-\\u001f]{12,240}?[.!?](?=[^a-z]|$)/g) || [])",
+        "        .filter((s, i, all) => / /.test(s) && all.indexOf(s) === i);",
+        "      if (said.length) show(said.join(' '));",
+        "    }).catch(() => {});",
+        "    return p;",
+        "  };",
+        "})();"
+    ].join("\n")
+    // Sites that wall their mobile pages off behind their app: after a few
+    // pages Reddit covers the feed with "Get the app to keep using Reddit"
+    // and locks its scrolling (configured-xpromo, October 20). The sheet goes,
+    // and the lock with it while that sheet is the page's, as content
+    // blockers do; nothing else changes, on Reddit or anywhere else.
+    readonly property string appWallsScript: [
+        "(() => {",
+        "  if (!/(^|\\.)reddit\\.com$/.test(location.hostname)) return;",
+        "  const style = document.createElement('style');",
+        "  style.textContent = '[id^=\"configured-xpromo\"], configured-xpromo-modal { display: none !important }'",
+        "    + ' body.rpl-scroll-lock:has([id^=\"configured-xpromo\"]) { overflow: auto !important }';",
+        "  // Before the page's first element: once there is one.",
+        "  const add = () => (document.head || document.documentElement).appendChild(style);",
+        "  if (document.documentElement) add();",
+        "  else document.addEventListener('readystatechange', add, {once: true});",
+        "})();"
+    ].join("\n")
     onSiteThemeChanged: {
         for (let i = 0; i < tabs.count; i++) {
             const v = views.itemAt(i);
@@ -690,8 +814,23 @@ Window {
         else if (!tabs.count) newTab(home);
         current = Math.max(0, Math.min(current, tabs.count - 1));
     }
+    // Back on screen, a page hidden in the background did not always draw
+    // again until touched (its frames go to the compositor directly, 0007):
+    // X came back black (October 21). A two-frame, invisible change to the
+    // page's root (opacity 0.999) makes Chromium hand over a new frame.
+    function nudgeRepaint() {
+        if (!view) return;
+        view.runJavaScript("(() => { const root = document.documentElement; if (!root) return;"
+            + " const was = root.style.getPropertyValue('opacity'), prio = root.style.getPropertyPriority('opacity');"
+            + " root.style.setProperty('opacity', '0.999', 'important');"
+            + " requestAnimationFrame(() => requestAnimationFrame(() => {"
+            + " if (was) root.style.setProperty('opacity', was, prio); else root.style.removeProperty('opacity'); })); })();");
+    }
+    Timer { id: nudgeSoon; interval: 60; onTriggered: { win.nudgeRepaint(); nudgeAgain.restart(); } }
+    Timer { id: nudgeAgain; interval: 340; onTriggered: win.nudgeRepaint() }
     Connections {
         target: host
+        function onShownChanged() { if (host.shown) nudgeSoon.restart(); }
         function onBackRequested() { win.goBack(); }
         // Another start of the browser (or of this web app) and its address.
         function onOpenRequested(url) {
@@ -790,6 +929,262 @@ Window {
                 }
             });
         })();"
+    // What a page plays, for the MPRIS player (main.cpp, Media): the shell's
+    // media card and, through BlueZ, a car's buttons. In the page's own world
+    // in every frame, before the page's scripts, it follows the Media Session
+    // (the metadata, playbackState, action handlers and position state the
+    // page sets) and the media elements that play with sound (a muted
+    // autoplaying video is not media; nor is a sound under 5 s). It reports
+    // through the console ("omarchy-media:" and JSON): the state when it
+    // changes or the position jumps (the host runs the clock in between),
+    // the artwork as a picture of at most 400 px (empty when the page may
+    // not read it: the host then downloads it), and "gone" when the page
+    // leaves. __omarchyMediaAct(frame, action, seconds) is the player's
+    // buttons: the page's action handler, else the media element.
+    // Web apps without the media player: Snapchat's camera preview and snaps
+    // are not music (October 21).
+    readonly property bool mediaReported: !(appMode && siteOf(host.startUrl) === "snapchat.com")
+    // Web apps whose page never stretches past its ends (pullScript): an app
+    // that fills the screen, not a page. Snapchat's whole window followed the
+    // finger at the end of a chat and on the camera (October 21).
+    readonly property bool pageStretches: !(appMode && siteOf(host.startUrl) === "snapchat.com")
+    // The phone's webcams (v4l2loopback's "Front camera" and "Back camera",
+    // the camera bridge's) to pages as phone cameras: Chromium on Linux
+    // reports no facing mode, and Snapchat's Camera Kit takes a camera
+    // without one for a selfie camera and mirrors it (October 21: its back
+    // camera showed flipped). A track says which way it faces, and asking
+    // for a facing mode (Chromium on Linux ignores it) gets that camera,
+    // once the page may see the cameras' names.
+    readonly property string cameraScript: "
+        (function () {
+            if (!window.MediaStreamTrack || window.__omarchyFacing) return;
+            window.__omarchyFacing = true;
+            var proto = MediaStreamTrack.prototype, settings = proto.getSettings, capabilities = proto.getCapabilities;
+            function facing(track) {
+                return track.kind !== 'video' ? '' : /\\bback camera\\b/i.test(track.label) ? 'environment'
+                    : /\\bfront camera\\b/i.test(track.label) ? 'user' : '';
+            }
+            if (settings) proto.getSettings = function () {
+                var result = settings.call(this), side = facing(this);
+                if (side && !result.facingMode) result.facingMode = side;
+                return result;
+            };
+            if (capabilities) proto.getCapabilities = function () {
+                var result = capabilities.call(this), side = facing(this);
+                if (side && !(result.facingMode && result.facingMode.length)) result.facingMode = [side];
+                return result;
+            };
+            var devices = navigator.mediaDevices;
+            if (!devices || !devices.getUserMedia) return;
+            var getUserMedia = devices.getUserMedia.bind(devices);
+            devices.getUserMedia = function (constraints) {
+                var video = constraints && constraints.video;
+                var want = video && typeof video === 'object' && !video.deviceId && video.facingMode;
+                if (want && typeof want === 'object') want = Array.isArray(want) ? want[0] : want.exact || want.ideal;
+                if (want !== 'environment' && want !== 'user') return getUserMedia(constraints);
+                return devices.enumerateDevices().then(function (list) {
+                    var name = want === 'environment' ? /\\bback camera\\b/i : /\\bfront camera\\b/i;
+                    var camera = list.find(function (d) { return d.kind === 'videoinput' && name.test(d.label); });
+                    if (!camera) return getUserMedia(constraints);
+                    var chosen = Object.assign({}, video, { deviceId: { exact: camera.deviceId } });
+                    delete chosen.facingMode;
+                    return getUserMedia(Object.assign({}, constraints, { video: chosen }));
+                }, function () { return getUserMedia(constraints); });
+            };
+        })();"
+    readonly property string mediaScript: "
+        (function () {
+            if (window.__omarchyMediaAct || !window.HTMLMediaElement) return;
+            var say = console.info.bind(console), json = JSON.stringify, micro = queueMicrotask.bind(window);
+            var fetch0 = window.fetch && window.fetch.bind(window), Canvas = window.OffscreenCanvas;
+            var id = Math.random().toString(36).slice(2, 12), top = window === window.top;
+            var session = navigator.mediaSession || null, handlers = {}, positionState = null;
+            var element = null, tracked = new WeakSet(), queued = false, jumped = false;
+            var sent = '', sentAt = null, art = '';
+            function now() { return performance.now(); }
+            function send(message) { message.id = id; message.top = top; say('omarchy-media:' + json(message)); }
+            // A setter or method of the platform's, followed by ours.
+            function after(proto, name, then) {
+                var d = proto && Object.getOwnPropertyDescriptor(proto, name), key = d && d.set ? 'set' : 'value';
+                if (!d || typeof d[key] !== 'function') return;
+                d[key] = new Proxy(d[key], { apply: function (f, self, args) {
+                    var result = Reflect.apply(f, self, args);
+                    try { then(self, args); } catch (e) {}
+                    return result;
+                } });
+                Object.defineProperty(proto, name, d);
+            }
+            if (session && window.MediaSession) {
+                after(MediaSession.prototype, 'metadata', queue);
+                after(MediaSession.prototype, 'playbackState', queue);
+                after(MediaSession.prototype, 'setActionHandler', function (self, args) {
+                    if (typeof args[1] === 'function') handlers[args[0]] = args[1]; else delete handlers[args[0]];
+                    queue();
+                });
+                after(MediaSession.prototype, 'setPositionState', function (self, args) {
+                    var p = args[0];
+                    positionState = p && p.duration !== undefined
+                        ? { duration: p.duration, position: p.position || 0, rate: p.playbackRate || 1, at: now() } : null;
+                    queue();
+                });
+            }
+            if (window.MediaMetadata) ['title', 'artist', 'album', 'artwork'].forEach(function (name) {
+                after(MediaMetadata.prototype, name, function (self) { if (session && session.metadata === self) queue(); });
+            });
+            // Media elements: those in the page, caught on the way down, and
+            // those played from script (an Audio() never put in the page).
+            var events = ['play', 'playing', 'pause', 'ended', 'emptied', 'durationchange', 'loadedmetadata',
+                          'seeked', 'ratechange', 'volumechange', 'timeupdate', 'error'];
+            function track(el) {
+                if (tracked.has(el)) return;
+                tracked.add(el);
+                events.forEach(function (type) { el.addEventListener(type, changed, { passive: true }); });
+            }
+            after(HTMLMediaElement.prototype, 'play', function (self) { track(self); });
+            ['play', 'playing'].forEach(function (type) {
+                addEventListener(type, function (e) {
+                    if (e.target instanceof HTMLMediaElement) { track(e.target); changed(e); }
+                }, { capture: true, passive: true });
+            });
+            function changed(e) {
+                var el = e.target;
+                // A camera, microphone or call (a live stream) is not media.
+                if (window.MediaStream && el.srcObject instanceof MediaStream) return;
+                if (!el.paused && !el.muted && el.volume > 0) element = el;
+                if (el !== element) return;
+                if (e.type === 'seeked') jumped = true;
+                queue();
+            }
+            function usable(el) {
+                return el && !el.error && el.readyState >= 1 && !!(el.currentSrc || el.srcObject)
+                    && !(isFinite(el.duration) && el.duration < 5) ? el : null;
+            }
+            function best(list) {
+                var pick = '', area = -1;
+                for (var i = 0; list && i < list.length; i++) {
+                    var m = /([0-9]+)x([0-9]+)/.exec(list[i].sizes || ''), a = m ? m[1] * m[2] : 0;
+                    if (a >= area) { area = a; pick = list[i].src; }
+                }
+                return pick;
+            }
+            function state() {
+                var el = usable(element), mode = session ? session.playbackState : 'none';
+                if (!el && mode === 'none') return null;
+                // The page's word first: an element may be a helper (the test dashboard
+                // keeps a silent loop going beside its Web Audio).
+                var playing = mode === 'playing' || mode !== 'paused' && !!el && !el.paused && !el.ended;
+                var md = session && session.metadata, duration = 0, position = 0, rate = 1;
+                if (positionState) {
+                    duration = positionState.duration;
+                    rate = positionState.rate;
+                    position = positionState.position + (playing ? (now() - positionState.at) / 1000 * rate : 0);
+                } else if (el) {
+                    duration = el.duration;
+                    position = el.currentTime;
+                    rate = el.playbackRate || 1;
+                }
+                if (!isFinite(duration) || duration < 0) duration = 0;
+                if (!(position >= 0)) position = 0;
+                if (duration) position = Math.min(position, duration);
+                var acts = [];
+                if (handlers.play || el) acts.push('play');
+                if (handlers.pause || el) acts.push('pause');
+                if (handlers.nexttrack) acts.push('next');
+                if (handlers.previoustrack || el && duration) acts.push('prev');
+                if (handlers.seekto || el && duration) acts.push('seek');
+                return {
+                    status: playing ? 'Playing' : mode !== 'paused' && el && el.ended ? 'Stopped' : 'Paused',
+                    title: md && md.title || document.title || location.hostname,
+                    artist: md && md.artist || '', album: md && md.album || '', art: md ? best(md.artwork) : '',
+                    duration: duration, rate: rate, acts: acts.join(','), position: position
+                };
+            }
+            function queue() { if (!queued) { queued = true; micro(report); } }
+            // Sent when something but the position changed, or the position
+            // is not where the last report's clock puts it.
+            function report() {
+                queued = false;
+                var s = state();
+                if (!s) { if (sent) { sent = ''; sentAt = null; send({ k: 'gone' }); } return; }
+                var position = s.position;
+                delete s.position;
+                var key = json(s), t = now();
+                var expected = sentAt ? sentAt.position + (sentAt.playing ? (t - sentAt.at) / 1000 * sentAt.rate : 0) : 0;
+                if (key === sent && !jumped && sentAt && Math.abs(position - expected) < 1.5) return;
+                sent = key;
+                jumped = false;
+                sentAt = { position: position, at: t, playing: s.status === 'Playing', rate: s.rate };
+                s.k = 'state';
+                s.position = position;
+                send(s);
+                if (s.art !== art) { art = s.art; artwork(art); }
+            }
+            // The artwork as this page sees it (its cookies, a blob: URL), at
+            // most 400 px; empty when it may not read it.
+            function artwork(url) {
+                if (!url) return;
+                function done(data) { if (art === url) send({ k: 'art', url: url, data: data || '' }); }
+                if (!fetch0 || !Canvas || !window.createImageBitmap) { done(''); return; }
+                fetch0(url).then(function (r) { if (!r.ok) throw new Error('art'); return r.blob(); })
+                    .then(function (blob) { return createImageBitmap(blob); })
+                    .then(function (image) {
+                        var scale = Math.min(1, 400 / Math.max(image.width, image.height, 1));
+                        var canvas = new Canvas(Math.max(1, Math.round(image.width * scale)), Math.max(1, Math.round(image.height * scale)));
+                        canvas.getContext('2d').drawImage(image, 0, 0, canvas.width, canvas.height);
+                        return canvas.convertToBlob({ type: 'image/jpeg', quality: 0.85 });
+                    })
+                    .then(function (blob) {
+                        var reader = new FileReader();
+                        reader.onload = function () { done(String(reader.result)); };
+                        reader.onerror = function () { done(''); };
+                        reader.readAsDataURL(blob);
+                    })
+                    .catch(function () { done(''); });
+            }
+            addEventListener('pagehide', function () { if (sent) send({ k: 'gone' }); sent = ''; sentAt = null; art = ''; });
+            addEventListener('pageshow', function (e) { if (e.persisted) queue(); });
+            Object.defineProperty(window, '__omarchyMediaAct', { value: function (target, action, seconds) {
+                if (target !== id && target !== '*') return;
+                if (action === 'announce') { sent = ''; sentAt = null; art = ''; queue(); return; }
+                var el = usable(element), s = state();
+                function call(name, extra) {
+                    var handler = handlers[name];
+                    if (!handler) return false;
+                    var details = { action: name };
+                    for (var k in extra) details[k] = extra[k];
+                    try { handler(details); } catch (e) {}
+                    return true;
+                }
+                if (action === 'playpause') action = s && s.status === 'Playing' ? 'pause' : 'play';
+                if (action === 'play') call('play') || el && el.play().catch(function () {});
+                else if (action === 'pause') call('pause') || el && el.pause();
+                else if (action === 'stop') call('stop') || call('pause') || el && el.pause();
+                else if (action === 'next') call('nexttrack');
+                else if (action === 'prev') call('previoustrack') || el && (el.currentTime = 0);
+                else if (action === 'seek' && seconds >= 0)
+                    call('seekto', { seekTime: seconds, fastSeek: false }) || el && (el.currentTime = seconds);
+            } });
+        })();"
+    // The player's buttons (main.cpp, Media::command): to the page script of
+    // that frame, which a frame's own document checks.
+    function mediaAct(view, frame, top, action, seconds) {
+        if (!view) return;
+        const script = "window.__omarchyMediaAct && window.__omarchyMediaAct(" + JSON.stringify(frame) + ", "
+            + JSON.stringify(action) + ", " + Number(seconds) + ")";
+        if (top) { view.runJavaScript(script); return; }
+        const walk = frame => {
+            if (!frame.isValid) return;
+            // With a callback: the script alone matched both of a frame's
+            // runJavaScript overloads, and QML ran neither.
+            frame.runJavaScript(script, () => {});
+            for (const child of frame.children) walk(child);
+        };
+        walk(view.mainFrame);
+    }
+    Connections {
+        target: mpris
+        function onCommand(view, frame, top, action, seconds) { win.mediaAct(view, frame, top, action, seconds); }
+    }
     // Overscroll, in the main frame: the page says when one finger starts
     // pulling past its top (start:1) or bottom (start:-1), and when that
     // ends; the window follows the finger itself from there (see `finger`).
@@ -866,6 +1261,10 @@ Window {
                     required property string start
                     profile: host.profile
                     url: start
+                    // Back and forward as on Chrome: a page left is kept frozen and
+                    // comes back as it was, its scroll and loaded feed included,
+                    // instead of loading again from the top (Qt leaves it off).
+                    settings.backForwardCacheEnabled: true
                     settings.fullScreenSupportEnabled: true
                     settings.pdfViewerEnabled: true
                     settings.focusOnNavigationEnabled: false
@@ -878,9 +1277,18 @@ Window {
                                              {name: "keyboard", sourceCode: win.keyboardScript,
                                               injectionPoint: WebEngineScript.DocumentReady,
                                               worldId: WebEngineScript.ApplicationWorld, runsOnSubFrames: true},
-                                             {name: "pull", sourceCode: win.pullScript,
+                                             {name: "pull", sourceCode: win.pageStretches ? win.pullScript : "",
                                               injectionPoint: WebEngineScript.DocumentReady,
-                                              worldId: WebEngineScript.ApplicationWorld, runsOnSubFrames: false}]
+                                              worldId: WebEngineScript.ApplicationWorld, runsOnSubFrames: false},
+                                             {name: "walls", sourceCode: win.appWallsScript,
+                                              injectionPoint: WebEngineScript.DocumentCreation,
+                                              worldId: WebEngineScript.ApplicationWorld, runsOnSubFrames: false},
+                                             {name: "cameras", sourceCode: win.cameraScript,
+                                              injectionPoint: WebEngineScript.DocumentCreation,
+                                              worldId: WebEngineScript.MainWorld, runsOnSubFrames: true}]
+                        .concat(win.mediaReported ? [{name: "media", sourceCode: win.mediaScript,
+                                                      injectionPoint: WebEngineScript.DocumentCreation,
+                                                      worldId: WebEngineScript.MainWorld, runsOnSubFrames: true}] : [])
                         // A site theme file's site also themes its frames: a self-hosted app may show
                         // each module in a frame of its own (another port), with the same colours.
                         .concat(win.siteTheme ? [{name: "theme", sourceCode: win.themeScript(win.siteTheme),
@@ -898,6 +1306,7 @@ Window {
                             win.startPull(Number(parts[0]), parts[1] === "owned");
                         }
                         else if (message === "omarchy-pull:end") win.pullEdge = 0;
+                        else if (message.startsWith("omarchy-media:")) mpris.report(page, message.slice(14));
                     }
                     onFindTextFinished: result => { win.matches = result.numberOfMatches; win.match = result.activeMatch; }
                     // A web app keeps to its site (subdomains included: a sign-in page on
@@ -907,6 +1316,13 @@ Window {
                     onNavigationRequested: request => {
                         if (request.isMainFrame)
                             host.logEvent("navigate " + win.navigationName(request.navigationType) + " " + request.url);
+                        // A widget someone shared (omalauncher's links, often as
+                        // QR codes): its page on the home screen, to review and add.
+                        if (request.isMainFrame && /^https:\/\/simonschubert\.github\.io\/omarchy-widgets\/w#(owl1|dpaste)\./.test(request.url.toString())) {
+                            request.reject();
+                            host.openSharedWidget(request.url.toString());
+                            return;
+                        }
                         if (!win.appMode || !request.isMainFrame
                             || request.navigationType !== WebEngineNavigationRequest.LinkClickedNavigation
                             || win.siteOf(request.url.toString()) === win.siteOf(host.startUrl)) return;
@@ -932,6 +1348,11 @@ Window {
                     onFileDialogRequested: request => { request.accepted = true; win.openPicker(request); }
                     onUrlChanged: if (index === win.current) win.saveTabs()
                     onLoadingChanged: info => {
+                        // A new document: the old one's media is gone. A load that
+                        // ends without one (a download) leaves the old page, which
+                        // says again what it plays.
+                        if (info.status === WebEngineLoadingInfo.LoadStartedStatus) mpris.gone(page);
+                        else win.mediaAct(page, "*", false, "announce", 0);
                         if (info.status !== WebEngineLoadingInfo.LoadSucceededStatus) return;
                         win.remember(url.toString(), title);
                         if (index === win.current) shotLater.restart();
@@ -940,12 +1361,35 @@ Window {
                         win.retitle(url.toString(), title);
                         if (win.appMode && title) win.title = title;
                     }
+                    Component.onDestruction: mpris.gone(page)
                     onRenderProcessTerminated: (status, code) => {
+                        mpris.gone(page);
                         host.logEvent("renderer exited status " + status + " code " + code + " " + url);
                         if (status !== WebEngineView.NormalTerminationStatus) reload();
                     }
                     // The tab overview's picture of this page at half size. The
                     // grab result is kept: its image lives as long as it does.
+                    // Out of sight a minute (the app parked, or a tab behind
+                    // another), a page is frozen, as Chrome does background
+                    // tabs: its scripts and timers stop until it is shown again
+                    // (Qt makes a page it shows active). Not one Chromium keeps
+                    // going (loading, sounding, using a camera or microphone), a
+                    // player here (its buttons run its script), nor a site that
+                    // may notify. X's page, parked, kept 13 % of a core busy
+                    // all evening (October 21).
+                    Timer {
+                        interval: 60000
+                        repeat: true
+                        running: !page.visible && page.lifecycleState === WebEngineView.LifecycleState.Active
+                        onTriggered: {
+                            if (page.recommendedState !== WebEngineView.LifecycleState.Frozen || mpris.plays(page)
+                                || host.profile.queryPermission(page.url, WebEnginePermission.PermissionType.Notifications).state
+                                   === WebEnginePermission.State.Granted)
+                                return;
+                            page.lifecycleState = WebEngineView.LifecycleState.Frozen;
+                            host.logEvent("frozen " + page.url);
+                        }
+                    }
                     // Shown by the compositor directly, the page is only a hole
                     // in Qt's window (main.cpp), so Qt draws it for a few frames
                     // first.

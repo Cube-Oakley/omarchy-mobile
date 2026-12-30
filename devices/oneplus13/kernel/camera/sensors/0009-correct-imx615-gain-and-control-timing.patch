@@ -1,0 +1,86 @@
+Subject: [PATCH] media: i2c: imx615: correct analogue gain and control timing
+
+The captured CPH2655 dodgefront exposure library uses 1024/(1024-code)
+with code 1008 for 64x. The previous 4096 model wrote unsupported high
+bits and wrapped the actual gain. Use the VT pixel rate from the original
+24 MHz mode table, and hold multi-byte control updates as the stock
+driver and module data specify.
+
+---
+--- a/drivers/media/i2c/imx615.c
++++ b/drivers/media/i2c/imx615.c
+@@ -35,12 +35,14 @@
+ #define IMX615_REG_VTS			CCI_REG16(0x0340)
+ #define IMX615_VTS_MAX			0xfffa
+ 
++#define IMX615_REG_GROUP_HOLD		CCI_REG8(0x0104)
++
+ #define IMX615_REG_EXPOSURE		CCI_REG16(0x0202)
+ 
+-/* Analogue gain: gain = 4096 / (4096 - code); 0 is 1x, 3840 is 16x. */
++/* Stock dodgefront: gain = 1024 / (1024 - code); 0 is 1x, 1008 is 64x. */
+ #define IMX615_REG_AGAIN		CCI_REG16(0x0204)
+ #define IMX615_AGAIN_MIN		0
+-#define IMX615_AGAIN_MAX		3840
++#define IMX615_AGAIN_MAX		1008
+ #define IMX615_AGAIN_DEFAULT		0
+ #define IMX615_AGAIN_STEP		1
+ 
+@@ -64,12 +66,8 @@
+ 	709250000LL,
+ };
+ 
+-static u64 imx615_to_pixel_rate(u32 f_index)
+-{
+-	u64 pixel_rate = imx615_link_freqs[f_index] * 2 * IMX615_DATA_LANES;
+-
+-	return div_u64(pixel_rate, IMX615_RGB_DEPTH);
+-}
++/* VT pixel clock of the 24 MHz preview table; distinct from CSI link rate. */
++#define IMX615_PIXEL_RATE 597600000ULL
+ 
+ static const char * const imx615_supply_names[] = {
+ 	"vio",
+@@ -562,7 +560,7 @@
+ 	struct device *dev = imx615->sd.dev;
+ 	const struct imx615_mode *mode = &imx615_modes[0];
+ 	u32 exposure_max;
+-	int ret;
++	int ret, release_ret;
+ 
+ 	if (ctrl->id == V4L2_CID_VBLANK) {
+ 		/* Update max exposure while meeting expected vblanking */
+@@ -578,6 +576,10 @@
+ 	if (!pm_runtime_get_if_active(dev))
+ 		return 0;
+ 
++	ret = cci_write(imx615->regmap, IMX615_REG_GROUP_HOLD, 1, NULL);
++	if (ret)
++		goto out_pm;
++
+ 	switch (ctrl->id) {
+ 	case V4L2_CID_EXPOSURE:
+ 		ret = cci_write(imx615->regmap, IMX615_REG_EXPOSURE,
+@@ -609,6 +611,11 @@
+ 		break;
+ 	}
+ 
++	/* Release even if the payload failed, so later frames are not held. */
++	release_ret = cci_write(imx615->regmap, IMX615_REG_GROUP_HOLD, 0, NULL);
++	if (!ret)
++		ret = release_ret;
++out_pm:
+ 	pm_runtime_put_autosuspend(dev);
+ 
+ 	return ret;
+@@ -634,8 +641,8 @@
+ 				       imx615_link_freqs);
+ 
+ 	v4l2_ctrl_new_std(hdlr, &imx615_ctrl_ops, V4L2_CID_PIXEL_RATE,
+-			  0, imx615_to_pixel_rate(0), 1,
+-			  imx615_to_pixel_rate(0));
++			  0, IMX615_PIXEL_RATE, 1,
++			  IMX615_PIXEL_RATE);
+ 
+ 	vblank_min = mode->vts_min - mode->height;
+ 	vblank_def = mode->vts_min - mode->height;

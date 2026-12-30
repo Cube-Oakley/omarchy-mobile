@@ -1,0 +1,16 @@
+Subject: [PATCH] ASoC: q6apm: handle optional NLC registration response
+
+Wake the shared command waiter for the optional stock NLC registration.
+The speaker loader otherwise times out before graph construction.
+
+---
+--- a/sound/soc/qcom/qdsp6/q6apm.c
++++ b/sound/soc/qcom/qdsp6/q6apm.c
+@@ -1007,6 +1007,7 @@
+ 		case APM_CMD_GRAPH_STOP:
+ 		case 0x01001008: /* APM_CMD_REGISTER_CFG */
+ 		case 0x01001009: /* APM_CMD_DEREGISTER_CFG */
++		case 0x0100101e: /* AMDB_CMD_REGISTER_MODULES */
+ 		case APM_CMD_GET_CFG:
+ 		case APM_CMD_SET_CFG:
+ 			apm->result.opcode = result->opcode;

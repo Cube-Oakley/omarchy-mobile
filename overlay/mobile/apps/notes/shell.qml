@@ -101,7 +101,7 @@ ShellRoot {
     function goBack() {
         if (view === "edit") { leaveEditor(); return; }
         if (search.editing) { search.editing = false; keyboard("hide"); return; }
-        Qt.quit();
+        AppExit.quit();
     }
     // Today's time, this year's date, or the full date.
     function when(seconds) {

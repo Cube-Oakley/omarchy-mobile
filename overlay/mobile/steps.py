@@ -2,7 +2,8 @@
 """Step counting, for Settings, apps and syncs (omarchy-mobile-steps).
 
 The phone counts with its sensor hub's step counter, with no wake-ups (on the
-Pixel, pixel-sensor-proxy's Steps service). The counts become rows of steps
+Pixel, pixel-sensor-proxy's Steps service; on the OnePlus 13, its own
+org.omarchy.Mobile.Steps service, oneplus13-steps.py). The counts become rows of steps
 per minute in an append-only SQLite log every user may read,
 /var/lib/omarchy-mobile/steps/steps.db, table steps:
   id           random UUID, the same on every copy
@@ -26,14 +27,25 @@ import sys
 import time
 
 DB = '/var/lib/omarchy-mobile/steps/steps.db'
-DEST = 'net.hadess.SensorProxy'
+# The service's bus name: the sensor proxy's where it has the object (Pixel),
+# else the step service's own.
+DESTS = ('net.hadess.SensorProxy', 'org.omarchy.Mobile.Steps')
 PATH = '/org/omarchy/Mobile/Steps'
 IFACE = 'org.omarchy.Mobile.Steps'
 
 
 def gdbus(*args):
-    return subprocess.run(['gdbus', 'call', '--system', '--dest', DEST, '--object-path', PATH, *args],
-                          capture_output=True, text=True, timeout=5)
+    for dest in DESTS:
+        r = subprocess.run(['gdbus', 'call', '--system', '--dest', dest, '--object-path', PATH, *args],
+                           capture_output=True, text=True, timeout=5)
+        # Not this service: no such object, or the bus refuses the call to it
+        # (iio-sensor-proxy's policy). Its own errors (AccessDenied from the
+        # service, no sensor) are the answer.
+        missing = ('UnknownObject', 'UnknownMethod', 'UnknownInterface', 'ServiceUnknown',
+                   'NameHasNoOwner', 'Rejected send message')
+        if r.returncode == 0 or not any(m in r.stderr for m in missing):
+            break
+    return r
 
 
 def enabled():

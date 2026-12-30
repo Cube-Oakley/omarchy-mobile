@@ -1,0 +1,28 @@
+--- a/drivers/bluetooth/hci_qca.c
++++ b/drivers/bluetooth/hci_qca.c
+@@ -1995,6 +1995,16 @@
+ 	mutex_unlock(&qca->hci_memdump_lock);
+ }
+ 
++/* The UART's wake interrupt makes its platform device, the serdev
++ * controller's parent, wakeup-capable; the controller device itself is not.
++ */
++static bool peach_wakeup(struct hci_dev *hdev)
++{
++	struct hci_uart *hu = hci_get_drvdata(hdev);
++
++	return hu->serdev && device_may_wakeup(hu->serdev->ctrl->dev.parent);
++}
++
+ static bool qca_wakeup(struct hci_dev *hdev)
+ {
+ 	struct hci_uart *hu = hci_get_drvdata(hdev);
+@@ -2235,6 +2245,8 @@
+ 		if (!ret && peach_radio_probe) {
+ 			clear_bit(QCA_IBS_DISABLED, &qca->flags);
+ 			hdev->set_bdaddr = qca_set_bdaddr;
++			if (hu->serdev && device_can_wakeup(hu->serdev->ctrl->dev.parent))
++				hdev->wakeup = peach_wakeup;
+ 			qca_debugfs_init(hdev);
+ 			bt_dev_info(hdev, "CPH2655 experimental radio initialized at %u baud",
+ 				    peach_highspeed_probe ? 3000000 : 115200);

@@ -33,8 +33,15 @@ ShellRoot {
     readonly property var dayLetters: ["M", "T", "W", "T", "F", "S", "S"]
 
     function bin(name) { return home + "/.local/bin/" + name; }
+    // One status waits at most, and an action drops the waiting ones: its
+    // answer is the whole state anyway, and taps never wait behind reloads.
+    function isStatus(args) { return args.length === 1 && args[0] === "status"; }
     function run(args, input) {
-        if (tool.running) { queue = queue.concat([[args, input]]); return; }
+        if (tool.running) {
+            if (isStatus(args) && queue.some(item => isStatus(item[0]))) return;
+            queue = (isStatus(args) ? queue : queue.filter(item => !isStatus(item[0]))).concat([[args, input]]);
+            return;
+        }
         tool.input = input || "";
         tool.command = [bin("omarchy-mobile-clock")].concat(args);
         tool.running = true;
@@ -202,7 +209,7 @@ ShellRoot {
         if (draft) { draft = null; return; }
         if (addingZone) { addingZone = false; return; }
         if (newTimer && (store.timers || []).length) { newTimer = false; return; }
-        Qt.quit();
+        AppExit.quit();
     }
     Component.onCompleted: refresh()
 
@@ -307,7 +314,16 @@ ShellRoot {
                             height: 96
                             radius: MobileTheme.radius(18)
                             color: cardTap.pressed ? MobileTheme.selection : MobileTheme.surface
-                            TapHandler { id: cardTap; onTapped: root.editAlarm(card.modelData) }
+                            // A tap on the switch (and its 10 px margin) is the switch's
+                            // alone: both handlers saw it, so it toggled and opened the edit.
+                            TapHandler {
+                                id: cardTap
+                                onTapped: (point, button) => {
+                                    const p = toggle.mapFromItem(card, point.position.x, point.position.y);
+                                    if (p.x >= -10 && p.x <= toggle.width + 10 && p.y >= -10 && p.y <= toggle.height + 10) return;
+                                    root.editAlarm(card.modelData);
+                                }
+                            }
                             ColumnLayout {
                                 anchors { left: parent.left; leftMargin: 20; verticalCenter: parent.verticalCenter; right: toggle.left; rightMargin: 12 }
                                 spacing: 2

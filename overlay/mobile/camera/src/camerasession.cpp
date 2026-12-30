@@ -1,10 +1,23 @@
 #include "camerasession.h"
+#include "codescanner.h"
+#include "dualcompose.h"
+#include "idphoto.h"
+#include "motionphoto.h"
+#include "watermark.h"
+#include "dngwriter.h"
+#include "portrait.h"
 #include "stillwriter.h"
+#include "stockcamera.h"
+#include "tiltshift.h"
 
+#include <QBuffer>
+#include <QImageWriter>
 #include <QDir>
 #include <QFile>
 #include <QStandardPaths>
+#include <QTransform>
 #include <QTextStream>
+#include <QtConcurrent/QtConcurrentMap>
 #include <QtConcurrent/QtConcurrentRun>
 
 #include <linux/dma-buf.h>
@@ -13,10 +26,14 @@
 
 #include <algorithm>
 #include <array>
+#include <chrono>
 #include <cmath>
 #include <cstring>
+#include <numeric>
 
 using namespace libcamera;
+
+static void filterImage(QImage &image, const QVector<float> &m);
 
 namespace {
 
@@ -32,6 +49,9 @@ constexpr int kStillMaxFrames = 15;
 // the rest.
 constexpr unsigned int kPreviewBuffers = 6;
 constexpr unsigned int kStillBuffers = 3;
+// A shutter press while autofocus still scans (just after opening the camera
+// or switching lenses) waits this long at most for the focus.
+constexpr auto kBurstFocusWait = std::chrono::seconds(3);
 // Video is 16:9 1080p from the processed stream.
 constexpr QSize kVideoSize{1920, 1080};
 
@@ -115,6 +135,12 @@ qint64 pixels(const std::shared_ptr<Camera> &camera)
     return size ? qint64(size->width) * size->height : 0;
 }
 
+qint64 sensorArea(const std::shared_ptr<Camera> &camera)
+{
+    const auto cell = camera->properties().get(properties::UnitCellSize);
+    return cell ? pixels(camera) * cell->width * cell->height : 0;
+}
+
 QString modelName(const std::shared_ptr<Camera> &camera)
 {
     const auto model = camera->properties().get(properties::Model);
@@ -128,22 +154,33 @@ CameraSession::CameraSession(QObject *parent)
     : QObject(parent),
       frames_([this](const CameraFrame &frame) {
           // Any thread: the worker gives the buffer back to the camera.
-          CameraWorker *worker = worker_;
+          CameraBackend *worker = worker_;
           QMetaObject::invokeMethod(worker, [worker, frame] { worker->requeue(frame); },
+                                    Qt::QueuedConnection);
+      }),
+      dualFrames_([this](const CameraFrame &frame) {
+          CameraBackend *worker = worker_;
+          QMetaObject::invokeMethod(worker, [worker, frame] { worker->requeueDual(frame); },
                                     Qt::QueuedConnection);
       })
 {
     photoFolder_ = QStandardPaths::writableLocation(QStandardPaths::PicturesLocation) +
                    QStringLiteral("/Camera");
 
-    worker_ = new CameraWorker(&frames_);
+    // A phone's own camera stack behind the camera bridge where there is one,
+    // else libcamera.
+    if (StockCamera::available())
+        worker_ = new StockCamera(&frames_, &dualFrames_);
+    else
+        worker_ = new CameraWorker(&frames_);
     worker_->moveToThread(&thread_);
     connect(&thread_, &QThread::finished, worker_, &QObject::deleteLater);
-    connect(worker_, &CameraWorker::camerasFound, this, [this](const QVariantList &cameras) {
+    connect(worker_, &CameraBackend::camerasFound, this, [this](const QVariantList &cameras) {
         cameras_ = cameras;
         Q_EMIT camerasChanged();
+        Q_EMIT photoModesChanged();
     });
-    connect(worker_, &CameraWorker::opened, this,
+    connect(worker_, &CameraBackend::opened, this,
             [this](int index, const QString &name, int rotation, bool canFocus) {
                 opened_ = true;
                 cameraIndex_ = index;
@@ -151,52 +188,107 @@ CameraSession::CameraSession(QObject *parent)
                 rotation_ = rotation;
                 canFocus_ = canFocus;
                 Q_EMIT cameraChanged();
+                Q_EMIT photoModesChanged();
             });
-    connect(worker_, &CameraWorker::failed, this,
+    connect(worker_, &CameraBackend::failed, this,
             [this](const QString &message) { setState(QStringLiteral("error"), message); });
-    connect(worker_, &CameraWorker::streamingChanged, this, [this](const QString &mode) {
+    connect(worker_, &CameraBackend::processingChanged, this, [this](const QString &processing) {
+        if (processing == processing_)
+            return;
+        processing_ = processing;
+        Q_EMIT processingChanged();
+    });
+    connect(worker_, &CameraBackend::streamingChanged, this, [this](const QString &mode) {
         if (mode == QLatin1String("preview"))
             setState(QStringLiteral("preview"));
         else if (mode == QLatin1String("still"))
             setState(QStringLiteral("capturing"));
+        else if (mode == QLatin1String("starting"))
+            setState(QStringLiteral("starting"));
         else if (state_ != QLatin1String("error"))
             setState(QStringLiteral("off"));
     });
-    connect(worker_, &CameraWorker::frameReady, this, &CameraSession::frameReady);
-    connect(worker_, &CameraWorker::focusStateChanged, this, [this](const QString &state) {
+    connect(worker_, &CameraBackend::frameReady, this, &CameraSession::frameReady);
+    connect(this, &CameraSession::frameReady, this, &CameraSession::scanFrame);
+    connect(worker_, &CameraBackend::exposureChanged, this, [this](const QVariantMap &exposure) {
+        exposure_ = exposure;
+        Q_EMIT exposureChanged();
+    });
+    connect(worker_, &CameraBackend::focusStateChanged, this, [this](const QString &state) {
         focusState_ = state;
         Q_EMIT focusChanged();
     });
-    connect(worker_, &CameraWorker::stillCaptured, this,
+    connect(worker_, &CameraBackend::stillCaptured, this,
             [this](const QImage &image, int rotation, qint64 exposureUs, double gain,
                    const QString &model) {
-                writeStill(image, StillInfo{ rotation, exposureUs, gain, model, captureZoom_ });
+                const PhotoShape shape = takeShape();
+                QImage still = image;
+                filterImage(still, shape.filter);
+                writeStill(still, StillInfo{ rotation, exposureUs, gain, model, captureZoom_, shape.aspect,
+                                             shape.mirror });
             });
-    connect(worker_, &CameraWorker::stillFailed, this, [this](const QString &message) {
+    connect(worker_, &CameraBackend::stillFailed, this, [this](const QString &message) {
+        takeShape();
         pending_ = std::max(0, pending_ - 1);
         Q_EMIT pendingChanged();
         Q_EMIT photoFailed(message);
     });
-    connect(worker_, &CameraWorker::recordingStopped, this,
+    connect(worker_, &CameraBackend::recordingStopped, this,
             [this](const QString &path, const QString &error) {
                 recording_ = false;
                 Q_EMIT recordingChanged();
                 if (path.isEmpty()) {
-                    Q_EMIT videoFailed(error);
+                    // (none from a long exposure: its photo comes instead)
+                    if (!error.isEmpty())
+                        Q_EMIT videoFailed(error);
                     return;
                 }
                 lastVideo_ = path;
                 Q_EMIT lastVideoChanged();
                 Q_EMIT videoSaved(path);
             });
+    connect(worker_, &CameraBackend::zoomRange, this, [this](double min, double max) {
+        minZoom_ = min;
+        maxZoom_ = max;
+        zoom_ = max > 0 ? std::clamp(zoom_, min, max) : 1.0;
+        Q_EMIT zoomRangeChanged();
+        Q_EMIT zoomChanged();
+    });
+    connect(worker_, &CameraBackend::dualChanged, this, [this](bool running, int rotation) {
+        dualRunning_ = running;
+        dualRotation_ = rotation;
+        Q_EMIT dualViewChanged();
+    });
+    connect(worker_, &CameraBackend::dualFrameReady, this, &CameraSession::dualFrameReady);
+    connect(worker_, &CameraBackend::panoramaProgress, this, [this](double progress, int direction) {
+        panoramaProgress_ = progress;
+        panoramaDirection_ = direction;
+        Q_EMIT panoramaChanged();
+    });
+    connect(worker_, &CameraBackend::rawReady, this, [this](const QByteArray &raw) {
+        const QString folder = photoFolder_;
+        QtConcurrent::run([raw, folder]() {
+            QString error;
+            const QByteArray dng = DngWriter::fromBridge(raw, &error);
+            const QString path = dng.isEmpty() ? QString() : StillWriter::save(dng, folder, &error, QStringLiteral("dng"));
+            return path.isEmpty() ? QStringLiteral("!") + error : path;
+        }).then(this, [this](const QString &result) {
+            if (result.startsWith(QLatin1Char('!')))
+                Q_EMIT photoFailed(QStringLiteral("The RAW was not saved: ") + result.mid(1));
+            else
+                Q_EMIT rawSaved(result);
+        });
+    });
+    connect(worker_, &CameraBackend::photoReady, this,
+            [this](const QByteArray &jpeg) { writeJpeg(jpeg, takeShape()); });
     worker_->burstDone = [this](std::shared_ptr<std::vector<RawFrame>> frames, RawLayout layout,
                                 int rotation, QString model) {
         QMetaObject::invokeMethod(this, [this, frames, layout, rotation, model] {
-            mergeBurst(frames, layout, rotation, model);
+            mergeBurst(frames, layout, rotation, model, takeShape());
         }, Qt::QueuedConnection);
     };
 
-    canRecord_ = VideoRecorder::available();
+    canRecord_ = worker_->canRecord();
 
     thread_.setObjectName(QStringLiteral("camera"));
     thread_.start();
@@ -204,7 +296,7 @@ CameraSession::CameraSession(QObject *parent)
 
 CameraSession::~CameraSession()
 {
-    CameraWorker *worker = worker_;
+    CameraBackend *worker = worker_;
     QMetaObject::invokeMethod(worker, [worker] { worker->close(); },
                               Qt::BlockingQueuedConnection);
     thread_.quit();
@@ -218,7 +310,7 @@ void CameraSession::setActive(bool active)
     active_ = active;
     Q_EMIT activeChanged();
 
-    CameraWorker *worker = worker_;
+    CameraBackend *worker = worker_;
     if (active) {
         setState(QStringLiteral("starting"));
         const QSize size = previewSize_;
@@ -236,10 +328,13 @@ void CameraSession::setCameraIndex(int index)
 {
     // Not while a photo is being taken or a video recorded on the camera in use.
     if (index == cameraIndex_ || index < 0 || index >= cameras_.size() ||
-        state_ == QLatin1String("capturing") || recording_)
+        state_ == QLatin1String("capturing") || pending_ || recording_)
         return;
     cameraIndex_ = index;
+    if (!photoModes().contains(photoMode_))
+        setPhotoMode(QStringLiteral("common"));
     Q_EMIT cameraChanged();
+    Q_EMIT photoModesChanged();
     if (!active_)
         return;
 
@@ -247,7 +342,7 @@ void CameraSession::setCameraIndex(int index)
     focusPoint_ = { -1, -1 };
     focusState_ = QStringLiteral("idle");
     Q_EMIT focusChanged();
-    CameraWorker *worker = worker_;
+    CameraBackend *worker = worker_;
     const QSize size = previewSize_;
     QMetaObject::invokeMethod(worker, [worker, size, index] {
         worker->open(index);
@@ -298,7 +393,7 @@ void CameraSession::focusAt(qreal x, qreal y)
 
     focusPoint_ = { x, y };
     Q_EMIT focusChanged();
-    CameraWorker *worker = worker_;
+    CameraBackend *worker = worker_;
     QMetaObject::invokeMethod(worker, [worker, frame] { worker->setFocusWindow(frame, true); });
 }
 
@@ -306,7 +401,7 @@ void CameraSession::resetFocus()
 {
     focusPoint_ = { -1, -1 };
     Q_EMIT focusChanged();
-    CameraWorker *worker = worker_;
+    CameraBackend *worker = worker_;
     QMetaObject::invokeMethod(worker, [worker] { worker->setFocusWindow({}, false); });
 }
 
@@ -319,25 +414,553 @@ void CameraSession::setDigitalZoom(qreal zoom)
     Q_EMIT digitalZoomChanged();
 }
 
+void CameraSession::setPhotoAspect(qreal aspect)
+{
+    aspect = aspect >= 1.0 ? std::min<qreal>(aspect, 4.0) : 0.0;
+    if (qFuzzyCompare(aspect + 1.0, photoAspect_ + 1.0))
+        return;
+    photoAspect_ = aspect;
+    Q_EMIT photoAspectChanged();
+}
+
+void CameraSession::setMirrorFront(bool on)
+{
+    if (on == mirrorFront_)
+        return;
+    mirrorFront_ = on;
+    Q_EMIT mirrorFrontChanged();
+    if (dualView_ != QLatin1String("off"))
+        applyDualView();
+}
+
+void CameraSession::setZoom(qreal zoom)
+{
+    if (!hardwareZoom())
+        return;
+    zoom = std::clamp(zoom, minZoom_, maxZoom_);
+    if (qFuzzyCompare(zoom, zoom_))
+        return;
+    zoom_ = zoom;
+    Q_EMIT zoomChanged();
+    CameraBackend *worker = worker_;
+    QMetaObject::invokeMethod(worker, [worker, zoom] { worker->setZoom(zoom); });
+}
+
+void CameraSession::setDeviceRotation(int degrees)
+{
+    degrees = ((degrees % 360) + 360) % 360;
+    if (degrees == deviceRotation_)
+        return;
+    deviceRotation_ = degrees;
+    Q_EMIT deviceRotationChanged();
+    CameraBackend *worker = worker_;
+    QMetaObject::invokeMethod(worker, [worker, degrees] { worker->setDeviceRotation(degrees); });
+}
+
+void CameraSession::setFlash(const QString &mode)
+{
+    static const QStringList modes = { QStringLiteral("off"), QStringLiteral("auto"),
+                                       QStringLiteral("on"), QStringLiteral("torch") };
+    const int index = modes.indexOf(mode);
+    if (index < 0 || mode == flash_ || (photoMode_ == QLatin1String("night") && index != 0))
+        return;
+    flash_ = mode;
+    Q_EMIT flashChanged();
+    CameraBackend *worker = worker_;
+    QMetaObject::invokeMethod(worker, [worker, index] { worker->setFlash(index); });
+}
+
+void CameraSession::setManual(const QVariantMap &manual)
+{
+    if (manual == manual_)
+        return;
+    manual_ = manual;
+    Q_EMIT manualChanged();
+    CameraBackend *worker = worker_;
+    QMetaObject::invokeMethod(worker, [worker, manual] { worker->setManual(manual); });
+}
+
+void CameraSession::setExposureCompensation(int steps)
+{
+    if (steps == exposureCompensation_)
+        return;
+    exposureCompensation_ = steps;
+    Q_EMIT exposureCompensationChanged();
+    CameraBackend *worker = worker_;
+    QMetaObject::invokeMethod(worker, [worker, steps] { worker->setExposureCompensation(steps); });
+}
+
+void CameraSession::setLongExposure(int milliseconds)
+{
+    milliseconds = std::clamp(milliseconds, 0, 60000);
+    if (milliseconds == longExposure_)
+        return;
+    longExposure_ = milliseconds;
+    Q_EMIT longExposureChanged();
+    const int blend = longExposureBlend_ == QLatin1String("lighten") ? 1 : 0;
+    CameraBackend *worker = worker_;
+    QMetaObject::invokeMethod(worker, [worker, milliseconds, blend] { worker->setLongExposure(milliseconds, blend); });
+}
+
+void CameraSession::setScanCodes(bool on)
+{
+    if (on == scanCodes_)
+        return;
+    scanCodes_ = on;
+    if (!on && !code_.isEmpty()) {
+        code_.clear();
+        Q_EMIT codeChanged();
+    }
+    Q_EMIT scanCodesChanged();
+}
+
+// A QR code in the viewfinder: the newest frame's luma (every other pixel
+// of a large one) looked at a few times a second, one at a time, off the
+// GUI thread; a code stays shown a moment after it leaves the picture.
+void CameraSession::scanFrame()
+{
+    if (!scanCodes_ || codeBusy_ || state_ != QLatin1String("preview") ||
+        (codeClock_.isValid() && codeClock_.elapsed() < 300))
+        return;
+    const std::optional<CameraFrame> frame = frames_.peek();
+    constexpr quint32 nv12 = 0x3231564e, nv21 = 0x3132564e;
+    if (!frame || frame->fd < 0 || (frame->fourcc != nv12 && frame->fourcc != nv21) || frame->size.isEmpty())
+        return;
+    codeClock_.restart();
+    const size_t length = frame->offset + size_t(frame->stride) * size_t(frame->size.height());
+    void *map = mmap(nullptr, length, PROT_READ, MAP_SHARED, frame->fd, 0);
+    if (map == MAP_FAILED)
+        return;
+    const int step = frame->size.width() > 1600 ? 2 : 1;
+    const QSize size(frame->size.width() / step, frame->size.height() / step);
+    QByteArray luma(qsizetype(size.width()) * size.height(), Qt::Uninitialized);
+    dma_buf_sync sync = { DMA_BUF_SYNC_START | DMA_BUF_SYNC_READ };
+    ioctl(frame->fd, DMA_BUF_IOCTL_SYNC, &sync);
+    const auto *base = static_cast<const uchar *>(map) + frame->offset;
+    for (int y = 0; y < size.height(); ++y) {
+        const uchar *row = base + size_t(y) * step * frame->stride;
+        char *out = luma.data() + qsizetype(y) * size.width();
+        if (step == 1)
+            std::memcpy(out, row, size_t(size.width()));
+        else
+            for (int x = 0; x < size.width(); ++x)
+                out[x] = char(row[x * step]);
+    }
+    sync.flags = DMA_BUF_SYNC_END | DMA_BUF_SYNC_READ;
+    ioctl(frame->fd, DMA_BUF_IOCTL_SYNC, &sync);
+    munmap(map, length);
+    codeBusy_ = true;
+    QtConcurrent::run([luma, size] { return CodeScanner::decode(luma, size); })
+        .then(this, [this](const QString &text) {
+            codeBusy_ = false;
+            if (!scanCodes_)
+                return;
+            if (!text.isEmpty()) {
+                codeSeen_.restart();
+                if (text != code_) {
+                    code_ = text;
+                    Q_EMIT codeChanged();
+                }
+            } else if (!code_.isEmpty() && codeSeen_.elapsed() > 2500) {
+                code_.clear();
+                Q_EMIT codeChanged();
+            }
+        });
+}
+
+void CameraSession::setColorFilter(const QVariantList &filter)
+{
+    if (filter == colorFilter_ || (!filter.isEmpty() && filter.size() != 12))
+        return;
+    colorFilter_ = filter;
+    Q_EMIT colorFilterChanged();
+}
+
+// A photo through a colour filter (3x4 affine on RGB in 0..1).
+static void filterImage(QImage &image, const QVector<float> &m)
+{
+    if (m.size() != 12)
+        return;
+    image = image.convertToFormat(QImage::Format_RGB888);
+    std::vector<int> rows(size_t(image.height()));
+    std::iota(rows.begin(), rows.end(), 0);
+    QtConcurrent::blockingMap(rows, [&](int y) {
+        uchar *p = image.scanLine(y);
+        for (int x = 0; x < image.width(); ++x, p += 3) {
+            const float r = p[0] / 255.0f, g = p[1] / 255.0f, b = p[2] / 255.0f;
+            for (int c = 0; c < 3; ++c) {
+                const float v = m[4 * c] * r + m[4 * c + 1] * g + m[4 * c + 2] * b + m[4 * c + 3];
+                p[c] = uchar(std::clamp(v * 255.0f + 0.5f, 0.0f, 255.0f));
+            }
+        }
+    });
+}
+
+void CameraSession::setPortrait(bool on)
+{
+    if (on == portrait_)
+        return;
+    portrait_ = on;
+    Q_EMIT portraitChanged();
+}
+
+void CameraSession::setPanorama(bool on)
+{
+    if (on == panorama_)
+        return;
+    panorama_ = on;
+    Q_EMIT panoramaChanged();
+    CameraBackend *worker = worker_;
+    QMetaObject::invokeMethod(worker, [worker, on] { worker->setPanorama(on); });
+}
+
+// The newest viewfinder frame, about 240 pixels across, upright as the
+// viewfinder shows it, into the cache: the thumbnail until the photo is in.
+void CameraSession::snapshotThumbnail(bool mirror)
+{
+    const std::optional<CameraFrame> frame = frames_.peek();
+    constexpr quint32 nv12 = 0x3231564e, nv21 = 0x3132564e;
+    if (!frame || frame->fd < 0 || (frame->fourcc != nv12 && frame->fourcc != nv21) || frame->size.isEmpty())
+        return;
+    const size_t length = frame->offset + frame->length;
+    void *map = mmap(nullptr, length, PROT_READ, MAP_SHARED, frame->fd, 0);
+    if (map == MAP_FAILED)
+        return;
+    const int step = std::max(2, frame->size.width() / 240) & ~1;
+    QImage small(frame->size.width() / step, frame->size.height() / step, QImage::Format_RGB32);
+    dma_buf_sync sync = { DMA_BUF_SYNC_START | DMA_BUF_SYNC_READ };
+    ioctl(frame->fd, DMA_BUF_IOCTL_SYNC, &sync);
+    const auto *base = static_cast<const uchar *>(map) + frame->offset;
+    const bool vu = frame->fourcc == nv21;
+    for (int y = 0; y < small.height(); ++y) {
+        auto *out = reinterpret_cast<QRgb *>(small.scanLine(y));
+        const uchar *luma = base + size_t(y * step) * frame->stride;
+        const uchar *chroma = base + frame->uvOffset + size_t(y * step / 2) * frame->stride;
+        for (int x = 0; x < small.width(); ++x) {
+            const int Y = luma[x * step] - 16;
+            const uchar *c = chroma + (x * step / 2) * 2;
+            const int U = (vu ? c[1] : c[0]) - 128, V = (vu ? c[0] : c[1]) - 128;
+            out[x] = qRgb(std::clamp((298 * Y + 409 * V + 128) >> 8, 0, 255),
+                          std::clamp((298 * Y - 100 * U - 208 * V + 128) >> 8, 0, 255),
+                          std::clamp((298 * Y + 516 * U + 128) >> 8, 0, 255));
+        }
+    }
+    sync.flags = DMA_BUF_SYNC_END | DMA_BUF_SYNC_READ;
+    ioctl(frame->fd, DMA_BUF_IOCTL_SYNC, &sync);
+    munmap(map, length);
+    QImage upright = small.transformed(QTransform().rotate(rotation_));
+    if (mirror)
+        upright = std::move(upright).flipped(Qt::Horizontal);
+    const QString folder = QStandardPaths::writableLocation(QStandardPaths::GenericCacheLocation) +
+                           QStringLiteral("/omarchy-mobile");
+    QDir().mkpath(folder);
+    // Two names in turn, so the thumbnail's image reloads
+    const QString path = folder + QStringLiteral("/camera-quick-%1.jpg").arg(++quickCount_ % 2);
+    if (!upright.save(path, "JPEG", 85))
+        return;
+    quickThumbnail_ = QStringLiteral("file://") + path + QStringLiteral("?") + QString::number(quickCount_);
+    Q_EMIT quickThumbnailChanged();
+}
+
+void CameraSession::setWatermark(bool on)
+{
+    if (on == watermark_)
+        return;
+    watermark_ = on;
+    Q_EMIT watermarkChanged();
+}
+
+void CameraSession::setLivePhoto(bool on)
+{
+    if (on == livePhoto_)
+        return;
+    livePhoto_ = on;
+    Q_EMIT livePhotoChanged();
+    CameraBackend *worker = worker_;
+    QMetaObject::invokeMethod(worker, [worker, on] { worker->setLivePhoto(on); });
+}
+
+void CameraSession::setHiRes(bool on)
+{
+    if (on == hiRes_)
+        return;
+    hiRes_ = on;
+    Q_EMIT hiResChanged();
+    CameraBackend *worker = worker_;
+    QMetaObject::invokeMethod(worker, [worker, on] { worker->setHiRes(on); });
+}
+
+QString CameraSession::motionClip(const QString &path) const
+{
+    return MotionPhoto::clipFile(path);
+}
+
+void CameraSession::setIdPhoto(bool on)
+{
+    if (on == idPhoto_)
+        return;
+    idPhoto_ = on;
+    Q_EMIT idPhotoChanged();
+}
+
+void CameraSession::setIdPhotoBackground(const QColor &color)
+{
+    if (color == idBackground_ || !color.isValid())
+        return;
+    idBackground_ = color;
+    Q_EMIT idPhotoChanged();
+}
+
+void CameraSession::setIdPhotoSize(QSizeF millimetres)
+{
+    if (millimetres == idSize_ || millimetres.isEmpty())
+        return;
+    idSize_ = millimetres;
+    Q_EMIT idPhotoChanged();
+}
+
+void CameraSession::setTiltShift(bool on)
+{
+    if (on == tiltShift_)
+        return;
+    tiltShift_ = on;
+    Q_EMIT tiltShiftChanged();
+}
+
+void CameraSession::setTiltShiftCenter(qreal center)
+{
+    center = std::clamp(center, 0.0, 1.0);
+    if (std::abs(center - tiltCenter_) < 1e-6)
+        return;
+    tiltCenter_ = center;
+    Q_EMIT tiltShiftChanged();
+}
+
+void CameraSession::setTiltShiftWidth(qreal halfWidth)
+{
+    halfWidth = std::clamp(halfWidth, 0.02, 0.4);
+    if (std::abs(halfWidth - tiltHalfWidth_) < 1e-6)
+        return;
+    tiltHalfWidth_ = halfWidth;
+    Q_EMIT tiltShiftChanged();
+}
+
+void CameraSession::setDualView(const QString &layout)
+{
+    if (layout == dualView_ || (layout != QLatin1String("pip") && layout != QLatin1String("split") &&
+                                layout != QLatin1String("off")))
+        return;
+    dualView_ = layout;
+    Q_EMIT dualViewChanged();
+    applyDualView();
+}
+
+void CameraSession::applyDualView()
+{
+    const int layout = dualView_ == QLatin1String("pip")     ? DualCompose::PictureInPicture
+                       : dualView_ == QLatin1String("split") ? DualCompose::Split
+                                                             : DualCompose::Off;
+    const bool mirror = mirrorFront_;
+    CameraBackend *worker = worker_;
+    QMetaObject::invokeMethod(worker, [worker, layout, mirror] { worker->setDualView(layout, mirror); });
+}
+
+QVariantMap CameraSession::dualPlacement(qreal width, qreal height, qreal secondWidth, qreal secondHeight) const
+{
+    const int layout = dualView_ == QLatin1String("split") ? DualCompose::Split : DualCompose::PictureInPicture;
+    const DualCompose::Placement p = DualCompose::place(QSizeF(width, height), QSizeF(secondWidth, secondHeight), layout);
+    return { { QStringLiteral("second"), p.second },
+             { QStringLiteral("secondSource"), p.secondSource },
+             { QStringLiteral("first"), p.first },
+             { QStringLiteral("firstSource"), p.firstSource } };
+}
+
+void CameraSession::setLongExposureBlend(const QString &blend)
+{
+    if (blend == longExposureBlend_ || (blend != QLatin1String("average") && blend != QLatin1String("lighten")))
+        return;
+    longExposureBlend_ = blend;
+    Q_EMIT longExposureChanged();
+    const int milliseconds = longExposure_;
+    const int lighten = blend == QLatin1String("lighten") ? 1 : 0;
+    CameraBackend *worker = worker_;
+    QMetaObject::invokeMethod(worker, [worker, milliseconds, lighten] { worker->setLongExposure(milliseconds, lighten); });
+}
+
+void CameraSession::setVideoQuality(const QString &quality)
+{
+    static const QStringList qualities = { QStringLiteral("1080p30"), QStringLiteral("1080p60"),
+                                           QStringLiteral("4k30"),    QStringLiteral("4k60"),
+                                           QStringLiteral("8k30"),
+                                           QStringLiteral("slow120"), QStringLiteral("slow240"),
+                                           QStringLiteral("slow480") };
+    if (!qualities.contains(quality) || quality == videoQuality_)
+        return;
+    videoQuality_ = quality;
+    Q_EMIT videoQualityChanged();
+    sendVideoFormat();
+}
+
+void CameraSession::setStabilization(bool on)
+{
+    if (on == stabilization_)
+        return;
+    stabilization_ = on;
+    Q_EMIT videoQualityChanged();
+    sendVideoFormat();
+}
+
+void CameraSession::setUltraSteady(bool on)
+{
+    if (on == ultraSteady_)
+        return;
+    ultraSteady_ = on;
+    Q_EMIT videoQualityChanged();
+    sendVideoFormat();
+}
+
+void CameraSession::setNightVideo(bool on)
+{
+    if (on == nightVideo_)
+        return;
+    nightVideo_ = on;
+    Q_EMIT videoQualityChanged();
+    sendVideoFormat();
+}
+
+void CameraSession::setTimeLapse(int speed)
+{
+    speed = std::clamp(speed, 0, 1920);
+    if (speed == 1)
+        speed = 0;
+    if (speed == timeLapse_)
+        return;
+    timeLapse_ = speed;
+    Q_EMIT videoQualityChanged();
+    sendVideoFormat();
+}
+
+void CameraSession::setVideoCodec(const QString &codec)
+{
+    const QString wanted = codec == QLatin1String("hevc") && hevcAvailable() ? codec
+                                                                              : QStringLiteral("h264");
+    if (wanted == videoCodec_)
+        return;
+    videoCodec_ = wanted;
+    Q_EMIT videoQualityChanged();
+    const bool hevc = wanted == QLatin1String("hevc");
+    CameraBackend *worker = worker_;
+    QMetaObject::invokeMethod(worker, [worker, hevc] { worker->setVideoCodec(hevc); });
+}
+
+void CameraSession::sendVideoFormat()
+{
+    const bool uhd = videoQuality_.startsWith(QLatin1String("4k")) || videoQuality_.startsWith(QLatin1String("8k"));
+    const QSize size = videoQuality_.startsWith(QLatin1String("8k")) ? QSize(7680, 4320)
+                     : uhd ? QSize(3840, 2160) : QSize(1920, 1080);
+    // slowN: N fps slow motion (1080p, 720p at 480); time-lapse at 30 fps, unstabilised
+    const int lapse = timeLapse_;
+    const int fps = lapse ? 30
+                  : videoQuality_.startsWith(QLatin1String("slow")) ? videoQuality_.mid(4).toInt()
+                  : videoQuality_.endsWith(QLatin1String("60"))  ? 60
+                                                                 : 30;
+    const int stabilization = !stabilization_ ? 0
+                            : ultraSteady_ && !uhd && fps == 30 && !lapse ? 2 : 1;
+    const bool night = nightVideo_ && fps == 30 && !lapse;
+    CameraBackend *worker = worker_;
+    QMetaObject::invokeMethod(worker, [worker, size, fps, stabilization, night, lapse] {
+        worker->setVideoFormat(size, fps, stabilization, night, lapse);
+    });
+}
+
 void CameraSession::capture()
 {
     captureZoom_ = digitalZoom_;
     // At most two photos in flight: each merge holds several raw frames.
-    if (state_ != QLatin1String("preview") || pending_ >= 2 || video_)
+    // Stock processing queues and pipelines its own shots (StockCamera), so
+    // like stock's camera it takes a few more, also while it captures or its
+    // session starts.
+    const bool stock = processing_ == QLatin1String("stock") || processing_ == QLatin1String("starting");
+    const bool ready = state_ == QLatin1String("preview") ||
+        (stock && (state_ == QLatin1String("capturing") || state_ == QLatin1String("starting")));
+    // In video mode only while recording, on cameras that list
+    // "videoSnapshot" (a photo from the video session).
+    const bool snapshot = video_ && recording_ && cameraIndex_ >= 0 && cameraIndex_ < cameras_.size() &&
+        cameras_[cameraIndex_].toMap().value(QStringLiteral("videoSnapshot")).toBool();
+    if (!ready || pending_ >= (stock ? 5 : 2) || (video_ && !snapshot))
         return;
     ++pending_;
+    const bool front = cameraIndex_ >= 0 && cameraIndex_ < cameras_.size() &&
+        cameras_[cameraIndex_].toMap().value(QStringLiteral("location")) == QLatin1String("front");
+    QVector<float> filter;
+    for (const QVariant &value : colorFilter_)
+        filter << value.toFloat();
+    PhotoShape shape = video_ ? PhotoShape()
+                       : idPhoto_ ? PhotoShape{ 0, false, false, {}, false, 0.5, 0.1, 0, true,
+                                                idBackground_.rgb(), idSize_ }
+                       : PhotoShape{ photoAspect_, front && mirrorFront_, portrait_, filter,
+                                     tiltShift_ && !front, tiltCenter_, tiltHalfWidth_,
+                                     deviceRotation_ };
+    shape.watermark = watermark_ && !video_ && !idPhoto_;
+    // A live photo: its clip comes from the backend
+    std::shared_ptr<LiveClip> live;
+    if (livePhoto_ && !video_ && !idPhoto_)
+        live = shape.live = std::make_shared<LiveClip>();
+    captureShapes_.push_back(shape);
+    if (!video_)
+        snapshotThumbnail(front);
     Q_EMIT pendingChanged();
-    CameraWorker *worker = worker_;
-    QMetaObject::invokeMethod(worker, [worker] { worker->capture(); });
+    CameraBackend *worker = worker_;
+    QMetaObject::invokeMethod(worker, [worker, live] {
+        if (live)
+            worker->setLiveClip(live);
+        worker->capture();
+    });
+}
+
+PhotoShape CameraSession::takeShape()
+{
+    if (captureShapes_.empty())
+        return {};
+    const PhotoShape shape = captureShapes_.front();
+    captureShapes_.pop_front();
+    return shape;
+}
+
+QStringList CameraSession::photoModes() const
+{
+    if (cameraIndex_ >= 0 && cameraIndex_ < cameras_.size()) {
+        const QStringList modes = cameras_[cameraIndex_].toMap().value(QStringLiteral("photoModes")).toStringList();
+        if (!modes.isEmpty())
+            return modes;
+    }
+    return { QStringLiteral("common") };
+}
+
+void CameraSession::setPhotoMode(const QString &mode)
+{
+    if (mode == photoMode_ || !photoModes().contains(mode) || pending_ || recording_ ||
+        state_ == QLatin1String("capturing") || video_)
+        return;
+    photoMode_ = mode;
+    if (mode == QLatin1String("night")) {
+        setFlash(QStringLiteral("off"));
+        setDigitalZoom(1);
+    }
+    CameraBackend *worker = worker_;
+    QMetaObject::invokeMethod(worker, [worker, mode] { worker->setPhotoMode(mode); });
+    Q_EMIT photoModeChanged();
 }
 
 void CameraSession::setVideo(bool video)
 {
-    if (video == video_ || recording_ || (video && !canRecord_))
+    if (video == video_ || pending_ || state_ == QLatin1String("capturing") || recording_ || (video && !canRecord_))
         return;
+    if (video)
+        setPhotoMode(QStringLiteral("common"));
     video_ = video;
     Q_EMIT videoChanged();
-    CameraWorker *worker = worker_;
+    CameraBackend *worker = worker_;
     QMetaObject::invokeMethod(worker, [worker, video] { worker->setVideo(video); });
 }
 
@@ -347,7 +970,7 @@ void CameraSession::startRecording()
         return;
     recording_ = true;
     Q_EMIT recordingChanged();
-    CameraWorker *worker = worker_;
+    CameraBackend *worker = worker_;
     const QString folder = photoFolder_;
     QMetaObject::invokeMethod(worker, [worker, folder] { worker->startRecording(folder); });
 }
@@ -356,7 +979,7 @@ void CameraSession::stopRecording()
 {
     if (!recording_)
         return;
-    CameraWorker *worker = worker_;
+    CameraBackend *worker = worker_;
     QMetaObject::invokeMethod(worker, [worker] { worker->stopRecording(); });
 }
 
@@ -380,13 +1003,13 @@ void CameraSession::writeStill(QImage image, StillInfo info)
 }
 
 void CameraSession::mergeBurst(std::shared_ptr<std::vector<RawFrame>> frames, RawLayout layout,
-                               int rotation, QString model)
+                               int rotation, QString model, PhotoShape shape)
 {
     const QString folder = photoFolder_;
     const double zoom = captureZoom_;
-    QtConcurrent::run([frames, layout, rotation, model, folder, zoom]() {
+    QtConcurrent::run([frames, layout, rotation, model, folder, zoom, shape]() {
         MergeReport report;
-        const QImage image = RawMerge::process(*frames, layout, &report);
+        const QImage image = RawMerge::process(*frames, layout, model, &report);
         QStringList shifts;
         for (size_t i = 0; i < report.shifts.size(); ++i)
             shifts << QStringLiteral("%1,%2 (%3% left out)")
@@ -403,9 +1026,76 @@ void CameraSession::mergeBurst(std::shared_ptr<std::vector<RawFrame>> frames, Ra
             return QStringLiteral("!The photo could not be processed");
         const RawFrame &first = frames->front();
         const StillInfo info{ rotation, first.exposureUs,
-                              first.analogueGain * first.digitalGain, model, zoom };
+                              first.analogueGain * first.digitalGain, model, zoom, shape.aspect,
+                              shape.mirror };
         QString error;
         const QString path = StillWriter::write(image, info, folder, &error);
+        return path.isEmpty() ? QStringLiteral("!") + error : path;
+    }).then(this, [this](const QString &result) { finishPhoto(result); });
+}
+
+void CameraSession::writeJpeg(QByteArray jpeg, PhotoShape shape)
+{
+    const QString folder = photoFolder_;
+    const QStringList helper = portraitHelper_;
+    const double strength = portraitStrength_;
+    QtConcurrent::run([jpeg = std::move(jpeg), folder, shape, helper, strength]() mutable {
+        QString error;
+        // An ID photo: nothing else is done to it
+        if (shape.idPhoto) {
+            const QByteArray id = IdPhoto::apply(jpeg, helper, shape.idBackground, shape.idSize, &error);
+            const QString path = id.isEmpty() ? QString() : StillWriter::save(id, folder, &error);
+            return path.isEmpty() ? QStringLiteral("!") + error : path;
+        }
+        // Portrait: the background blurred; the photo as it came if that
+        // fails (the reason in the log).
+        if (shape.portrait) {
+            QString portraitError;
+            const QByteArray blurred = Portrait::apply(jpeg, helper, strength, &portraitError);
+            if (!blurred.isEmpty())
+                jpeg = blurred;
+            else
+                qWarning().noquote() << "Portrait:" << portraitError;
+        }
+        // Tilt-shift: the miniature look; as it came if that fails
+        if (shape.tiltShift) {
+            QString tiltError;
+            const QByteArray tilted = TiltShift::apply(jpeg, shape.tiltCenter, shape.tiltHalfWidth, shape.turn, &tiltError);
+            if (!tilted.isEmpty())
+                jpeg = tilted;
+            else
+                qWarning().noquote() << "Tilt-shift:" << tiltError;
+        }
+        // A colour filter: decoded, filtered, encoded again, its metadata kept.
+        if (shape.filter.size() == 12) {
+            QImage image = QImage::fromData(jpeg, "JPEG");
+            if (!image.isNull()) {
+                filterImage(image, shape.filter);
+                QBuffer buffer;
+                buffer.open(QIODevice::WriteOnly);
+                QImageWriter writer(&buffer, "jpeg");
+                writer.setQuality(94);
+                if (writer.write(image))
+                    jpeg = StillWriter::withMetadataOf(buffer.data(), jpeg);
+            }
+        }
+        QByteArray shaped = StillWriter::reshape(jpeg, shape.aspect, shape.mirror);
+        // The watermark under it, as cut; as it came if that fails
+        if (shape.watermark) {
+            QString markError;
+            const QByteArray marked = Watermark::apply(shaped, StillWriter::deviceModel(), &markError);
+            if (!marked.isEmpty())
+                shaped = marked;
+            else
+                qWarning().noquote() << "Watermark:" << markError;
+        }
+        // A live photo: its clip after it (a motion photo), once it is made
+        QString extension = QStringLiteral("jpg");
+        if (shape.live && shape.live->wait(8000) && !shape.live->mp4.isEmpty()) {
+            shaped = MotionPhoto::make(shaped, shape.live->mp4, shape.live->atUs);
+            extension = QStringLiteral("MP.jpg");
+        }
+        const QString path = StillWriter::save(shaped, folder, &error, extension);
         return path.isEmpty() ? QStringLiteral("!") + error : path;
     }).then(this, [this](const QString &result) { finishPhoto(result); });
 }
@@ -413,6 +1103,9 @@ void CameraSession::mergeBurst(std::shared_ptr<std::vector<RawFrame>> frames, Ra
 void CameraSession::finishPhoto(const QString &result)
 {
     pending_ = std::max(0, pending_ - 1);
+    // Nothing in flight: no shape is waiting either.
+    if (!pending_)
+        captureShapes_.clear();
     Q_EMIT pendingChanged();
     if (result.startsWith(QLatin1Char('!'))) {
         Q_EMIT photoFailed(result.mid(1));
@@ -449,8 +1142,18 @@ void CameraWorker::open(int index)
             Q_EMIT failed(QStringLiteral("No camera found"));
             return;
         }
-        std::stable_sort(cameras_.begin(), cameras_.end(), [](const auto &a, const auto &b) {
-            return side(a) != side(b) ? side(a) < side(b) : pixels(a) > pixels(b);
+        // Equal megapixel counts do not identify the main lens. Use physical
+        // sensor area when every camera on that side supplies pixel pitch.
+        // Choose one metric per side so missing metadata cannot make the
+        // comparator inconsistent; otherwise retain pixel-count ordering.
+        std::array<bool, 3> haveSensorArea{ true, true, true };
+        for (const auto &camera : cameras_)
+            haveSensorArea[side(camera)] &= sensorArea(camera) > 0;
+        std::stable_sort(cameras_.begin(), cameras_.end(), [&haveSensorArea](const auto &a, const auto &b) {
+            if (side(a) != side(b))
+                return side(a) < side(b);
+            return haveSensorArea[side(a)] ? sensorArea(a) > sensorArea(b)
+                                          : pixels(a) > pixels(b);
         });
         static const char *const sides[] = { "back", "front", "external" };
         QVariantList list;
@@ -478,6 +1181,7 @@ void CameraWorker::open(int index)
     // libcamera states the mounting rotation counter-clockwise; the preview
     // and photos turn the frame clockwise by the rest of a full turn.
     rotation_ = (360 - props.get(properties::Rotation).value_or(0) % 360) % 360;
+    front_ = side(camera_) == 1;
     model_ = modelName(camera_);
     activeArea_ = {};
     if (const auto areas = props.get(properties::PixelArrayActiveAreas); areas && !areas->empty())
@@ -675,7 +1379,7 @@ void CameraWorker::startRecording(const QString &folder)
     QString error;
     if (!video_ || mode_ != Preview || recordingFrames_)
         error = QStringLiteral("The camera is busy");
-    else if (recorder_.start(folder, streamSize_, fourcc_, rotation_, &error))
+    else if (recorder_.start(folder, streamSize_, fourcc_, heldRotation(rotation_, front_), &error))
         recordingFrames_ = true;
     if (!recordingFrames_)
         Q_EMIT recordingStopped({}, error);
@@ -823,6 +1527,9 @@ void CameraWorker::captureBurst()
     auto frames = std::make_shared<std::vector<RawFrame>>();
     frames->reserve(count);
     burst_ = frames;
+    burstWaitsForFocus_ = canFocus_;
+    burstFocusDeadline_ = std::chrono::duration_cast<std::chrono::nanoseconds>(
+        (std::chrono::steady_clock::now() + kBurstFocusWait).time_since_epoch()).count();
     burstWanted_ = count;
     Q_EMIT burstStarted();
 }
@@ -833,6 +1540,16 @@ void CameraWorker::keepBurstFrame(Request *request, const FrameBuffer *raw)
     std::shared_ptr<std::vector<RawFrame>> frames = burst_;
     if (!frames || raw->planes().empty())
         return;
+    // Frames taken while the lens still moves would blur the merge: wait for
+    // autofocus to settle (October 15: a tele burst shot mid-scan was soft).
+    if (burstWaitsForFocus_) {
+        const auto state = request->metadata().get(controls::AfState);
+        const qint64 now = std::chrono::duration_cast<std::chrono::nanoseconds>(
+            std::chrono::steady_clock::now().time_since_epoch()).count();
+        if (state && *state == controls::AfStateScanning && now < burstFocusDeadline_)
+            return;
+        burstWaitsForFocus_ = false;
+    }
 
     const FrameBuffer::Plane &plane = raw->planes()[0];
     const size_t bytes = size_t(rawLayout_.stride) * rawLayout_.size.height();
@@ -864,6 +1581,7 @@ void CameraWorker::keepBurstFrame(Request *request, const FrameBuffer *raw)
     frame.gamma = metadata.get(controls::Gamma).value_or(2.2f);
     if (const auto black = metadata.get(controls::SensorBlackLevels))
         frame.blackLevel16 = (*black)[0];
+    frame.colourTemperature = metadata.get(controls::ColourTemperature).value_or(0);
     if (frames->empty())
         dumpBurstFrame(request, frame);
     frames->push_back(std::move(frame));
@@ -871,7 +1589,7 @@ void CameraWorker::keepBurstFrame(Request *request, const FrameBuffer *raw)
     if (--burstWanted_ == 0) {
         burst_.reset();
         if (burstDone)
-            burstDone(frames, rawLayout_, rotation_, model_);
+            burstDone(frames, rawLayout_, heldRotation(rotation_, front_), model_);
     }
 }
 
@@ -904,7 +1622,9 @@ void CameraWorker::dumpBurstFrame(Request *request, const RawFrame &frame)
             << "saturation " << frame.saturation << '\n'
             << "contrast " << frame.contrast << '\n'
             << "gamma " << frame.gamma << '\n'
-            << "black " << frame.blackLevel16 << '\n';
+            << "black " << frame.blackLevel16 << '\n'
+            << "kelvin " << frame.colourTemperature << '\n'
+            << "model " << model_ << '\n';
     }
     if (const FrameBuffer *buffer = request->findBuffer(stream_))
         copyFrame(buffer, streamSize_, stride_, fourcc_).save(folder + QStringLiteral("/isp.png"));
@@ -1004,6 +1724,6 @@ void CameraWorker::finishStill(const QImage &image, qint64 exposureUs, double ga
     if (image.isNull())
         Q_EMIT failed(QStringLiteral("The photo could not be read from the camera"));
     else
-        Q_EMIT stillCaptured(image, rotation_, exposureUs, gain, model_);
+        Q_EMIT stillCaptured(image, heldRotation(rotation_, front_), exposureUs, gain, model_);
     startPreview(previewSize_);
 }

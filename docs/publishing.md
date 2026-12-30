@@ -2,7 +2,7 @@
 
 The public repository is `Cube-Oakley/omarchy-mobile`, which began as
 `Cube-Oakley/omarchy-oneplus7pro` and was renamed when the Pixel 7 Pro work
-joined it. Both devices publish through the one clean line described here.
+joined it. All devices use the same public history.
 
 The published line starts from the September 18 review snapshot: a clean source
 tree with no parent commits from the private bring-up history. It is carried by
@@ -27,73 +27,29 @@ in each device directory. For the Pixel 7 Pro that also covers the factory image
 Keep upstream source attribution. The audio notes distinguish electrical tests
 from user-confirmed sound and list the remaining protection/persistence checks.
 
-The user approved merging the reviewed snapshot into local `main` and publishing
-to `Cube-Oakley/omarchy-oneplus7pro` on September 18. Local `main` retains private
-development ancestry; GitHub `main` starts from the clean review snapshot. These
-branches have the same published file content but intentionally different history.
-Future public updates must descend from the clean public branch. Never merge the
-private development ancestry into it or mirror the private repository.
+## Updating the public branch
 
-## Mechanics
+Prepare changes in a clean checkout of the current public branch. A private
+working tree may contain entire phone images, account configuration or
+device logs. Copy in only the source, documentation and tests needed for
+the change. The two trees can differ. Never merge private development
+history, mirror a repository or force-push a publication branch.
 
-Two branches, deliberately unrelated. `main` carries the private development
-ancestry and pushes to the private development remote (`origin`). `public` descends
-only from the clean snapshot and is what GitHub serves.
-
-The `github` remote is pinned to one branch so an ordinary or mirrored push cannot
-send private history:
-
-```bash
-git config remote.github.push '+refs/heads/public:refs/heads/main'
-```
-
-Public edits happen in the ignored `.work/public` worktree, never in the
-development checkout:
-
-```bash
-cd .work/public
-git checkout main -- <paths>       # or: git cherry-pick <sha>
-git commit
-git push github                    # GitHub main
-git push origin public:refs/heads/public   # private-side mirror of the public line
-```
-
-The two trees stay byte-identical except for the Pages files below, so check that
-diff after each public commit. When `main` moves or renames files, bring the whole
-tree across (remove the public branch's tracked files except the Pages files, then
-`git checkout main -- .`) rather than listing paths.
-
-GitHub branch Pages can publish only `/` or `/docs`, so the site is served from the
-public repository root: a root `index.html` redirects to `plans/`, and a root
-`.nojekyll` keeps the hand-written HTML, CSS and JavaScript verbatim. Nothing on
-the public branch may name or embed the private host — no LAN addresses, no
-internal hostnames, no forge/gitea references.
-
-GitHub redirects a renamed repository's web and git URLs but not its Pages site.
-The `Cube-Oakley/Cube-Oakley.github.io` user site therefore serves the old
-`/omarchy-oneplus7pro/` paths and redirects them here, mapping files that moved
-into `devices/oneplus7pro/`. It is temporary: delete it once the old links no
-longer matter. Never create a repository named `omarchy-oneplus7pro` while old
-clone URLs may still be in use; that stops GitHub's rename redirect.
-
-## Checks before each public sync
-
-Scan the lines the sync adds (`git diff public main`, excluding the Pages files):
-
-- IPv4 addresses: only public resolvers such as 1.1.1.1 and 8.8.8.8 may appear.
-- MAC-style addresses: only obvious test fixtures.
-- Digit runs of 14–20 (IMEI, IMSI, ICCID) and phone-number patterns: none.
-- The private host, forge names, home paths and email addresses: none.
-- The handset's own values, compared on the phone without printing them: the
-  fastboot serial (`out/device.serial`), SoC serial, Wi-Fi connection names and
-  SSID, network and Bluetooth controller addresses, paired device addresses.
-  A paired device's product name, such as a headphone model, is acceptable.
-- Binary files: none unless reviewed; camera frames and recordings stay in `out/`.
-- Pixel 7 Pro: its serial (`devices/pixel7pro/out/device.serial`) appears nowhere;
-  recorded kernel configs and Mesa build records name the workspace
-  `@PIXEL_ROOT@`, never a home path; the USB link's 10.77.7.1/10.77.7.2 and its
-  locally administered 02:70:07:… gadget addresses are the only addresses.
-- Credentials, keys, tokens and PIN/PUK values: none.
+1. Check the public branch's base commit against GitHub. Use a separate
+   directory for builds, extracted files, diagnostics and test output.
+2. Inspect the staged file list and diff. Review binary provenance, patch
+   headers, commit metadata, example data and documentation by hand. Run
+   the secret scanner on both the staged changes and the outgoing commits.
+3. Build and test a clean export of the proposed tree. Verify that all
+   referenced shared code, license notices and local links are included.
+   Update the relevant entries in `plans/assets/data/` when support changes.
+4. Check the commit author and committer, the remote URL and the exact
+   list of outgoing commits. Push only the reviewed branch to GitHub
+   `main` as a fast-forward. For a local branch named `public` and a
+   remote named `github`, the explicit command is
+   `git push --no-follow-tags github refs/heads/public:refs/heads/main`.
+5. Compare the remote commit and tree IDs with the reviewed commit. Check
+   the public README and the device page after GitHub Pages rebuilds.
 
 ## Publication log
 
@@ -278,3 +234,20 @@ Scan the lines the sync adds (`git diff public main`, excluding the Pages files)
   Bluetooth addresses and Wi-Fi network names, checked without printing them,
   appear nowhere. One home path in the handoff notes was removed. No firmware,
   boot images, stock captures, photos or logs are included; they stay in `out/`.
+
+## OnePlus 13 developer source
+
+Publish the reviewed source tree on the public history only. The
+OnePlus 13 camera implementation spans the device directory and the
+shared Qt camera module. Its libcamera and Android build inputs also
+use source from earlier ports. Keep the originals of private notes,
+the development history, and all generated files under `out/` local.
+
+Check the candidate tree and commit identity, including the QML fixtures,
+camera job metadata, radio test data, accounts and network examples.
+Generate the seven Qt shader bundles from their corresponding sources
+and compare their bytes. Never include stock partitions, vendor libraries,
+proprietary register tables, SDK archives, modem data, device-specific
+calibration, credentials, keys, captures, recordings or raw test logs.
+Check [camera build inputs](../devices/oneplus13/docs/camera.md#inputs-that-stay-local)
+for material that must stay on the developer's machine.

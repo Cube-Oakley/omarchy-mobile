@@ -16,10 +16,18 @@ Singleton {
         watchChanges: true
         onFileChanged: reload()
         onLoaded: {
-            try { palette.apply(JSON.parse(text())); }
+            try { palette.apply(JSON.parse(text())); palette.cached = true; }
             catch (e) {}
         }
     }
+    property bool cached: false
+    // Only the shell itself syncs, at its start and then to catch changes
+    // made outside it (a theme set in a terminal); Settings, the apps and the
+    // keyboard follow palette.json, syncing only without one. Each sync costs
+    // about 0.2 CPU-s of Python: every instance's every 30 s was 3 % of a
+    // core, and every app's start ran one (October 21).
+    readonly property bool syncs: /\/quickshell\/omarchy-mobile\/?$/.test(String(Quickshell.shellDir))
+    Component.onCompleted: if (syncs || !cached) update.running = true
     // A new state object re-evaluates every themed binding in the shell, which
     // dropped animation frames every few seconds; only real changes apply.
     property string appliedJson: ""
@@ -48,6 +56,13 @@ Singleton {
     readonly property int cornerRadius: state.radius === undefined ? 0 : state.radius
     readonly property bool square: state.corners ? state.corners === "square" : cornerRadius === 0
     function radius(size) { return square ? 0 : size; }
+    // The home screen's look (Settings → Appearance): framed glass tiles and
+    // a prompt bar after omalauncher, icons optionally in the accent.
+    readonly property bool framed: state.homeStyle === "framed"
+    readonly property bool monoIcons: state.homeIcons === "mono"
+    // A framed tile's glass and outline.
+    readonly property color glass: Qt.rgba(background.r, background.g, background.b, 0.88)
+    readonly property color outline: Qt.rgba(foreground.r, foreground.g, foreground.b, 0.28)
     property string error: ""
     property string wallpaperError: ""
     property var pendingCommand: []
@@ -75,7 +90,6 @@ Singleton {
     Process {
         id: update
         command: [Quickshell.env("HOME") + "/.local/bin/omarchy-mobile-theme", "sync"]
-        running: true
         stdout: StdioCollector {}
         stderr: StdioCollector {}
         onExited: (code, status) => {
@@ -90,10 +104,9 @@ Singleton {
         }
     }
     // Only catches changes made outside the shell, such as `omarchy theme set`
-    // in a terminal. Each sync costs about 0.2 CPU-s of Python in every shell
-    // instance, so it no longer runs every 3 s.
+    // in a terminal.
     Timer {
-        interval: 30000; running: true; repeat: true
+        interval: 120000; running: palette.syncs; repeat: true
         onTriggered: if (!update.running) { update.command = [Quickshell.env("HOME") + "/.local/bin/omarchy-mobile-theme", "sync"]; update.running = true; }
     }
 }

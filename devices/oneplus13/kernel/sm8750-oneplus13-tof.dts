@@ -1,0 +1,28 @@
+// SPDX-License-Identifier: BSD-3-Clause
+#include "sm8750-oneplus13-cover.dts"
+
+/ {
+	tof-power {
+		compatible = "omarchy,cph2655-tof-power";
+		vio-supply = <&vreg_l5m_1p8>;
+		vana-supply = <&vreg_l16b_3p0>;
+		enable-gpios = <&pm8550ve_gpios 3 GPIO_ACTIVE_HIGH>;
+		pinctrl-names = "default";
+		pinctrl-0 = <&tof_enable_default>;
+	};
+};
+
+&i2c_hub_2 {
+	status = "okay";
+	clock-frequency = <400000>;
+};
+
+&pm8550ve_gpios {
+	tof_enable_default: tof-enable-default-state {
+		pins = "gpio3";
+		function = "normal";
+		power-source = <1>;
+		output-low;
+		bias-disable;
+	};
+};

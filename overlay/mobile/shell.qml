@@ -9,6 +9,7 @@ import Quickshell.Io
 import Quickshell.Wayland
 import Quickshell.Hyprland
 import Quickshell.Services.Notifications
+import "owl" as Owl
 
 ShellRoot {
     id: root
@@ -36,10 +37,193 @@ ShellRoot {
     // (Waydroid's waydroid.PACKAGE entries) only once chosen in Settings >
     // Apps, which marks the entry; Waydroid's own full-Android window is left
     // out, since each Android app opens as its own window.
+    // Desktop tools installed with libraries the phone needs (avahi,
+    // v4l-utils): of no use in a phone's drawer.
+    readonly property var hiddenApps: ["avahi-discover", "bssh", "bvnc", "qv4l2", "qvidcap"]
     property var apps: DesktopEntries.applications.values.filter(app => app.command.length > 0
             && (app.id.startsWith("waydroid.") ? app.categories.indexOf("X-Omarchy-Mobile-Shown") >= 0
-                                               : !app.noDisplay && app.id !== "Waydroid"))
+                                               : !app.noDisplay && app.id !== "Waydroid"
+                                                 && hiddenApps.indexOf(app.id) < 0))
         .sort((a, b) => (a.name || "").toLowerCase().localeCompare((b.name || "").toLowerCase()))
+    // The drawer's search (omalauncher's bar filters apps the same way): by
+    // name or id, words in any order.
+    property string appQuery: ""
+    property bool appSearching: false
+    // A panel picked for the swipe up (owl 11): omalauncher's style.toml
+    // names one with gestures.swipe-up ("drawer.owl", its own drawer is one),
+    // and the drawer is then that file, the search its prompt bar (query,
+    // enter, onSubmit). Without one, or one that doesn't compile, the
+    // drawer is the shell's own.
+    readonly property string owlWidgets: (Quickshell.env("XDG_CONFIG_HOME") || Quickshell.env("HOME") + "/.config") + "/omalauncher/widgets"
+    readonly property string owlShipped: (Quickshell.env("XDG_DATA_HOME") || Quickshell.env("HOME") + "/.local/share") + "/omarchy-mobile/owl-widgets"
+    property string drawerPanelName: ""
+    FileView {
+        path: (Quickshell.env("XDG_CONFIG_HOME") || Quickshell.env("HOME") + "/.config") + "/omalauncher/style.toml"
+        watchChanges: true
+        printErrors: false
+        onFileChanged: reload()
+        onLoaded: {
+            // gestures.swipe-up = "x.owl", or swipe-up = "x.owl" under [gestures].
+            let section = "", name = "";
+            for (const raw of text().split("\n")) {
+                const line = raw.replace(/#.*$/, "").trim();
+                const header = /^\[([^\]]+)\]$/.exec(line);
+                if (header) { section = header[1].trim(); continue; }
+                const pair = /^([A-Za-z0-9_.-]+)\s*=\s*"([^"]*)"$/.exec(line);
+                if (!pair) continue;
+                const key = section ? section + "." + pair[1] : pair[1];
+                if (key === "gestures.swipe-up") name = pair[2];
+            }
+            root.drawerPanelName = /^[A-Za-z0-9_.-]+\.owl$/.test(name) ? name : "";
+        }
+        onLoadFailed: root.drawerPanelName = ""
+    }
+    property string drawerPanelPath: ""
+    Binding { target: home; property: "drawerPanel"; value: root.drawerPanelName }
+    onDrawerPanelNameChanged: findDrawerPanel()
+    function findDrawerPanel() {
+        if (!drawerPanelName) { drawerPanelPath = ""; return; }
+        drawerPanelProbe.command = ["sh", "-c", 'for f in "$1/$3" "$2/$3"; do [ -f "$f" ] && { echo "$f"; exit 0; }; done',
+                                    "owl-panel", owlWidgets, owlShipped, drawerPanelName];
+        drawerPanelProbe.running = true;
+    }
+    Process {
+        id: drawerPanelProbe
+        stdout: StdioCollector { onStreamFinished: root.drawerPanelPath = this.text.trim() }
+    }
+    readonly property var homeScreen: home
+    // The panel's runtime and view, made only while one is picked.
+    readonly property var panelRuntime: panelLoader.item ? panelLoader.item.runtime : null
+    readonly property bool drawerPanelActive: drawerPanelPath !== "" && !!panelRuntime && !!panelRuntime.program
+        && panelRuntime.program.kind === "panel" && panelRuntime.error === ""
+    readonly property var shownApps: {
+        const words = appQuery.toLowerCase().split(/\s+/).filter(word => word.length > 0);
+        if (words.length === 0) return apps;
+        return apps.filter(app => {
+            const text = ((app.name || "") + " " + (app.id || "") + " " + (app.genericName || "")).toLowerCase();
+            return words.every(word => text.indexOf(word) >= 0);
+        });
+    }
+    // The framed style splits the drawer as omalauncher does: Linux apps,
+    // then Android ones.
+    readonly property var shownLinuxApps: shownApps.filter(app => !app.id.startsWith("waydroid."))
+    readonly property var shownAndroidApps: shownApps.filter(app => app.id.startsWith("waydroid."))
+    // The field in use: the framed style keeps it fixed in the drawer's
+    // header, the classic one at the top of the list.
+    readonly property Item searchField: MobileTheme.framed ? headerSearch : appSearch
+    readonly property var wispApp: apps.find(app => app.id === "wisp") || null
+    // Who the bar's sentences go to, chosen on the home screen (Layout →
+    // Ask), as omalauncher lets its agent be changed (owner, October 19):
+    // Wisp on the phone, or a web agent in its own web app, the question in
+    // the address (grok.com/?q=...), as their search-engine links take it.
+    readonly property var agentChoices: [
+        { id: "wisp", name: "Wisp" },
+        { id: "grok", name: "Grok", url: "https://grok.com/?q=%s" },
+        { id: "chatgpt", name: "ChatGPT", url: "https://chatgpt.com/?q=%s" },
+        { id: "claude", name: "Claude", url: "https://claude.ai/new?q=%s" },
+        { id: "perplexity", name: "Perplexity", url: "https://www.perplexity.ai/search?q=%s" }
+    ]
+    readonly property bool browserInstalled: apps.some(app => app.id === "omarchy-mobile-browser")
+    readonly property var agents: agentChoices.filter(agent => agent.url ? browserInstalled : wispApp !== null)
+    readonly property var agent: agents.find(agent => agent.id === home.layout.agent) || agents[0] || null
+    function askAgent(text) {
+        if (!agent) return;
+        if (agent.url) askWeb(agent, text); else askWisp(text);
+    }
+    // A web agent's question: its web app opens at the address (a running
+    // one takes it in a new tab and comes forward itself).
+    function askWeb(agent, text) {
+        text = text.trim();
+        if (!text) return;
+        const url = agent.url.replace("%s", encodeURIComponent(text));
+        const host = url.split("/")[2].replace(/^www\./, "");
+        const id = "omarchy-mobile-webapp-" + host.replace(/[^a-z0-9]+/g, "-");
+        const command = [Quickshell.env("HOME") + "/.local/bin/omarchy-mobile-browser", "--app", url];
+        if (focusApp(id)) {
+            closeDrawer();
+            Quickshell.execDetached(command);
+            return;
+        }
+        const entry = apps.find(app => app.id === id);
+        launch({ id: id, name: agent.name, command: command }, searchField, entry && entry.icon ? Quickshell.iconPath(entry.icon, true) : "");
+    }
+    function endAppSearch() {
+        if (appSearching && !keyboardAwayForClose) keyboard("hide");
+        keyboardAwayForClose = false;
+        appSearching = false;
+        appSearch.text = "";
+        headerSearch.text = "";
+        appQuery = "";
+    }
+    // As omalauncher's drawer: once open it is ready to type (the search
+    // field focused, the keyboard up), and leaving it, however it closes,
+    // puts the keyboard away (owner, October 19).
+    readonly property bool drawerSettledOpen: page === "apps" && (motion.settledOpen || motion.opening)
+    // The keyboard's room in the drawer, kept from the moment it opens and
+    // while it closes, so the apps never show where the keyboard comes and
+    // then get covered (they flashed under it, October 20). Its height as
+    // last seen there; a Back that put the keyboard away gives the room up.
+    property real drawerKeyboardHeight: 348
+    property bool drawerKeyboardDismissed: false
+    onKeyboardLayerChanged: if (keyboardLayer && page === "apps" && !drawerKeyboardDismissed) drawerKeyboardHeight = keyboardLayer.h
+    readonly property real drawerKeyboardRoom: keyboardLayer ? keyboardLayer.h
+        : page === "apps" && !drawerKeyboardDismissed ? drawerKeyboardHeight : 0
+    // The keyboard leaves as soon as a close begins (a pull down, the motion
+    // back), not once the drawer is gone: it hung over home and then
+    // vanished (owner, October 19). A pull let go of brings it back.
+    property bool keyboardAwayForClose: false
+    onDrawerSettledOpenChanged: {
+        if (drawerSettledOpen) {
+            if (!appSearching) startSearch();
+            else if (keyboardAwayForClose) {
+                keyboardAwayForClose = false;
+                keyboard("show-text");
+            }
+        } else if (page === "apps" && appSearching && !keyboardAwayForClose) {
+            keyboardAwayForClose = true;
+            keyboard("hide");
+        }
+    }
+    onPageChanged: {
+        if (page !== "apps" && appSearching) endAppSearch();
+        if (page === "apps") drawerKeyboardDismissed = false;
+    }
+    // The drawer, typing: from the home screen's bar.
+    function startSearch() {
+        // Not while the drawer is already on its way open (it asks for the
+        // search itself then): restarting that motion was a binding loop.
+        if (page !== "apps" || (motion.progress === 0 && !motion.opening)) showPage("apps");
+        appSearching = true;
+        drawerKeyboardDismissed = false;
+        searchField.forceActiveFocus(Qt.MouseFocusReason);
+        // The plain keyboard: over a terminal (kitty behind the drawer) the
+        // keyboard's own guess would add the terminal keys.
+        keyboard("show-text");
+    }
+    // Enter: the first app that matches; with none (a sentence, say), the
+    // words go to the agent.
+    function searchAccepted() {
+        // A panel's onSubmit, with what's typed; without one Enter does what the bar does.
+        const handlers = drawerPanelActive && panelRuntime.tree ? panelRuntime.tree.handlers || {} : {};
+        if (handlers.onSubmit) { panelRuntime.dispatch(handlers.onSubmit, [appQuery]); return; }
+        const first = shownApps[0];
+        if (first) launch(first, searchField, "");
+        else if (agent && appQuery.trim()) askAgent(appQuery);
+    }
+    // A question for Wisp, the phone's assistant: left where Wisp picks it
+    // up (it starts a new chat with it, open or not), then Wisp comes up.
+    function askWisp(text) {
+        text = text.trim();
+        if (!text || !wispApp) return;
+        wispHandoff.command = ["sh", "-c", 'mkdir -p "$(dirname "$1")" && printf "%s\\n" "$2" > "$1"', "sh",
+                               (Quickshell.env("XDG_CACHE_HOME") || Quickshell.env("HOME") + "/.cache")
+                               + "/omarchy-mobile/wisp-ask.txt", text];
+        wispHandoff.running = true;
+    }
+    Process {
+        id: wispHandoff
+        onExited: (code, status) => { if (root.wispApp) root.launch(root.wispApp, root.searchField, ""); }
+    }
     readonly property int workspace: Hyprland.focusedWorkspace ? Hyprland.focusedWorkspace.id : 1
     // A window that opens before Quickshell has loaded the workspace list
     // (an app started with the session) keeps a null workspace for good, and
@@ -171,6 +355,8 @@ ShellRoot {
         };
     }
     function closeDrawer() {
+        shellActedAt = Date.now();
+        endAppSearch();
         root.page = "";
         motion.dismiss();
         // Present one transparent frame. Otherwise the next open can show
@@ -205,8 +391,12 @@ ShellRoot {
     readonly property bool androidInFront: Hyprland.toplevels.values.some(w => w.workspace && w.workspace.id === 1
                                                                           && isAndroidWindow(w))
     property bool androidKeyboardShown: false
+    // Made first (with the volume keys' files below), as a watch needs the
+    // file: Waydroid usually starts long after the shell, and a watch set on
+    // a file not there yet never saw it appear (October 19: no keyboard in
+    // WhatsApp's or Signal's sign-up).
     FileView {
-        path: Quickshell.env("XDG_RUNTIME_DIR") + "/omarchy-mobile/android-keyboard"
+        id: androidKeyboardFile
         watchChanges: true
         printErrors: false
         onFileChanged: reload()
@@ -246,20 +436,13 @@ ShellRoot {
         overview.holdLive();
     }
     onAndroidAwakeChanged: {
-        if (androidAwake) { androidSleep.stop(); androidPower("awake"); sleepScreenCleanup.restart(); }
+        if (androidAwake) { androidSleep.stop(); androidPower("awake"); }
         else androidSleep.restart();
     }
-    // The blank screen Android showed before it slept (keyboard-bridge's
-    // SleepActivity, out of sight) closes itself once an app covers it, but
-    // Waydroid keeps its window: close that once Android is awake again.
-    Timer {
-        id: sleepScreenCleanup; interval: 3000
-        onTriggered: {
-            if (!root.androidAwake) return;
-            Hyprland.toplevels.values.filter(w => root.windowClass(w) === "waydroid.org.omarchy.mobile.keyboard")
-                .forEach(w => root.windowAction(w, "hl.dsp.window.close", ""));
-        }
-    }
+    // The blank screen Android shows before it sleeps (keyboard-bridge's
+    // SleepActivity) keeps its window out of sight on special:android-input:
+    // closing it after each wake made the next sleep map a new one, and
+    // Hyprland's refocus then flashed the app just left over home.
     // Going to sleep waits a moment: a switch between two Android apps
     // leaves workspace 1 empty for a few frames.
     Timer {
@@ -277,6 +460,14 @@ ShellRoot {
                                  "android-power", fifo, state]);
         console.log("MOBILE_ANDROID " + state);
     }
+    // notification("open" | "dismiss", key) from an OWL widget or face on
+    // home: one of the notification server's, by its id.
+    function owlNotification(command, key) {
+        const notification = shade.notificationValues.slice().find(item => String(item.id) === key);
+        if (!notification) return;
+        if (command === "dismiss") notification.dismiss();
+        else if (command === "open" && !openNotification(notification)) shade.open();
+    }
     // A tapped notification opens its app, as on Android: its "default"
     // action when it has one (an Android app's own: Waydroid's bridge fires
     // the notification's intent, which opens the conversation), else the app
@@ -290,6 +481,7 @@ ShellRoot {
         if (!open && !app) return false;
         closeDrawer();
         shade.close();
+        raiseWantedAt = Date.now();
         if (entry.startsWith("waydroid.")) {
             androidLaunching.restart();
             launchedId = entry;
@@ -316,8 +508,22 @@ ShellRoot {
         console.log("MOBILE_ANDROID_REPLY " + entry);
     }
     function requestBack() {
+        // As on Android, Back with the keyboard up puts the keyboard away
+        // first, for an app, the drawer's search or a field on home (a
+        // terminal tile keeps its keys: a tap on it brings the keyboard back).
+        if (keyboardLayer !== null) {
+            if (androidWantsKeyboard) hideAndroidKeyboard();
+            else keyboard("hide");
+            if (page === "apps") drawerKeyboardDismissed = true;
+            console.log("MOBILE_BACK keyboard");
+            return;
+        }
         if (page !== "" || shade.opened) return;
-        if (!foregroundApp()) return;
+        // At home Back closes an OWL widget's screen, if one is open.
+        if (!foregroundApp()) {
+            if (home.back()) console.log("MOBILE_BACK home");
+            return;
+        }
         // Android apps (Waydroid's waydroid.PACKAGE windows) get the evdev
         // Back key (158), which Android's Generic.kl maps to BACK. It is held
         // briefly: Android ignored a press and release sent together, and
@@ -351,15 +557,21 @@ ShellRoot {
     // The gesture that opens the switcher also sets page to spaces, so the
     // release check cannot use the page alone.
     property bool gestureClosesSwitcher: false
+    // Over a widget's full screen the swipe closes it, as from an app it goes
+    // home: the drawer stays shut (owner, October 22).
+    property bool gestureClosesScreen: false
     function edgeStarted() {
         gestureClosesSwitcher = page === "spaces";
         if (gestureClosesSwitcher) return;
+        gestureClosesScreen = atHome && page === "" && home.openScreens.length > 0;
+        if (gestureClosesScreen) return;
         parkedGesture = false;
         parkedAddresses = [];
         gestureFromApp = !atHome;
         if (atHome) return;
         if (androidWantsKeyboard) hideAndroidKeyboard();
         overview.touchWindows(windowsOn(1));
+        overview.capturing = false;
         beginDrawer("spaces");
         if (overview.frontReady) schedulePark();
     }
@@ -376,7 +588,8 @@ ShellRoot {
         Quickshell.execDetached(command);
     }
     function edgeHeld() {
-        if (gestureClosesSwitcher) return;
+        if (gestureClosesSwitcher || gestureClosesScreen) return;
+        overview.capturing = true;
         overview.browse = 0;
         const opening = page !== "spaces";
         if (opening) beginDrawer("spaces");
@@ -403,6 +616,11 @@ ShellRoot {
             if (!held && distance >= 48) closeDrawer();
             return;
         }
+        if (gestureClosesScreen) {
+            gestureClosesScreen = false;
+            if (!held && distance >= 48) home.back();
+            return;
+        }
         if (held) { edgeHeld(); return; }
         if (!gestureFromApp) {
             if (distance < 64) return;
@@ -411,10 +629,20 @@ ShellRoot {
             return;
         }
         if (distance < 48 && motion.progress < 0.2) { parkHold.stop(); restoreForeground(); closeDrawer(); return; }
+        // The app in front: parked already by this swipe, or still on 1.
+        const front = (parkedGesture ? Hyprland.toplevels.values.filter(w => parkedAddresses.indexOf(windowAddress(w)) >= 0)
+                                     : windowsOn(1)).filter(w => !isFloating(w));
         parkForeground();
-        overview.minimizeHome();
+        const closing = closeIntoIcon(front);
+        // The switcher closes once the app has landed in its icon (onShrunk):
+        // its teardown on the GUI thread stalled the close's first frames
+        // (October 21, 148 ms). Meanwhile home shows and the switcher is
+        // clear (closingIntoIcon), its cards gone (home progress 2).
+        if (closing) overview.home = 2;
+        else overview.minimizeHome(animations === "off" ? 0 : Math.round(260 * (animations === "fast" ? 0.6 : 1) * motionSlow));
     }
     function goHome() {
+        shellActedAt = Date.now();
         const home = windowsOn(1);
         if (home.length === 0) { dispatch("hl.dsp.focus({workspace = 1})"); return; }
         const used = {};
@@ -428,6 +656,7 @@ ShellRoot {
         }).filter(Boolean);
         commands.push("dispatch hl.dsp.focus({workspace = 1})");
         overview.touchWindows(home);
+        noteSnapshots(home);
         parkedAddresses = home.map(windowAddress).filter(Boolean);
         parkedSlot = slot;
         console.log("MOBILE_HOME slot=" + slot);
@@ -439,22 +668,49 @@ ShellRoot {
     // that workspace, where the shell does not treat it as the open app: the
     // next app opened lands there too, and a swipe opens the drawer over it.
     // It comes forward to workspace 1 instead, as from the switcher; focus left
-    // on an empty parked workspace goes back to 1.
+    // on an empty parked workspace goes back to 1. While a switch, a home move
+    // or a gesture moves windows itself it waits (up to 3 s), then looks
+    // again: it gave up at once before, and a home swipe's parking counted as
+    // under way until the next swipe, so an app that took the focus at home
+    // after one stayed in sight with the shell at home, the drawer opening
+    // over it (October 21: WhatsApp, raised by Android woken to start Signal).
+    // Not every such focus is an app's: when the shell's drawer closes as it
+    // launches an app, or Android wakes to start one, Hyprland hands the focus
+    // back to the app used last, parked. Brought forward, that opened X for
+    // the test dashboard (October 21). So during a launch, and just after the shell's own
+    // moves, the focus goes back to 1 instead (where the launched app opens),
+    // unless the window is the launched app's or a raise was asked for (a
+    // tapped notification, Settings opened again: raiseWantedAt).
+    property double shellActedAt: 0
+    property double raiseWantedAt: 0
     Connections {
         target: Hyprland
-        function onFocusedWorkspaceChanged() { pullForward.restart(); }
+        function onFocusedWorkspaceChanged() { pullForward.waits = 0; pullForward.restart(); }
     }
     Timer {
         id: pullForward
         interval: 150
+        property int waits: 0
         onTriggered: root.bringForward()
     }
     function bringForward() {
         const workspace = Hyprland.focusedWorkspace;
-        if (!workspace || workspace.id === 1 || focusRequest.running || homeRequest.running || root.parkedGesture
-                || root.openingCard)
+        if (!workspace || workspace.id === 1)
             return;
+        if (focusRequest.running || homeRequest.running || root.openingCard
+                || (root.parkedGesture && root.page !== "")) {
+            if (pullForward.waits++ < 20) pullForward.restart();
+            return;
+        }
         const incoming = windowsOn(workspace.id);
+        const now = Date.now();
+        const launching = now - launchedAt < 6000;
+        const wanted = now - raiseWantedAt < 5000 || (launching && incoming.some(w => windowClass(w) === launchedId));
+        if (!wanted && (launching || now - shellActedAt < 1500)) {
+            console.log("MOBILE_FORWARD back " + workspace.id);
+            dispatch("hl.dsp.focus({workspace = 1})");
+            return;
+        }
         const lines = ["dispatch hl.dsp.focus({workspace=1})"];
         windowsOn(1).forEach(w => {
             const address = windowAddress(w);
@@ -651,6 +907,32 @@ ShellRoot {
             }
             separateCheck.waits = 0;
             const age = w => Date.now() - (openedAt[windowAddress(w)] || 0);
+            const lines = [];
+            let slot = 1;
+            const nextSlot = () => {
+                while (++slot <= workspaceLimit) if (!used[slot]) { used[slot] = true; return slot; }
+                return 0;
+            };
+            const place = (windows, target) => windows.forEach(w => {
+                const address = windowAddress(w);
+                if (address && target)
+                    lines.push('dispatch hl.dsp.window.move({window = "address:' + address + '", workspace = ' + target + ', follow = false})');
+            });
+            // The app just launched, opened beside a parked one (the focus
+            // had gone to its workspace): it comes to the front, on 1.
+            const arrived = id !== 1 && launchedId && Date.now() - launchedAt < 20000
+                ? group.filter(w => windowClass(w) === launchedId) : [];
+            if (arrived.length) {
+                windowsOn(1).forEach(w => place([w], nextSlot()));
+                place(arrived, 1);
+                lines.push("dispatch hl.dsp.focus({workspace = 1})");
+                const first = windowAddress(arrived[0]);
+                if (first) lines.push('dispatch hl.dsp.focus({window="address:' + first + '"})');
+                overview.touchWindows(group);
+                console.log("MOBILE_SEPARATE front " + id + " " + launchedId);
+                Quickshell.execDetached(["hyprctl", "--batch", lines.join("; ")]);
+                return;
+            }
             // The phone's own apps all have the class org.quickshell: the
             // one launched is the one that opened since. Matched by class
             // only, a Calculator opened over an Android app was moved away,
@@ -674,17 +956,6 @@ ShellRoot {
             }
             const moving = group.filter(w => staying.indexOf(w) < 0);
             // Each to a free workspace of its own.
-            const lines = [];
-            let slot = 1;
-            const nextSlot = () => {
-                while (++slot <= workspaceLimit) if (!used[slot]) { used[slot] = true; return slot; }
-                return 0;
-            };
-            const place = (windows, target) => windows.forEach(w => {
-                const address = windowAddress(w);
-                if (address && target)
-                    lines.push('dispatch hl.dsp.window.move({window = "address:' + address + '", workspace = ' + target + ', follow = false})');
-            });
             moving.forEach(w => place([w], nextSlot()));
             if (!lines.length) return;
             if (id === 1) {
@@ -716,16 +987,261 @@ ShellRoot {
         focusWindow(open);
         return true;
     }
+    // Recently opened apps, newest first, for the framed home's strip (after
+    // omalauncher's), kept across restarts.
+    property var recentIds: []
+    function noteRecent(id) {
+        recentIds = [id].concat(recentIds.filter(other => other !== id)).slice(0, 8);
+        recentStore.setText(JSON.stringify(recentIds) + "\n");
+    }
+    FileView {
+        id: recentStore
+        path: (Quickshell.env("XDG_STATE_HOME") || Quickshell.env("HOME") + "/.local/state") + "/omarchy-mobile/recent.json"
+        printErrors: false
+        atomicWrites: true
+        onLoaded: {
+            try {
+                const ids = JSON.parse(text());
+                if (Array.isArray(ids)) root.recentIds = ids.filter(id => typeof id === "string").slice(0, 8);
+            } catch (e) {}
+        }
+    }
+    // An Omarchy Mobile app (omarchy-mobile-app launch ID) already open:
+    // its window, by the title it names itself with (every app's window is
+    // org.quickshell). Launching it again restarted it, and the new window
+    // could refuse to start while the old one was closing: a tap on a
+    // running app made it go away (October 20).
+    function focusOwnApp(app) {
+        const command = app.command || [];
+        if (command.length !== 3 || String(command[0]).split("/").pop() !== "omarchy-mobile-app" || command[1] !== "launch")
+            return false;
+        const open = Hyprland.toplevels.values.find(w => w.lastIpcObject && w.lastIpcObject.class === "org.quickshell"
+                                                         && w.lastIpcObject.title === app.name);
+        if (!open) return false;
+        closeDrawer();
+        shade.close();
+        focusWindow(open);
+        return true;
+    }
+    // App animations (prefs animations, Settings → Display): "normal", as
+    // Android opens and closes apps; "fast"; "off", at once. motionMs gives a
+    // normal duration at the chosen pace (motionSlow: tests watch them slowed,
+    // mobile motionSlow N).
+    readonly property string animations: ["fast", "off"].indexOf(prefsData.animations) >= 0 ? prefsData.animations : "normal"
+    property real motionSlow: 1
+    function motionMs(normal) {
+        return animations === "off" ? 0 : Math.round(normal * (animations === "fast" ? 0.55 : 1) * motionSlow);
+    }
+    // The window of an app that is open: the browser's and web apps' and
+    // Android's by their app ID, the phone's own (all org.quickshell) by title.
+    function runningWindow(app) {
+        if (/^(omarchy-mobile-(browser|webapp-[a-z0-9-]+)|waydroid\.[A-Za-z0-9_.]+)$/.test(app.id))
+            return Hyprland.toplevels.values.find(w => (w.lastIpcObject && w.lastIpcObject.class === app.id)
+                                                       || (w.wayland && w.wayland.appId === app.id)) || null;
+        const command = app.command || [];
+        if (command.length === 3 && String(command[0]).split("/").pop() === "omarchy-mobile-app" && command[1] === "launch")
+            return Hyprland.toplevels.values.find(w => w.lastIpcObject && w.lastIpcObject.class === "org.quickshell"
+                                                       && w.lastIpcObject.title === app.name) || null;
+        return null;
+    }
+    // The app a window is, by the same rules.
+    function appForWindow(window) {
+        if (!window) return null;
+        const id = windowClass(window);
+        const title = window.lastIpcObject ? window.lastIpcObject.title : window.title;
+        return apps.find(app => app.id === id) || (id === "org.quickshell" ? apps.find(app => app.name === title) : null) || null;
+    }
+    // A rect of another item, in the morph's place (the home screen's icons
+    // are on another surface covering the same area).
+    function morphRect(item) {
+        const point = item.Window.window === appMorph.Window.window ? item.mapToItem(appMorph, 0, 0)
+                                                                    : appMorph.mapFromItem(null, item.mapToItem(null, 0, 0));
+        return Qt.rect(point.x, point.y, item.width, item.height);
+    }
+    // The last picture of each parked app, for opening it again from its
+    // icon: its window's part of the switcher's screen copy (overview.warm),
+    // copied on the GPU once the app is parked and the copy is still its,
+    // into one of six textures (snapshotPool) kept for the most recent
+    // windows still open. (Read back as images with grabToImage, each was
+    // 2160x4752 and about 250 MB of buffers made and freed, freed in the
+    // middle of the next animation, October 21.)
+    property var snapshots: ({})
+    property var snapshotPending: []
+    property int snapshotGeneration: -1
+    function noteSnapshots(windows) {
+        if (animations === "off" || !overview.warmReady) return;
+        const list = [];
+        windows.forEach(w => {
+            const key = String(w.address), rect = overview.warmRects[key];
+            if (rect) list.push({key: key, rect: rect});
+        });
+        if (!list.length) return;
+        snapshotPending = list;
+        snapshotGeneration = overview.warmCount;
+        snapshotTake.restart();
+    }
+    Timer {
+        id: snapshotTake
+        interval: 650
+        onTriggered: {
+            // After an app's animation, not in it.
+            if (root.zooming) { restart(); return; }
+            const list = root.snapshotPending, warm = overview.warm;
+            root.snapshotPending = [];
+            if (!list.length || !warm || overview.warmCount !== root.snapshotGeneration || warm.width < 1) return;
+            const ratio = overview.captureScreen && overview.captureScreen.devicePixelRatio ? overview.captureScreen.devicePixelRatio : 3;
+            const open = {};
+            Hyprland.toplevels.values.forEach(w => { open[String(w.address)] = true; });
+            const kept = {};
+            Object.keys(root.snapshots).filter(key => open[key])
+                .sort((a, b) => root.snapshots[b].at - root.snapshots[a].at)
+                .forEach(key => { kept[key] = root.snapshots[key]; });
+            list.forEach(item => {
+                // Its own slot again, else a free one, else the oldest's.
+                const used = Object.keys(kept).filter(key => key !== item.key).map(key => kept[key].slot);
+                let slot = kept[item.key] ? kept[item.key].slot : -1;
+                for (let i = 0; slot < 0 && i < snapshotPool.count; i++) if (used.indexOf(i) < 0) slot = i;
+                if (slot < 0) {
+                    const oldest = Object.keys(kept).filter(key => key !== item.key).sort((a, b) => kept[a].at - kept[b].at)[0];
+                    slot = kept[oldest].slot;
+                    delete kept[oldest];
+                }
+                const copy = snapshotPool.itemAt(slot);
+                copy.sourceItem = warm;
+                copy.sourceRect = item.rect;
+                copy.textureSize = Qt.size(Math.round(item.rect.width * ratio), Math.round(item.rect.height * ratio));
+                copy.scheduleUpdate();
+                kept[item.key] = {slot: slot, at: Date.now(), rect: item.rect};
+            });
+            root.snapshots = kept;
+        }
+    }
+    // An app already open, from its icon: its picture grows out of the icon
+    // (AppMorph) and the window comes forward under it once it fills the
+    // screen. Without a picture yet, the icon on the app's surface grows.
+    property var morphWindow: null
+    property bool closingIntoIcon: false
+    // Home's widgets run while it is in view. Coming back into view they
+    // wait out an app's animation (starting their sources as home came back
+    // cost the close its first frames); running, they keep running through
+    // one (stopping them cost an open its first frames).
+    property bool homeWidgetsRun: false
+    readonly property bool homeWidgetsWanted: home.shown && page === "" && screenLit && !shade.opened
+    onHomeWidgetsWantedChanged: updateHomeWidgets()
+    onZoomingChanged: updateHomeWidgets()
+    function updateHomeWidgets() { homeWidgetsRun = homeWidgetsWanted && (homeWidgetsRun || !zooming); }
+    property var morphFrames: []
+    property double morphFrameAt: 0
+    Connections {
+        target: appMorph.Window.window
+        function onFrameSwapped() {
+            if (!appMorph.active) return;
+            const now = Date.now();
+            if (!root.morphFrameAt) root.morphFrameAt = now;
+            root.morphFrames.push([now - root.morphFrameAt, Math.round(appMorph.t * 100), appMorph.holding ? 1 : 0, Math.round(appMorph.fade * 100)]);
+        }
+    }
+    Connections {
+        target: appMorph
+        function onArmedChanged() { if (appMorph.armed) { root.morphFrames = []; root.morphTicks = []; root.morphFrameAt = 0; root.morphTickAt = Date.now(); } }
+    }
+    // The GUI thread's animation ticks over the same time: regular ticks with
+    // no frames shown mean the window was not drawn, missing ticks a busy
+    // GUI thread.
+    property var morphTicks: []
+    property double morphTickAt: 0
+    FrameAnimation {
+        running: appMorph.active
+        onTriggered: root.morphTicks.push([Date.now() - root.morphTickAt, Math.round(appMorph.t * 100)])
+    }
+    // Data usage (Settings → Network → Data usage, omarchy-mobile-data):
+    // what the network interfaces moved, every 10 minutes while awake;
+    // what moves while asleep counts at the next.
+    Timer {
+        interval: 600000
+        running: true
+        repeat: true
+        triggeredOnStart: true
+        onTriggered: Quickshell.execDetached([Quickshell.env("HOME") + "/.local/bin/omarchy-mobile-data", "sample"])
+    }
+    Timer { id: swipeHomeEnd; interval: 250; onTriggered: root.edgeReleased(260, 1400, false) }
+    Timer { id: testLater; interval: 800; property var action: null; onTriggered: if (action) action() }
+    function openRunning(app, window, from) {
+        if (focusRequest.running || appMorph.active) return false;
+        const shot = snapshots[String(window.address)];
+        closeDrawer();
+        shade.close();
+        keyboard("hide");
+        appMorph.iconRect = morphRect(from);
+        appMorph.pictureItem = null;
+        appMorph.pictureTexture = shot ? snapshotPool.itemAt(shot.slot) : null;
+        appMorph.pictureRect = shot ? shot.rect : Qt.rect(0, 0, 1, 1);
+        morphWindow = window;
+        launchedId = app.id;
+        launchedAt = Date.now();
+        appMorph.open(motionMs(400));
+        console.log("MOBILE_OPEN_MORPH " + app.id + (shot ? " picture" : ""));
+        return true;
+    }
+    function morphGrown() {
+        if (morphWindow) focusWindow(morphWindow);
+        morphReveal.ticks = 0;
+        morphReveal.seen = 0;
+        morphReveal.restart();
+    }
+    // The window shown on 1 for 8 ticks (about 130 ms: a web app hidden in
+    // the background draws again; October 21, X came back black or flashed
+    // with 3), else at most 1.2 s on: the picture lets it through.
+    Timer {
+        id: morphReveal
+        interval: 16
+        repeat: true
+        property int ticks: 0
+        property int seen: 0
+        onTriggered: {
+            ticks++;
+            const window = root.morphWindow;
+            if (window && window.workspace && window.workspace.id === 1) seen++;
+            if (seen >= 8 || ticks > 75) {
+                stop();
+                root.morphWindow = null;
+                appMorph.reveal();
+            }
+        }
+    }
+    // Home from an app whose icon is on the home page in view: the app
+    // shrinks into it from where the finger let it go, its picture the
+    // switcher's copy of it.
+    function closeIntoIcon(front) {
+        if (animations === "off" || appMorph.active || !front.length) return false;
+        const app = appForWindow(front[0]);
+        const icon = app ? home.iconFor(app.id) : null;
+        const face = overview.frontFace;
+        if (!icon || !face) return false;
+        const key = String(front[0].address), rect = overview.warmRects[key];
+        const from = face.mapToItem(appMorph, 0, 0, face.width, face.height);
+        appMorph.iconRect = morphRect(icon);
+        appMorph.pictureTexture = null;
+        appMorph.pictureItem = rect && overview.warmReady ? overview.warm : null;
+        appMorph.pictureRect = rect || Qt.rect(0, 0, 1, 1);
+        overview.hideFront = true;
+        closingIntoIcon = true;
+        appMorph.close(Qt.rect(from.x, from.y, from.width, from.height), motionMs(380));
+        console.log("MOBILE_CLOSE_MORPH " + app.id);
+        return true;
+    }
     function launch(app, from, icon) {
-        if (focusApp(app.id)) return;
+        noteRecent(app.id);
+        const running = from && animations !== "off" ? runningWindow(app) : null;
+        if (running && running.workspace && running.workspace.id !== 1 && openRunning(app, running, from)) return;
+        if (focusApp(app.id) || focusOwnApp(app)) return;
         const command = app.runInTerminal ? ["kitty", "--"].concat(app.command) : app.command;
         // From another surface (the home screen's), through scene coordinates:
         // both surfaces cover the same area.
         const origin = !from ? null : from.Window.window === launchZoom.Window.window
             ? from.mapToItem(launchZoom, 0, 0) : launchZoom.mapFromItem(null, from.mapToItem(null, 0, 0));
-        const glyph = (app.name || "A").substring(0, 1);
         closeDrawer();
-        if (origin) launchZoom.beginAt(origin.x, origin.y, from.width, from.height, icon || "", glyph);
+        if (origin && animations !== "off") launchZoom.beginAt(origin.x, origin.y, from.width, from.height);
         Quickshell.execDetached({ command: command, workingDirectory: app.workingDirectory || Quickshell.env("HOME") });
         launchedId = app.id;
         launchedAt = Date.now();
@@ -846,7 +1362,7 @@ ShellRoot {
     function terminal(from) {
         const origin = from ? from.mapToItem(launchZoom, 0, 0) : null;
         closeDrawer();
-        if (origin) launchZoom.beginAt(origin.x, origin.y, from.width, from.height, "", ">");
+        if (origin) launchZoom.beginAt(origin.x, origin.y, from.width, from.height);
         Quickshell.execDetached(["kitty"]);
         keyboard("hide");
     }
@@ -858,9 +1374,10 @@ ShellRoot {
     function openSettings(panel, from) {
         const origin = from ? from.mapToItem(launchZoom, 0, 0) : null;
         closeDrawer();
-        if (origin) launchZoom.beginAt(origin.x, origin.y, from.width, from.height, "", "S");
+        if (origin) launchZoom.beginAt(origin.x, origin.y, from.width, from.height);
         keyboard("hide");
         const page = panel || "home";
+        raiseWantedAt = Date.now();
         Quickshell.execDetached([Quickshell.env("HOME") + "/.local/bin/omarchy-mobile-settings", page]);
         console.log("MOBILE_SETTINGS " + page);
     }
@@ -878,13 +1395,61 @@ ShellRoot {
     IpcHandler {
         target: "mobile"
         function apps(): void { root.showPage("apps"); }
+        // The drawer with a search filled in (for tests, voice and Wisp).
+        function search(query: string): void {
+            if (root.page !== "apps" || motion.progress === 0) root.showPage("apps");
+            root.searchField.text = query;
+        }
         // A share request kept by omarchy-mobile-share (its ID).
         function share(id: string): void { shareSheet.show(id); }
+        // A widget shared as a link (omalauncher's), over home: the browser
+        // hands those links here through omarchy-mobile-owl-store open.
+        // An OWL app window's statusBar (owl 11): "false" hides the bar's
+        // contents while it's in front.
+        function owlStatusBar(pid: string, shown: string): void {
+            const next = Object.assign({}, root.owlBarless);
+            if (shown === "false") next[pid] = true; else delete next[pid];
+            root.owlBarless = next;
+        }
+        function owlShared(link: string): void {
+            const command = root.goHome();
+            if (command && command !== "stay" && !homeRequest.running) {
+                homeRequest.command = command;
+                homeRequest.running = true;
+            }
+            home.openShared(link);
+        }
         function launchApp(id: string): bool {
             const app = root.apps.find(entry => entry.id === id);
             if (!app) return false;
             root.launch(app);
             return true;
+        }
+        // Tests of the app animations: slowed N times, an app opened as from
+        // its home icon, a quick home swipe from the app in front.
+        function motionSlow(factor: real): void { root.motionSlow = Math.max(1, Math.min(20, factor)); }
+        // The drawer surface's frames while the last app animation ran, as
+        // gaps in ms (frameSwapped, as the GUI thread sees them).
+        function frameStats(): string { return JSON.stringify(root.morphFrames); }
+        // The first frame's time (ms since the epoch), to line them up with
+        // other records.
+        function frameStart(): string { return String(root.morphFrameAt); }
+        function tickStats(): string { return JSON.stringify(root.morphTicks); }
+        // Both act 800 ms on: the IPC client (a whole quickshell process
+        // connecting to the compositor, then leaving) is gone by then, and
+        // does not stall the animation it starts.
+        function openFromHome(id: string): bool {
+            const app = root.apps.find(entry => entry.id === id);
+            const icon = app ? home.iconFor(id) : null;
+            if (!icon) return false;
+            testLater.action = () => root.launch(app, icon, "");
+            testLater.restart();
+            return true;
+        }
+        function swipeHome(): void {
+            if (root.atHome) return;
+            testLater.action = () => { root.edgeStarted(); swipeHomeEnd.restart(); };
+            testLater.restart();
         }
         function spaces(): void { root.showPage("spaces"); }
         function themes(): void { root.openSettings("appearance"); }
@@ -896,6 +1461,16 @@ ShellRoot {
         // After a minute wake of a phone asleep under the always-on clock.
         function ambientTick(): void { ambientDisplay.tick(); }
         function controlState(): string { return JSON.stringify({open: shade.opened, detail: shade.detail, notifications: shade.notificationCount, wifi: shade.wifi.connected, networks: shade.networks.length}); }
+        // The tracked notifications without their text (app, entry, id, age,
+        // flags), for checking what the shade, lock screen and clock count.
+        function notificationList(): string {
+            return JSON.stringify(shade.notificationValues.map(n => ({
+                app: n.appName, entry: n.desktopEntry, id: n.id,
+                age: Math.round((Date.now() - (shade.arrivedAt[n.id] || 0)) / 1000),
+                resident: n.resident, transient: n.transient, urgency: n.urgency,
+                hasText: !!(n.summary || n.body)
+            })));
+        }
         function detail(name: string): void { if (["wifi", "battery", "calendar", "weather", "stats", "clipboard", "speedtest"].indexOf(name) >= 0) shade.showDetail(name); }
         function terminal(): void { root.terminal(); }
         function lock(): void { root.closeDrawer(); shade.close(); lockScreen.lockNow(); }
@@ -930,6 +1505,7 @@ ShellRoot {
     }
     SystemClock { id: clock; precision: SystemClock.Minutes }
     VolumeOsd { id: volumeOsd }
+    SliderOsd { id: sliderOsd }
     PowerMenu {
         id: systemPowerMenu
         recording: root.screenRecording
@@ -953,6 +1529,24 @@ ShellRoot {
         onFingerDown: (x, y) => lockScreen.ambientFinger(x, y)
         onFingerUp: lockScreen.ambientFingerUp()
         weather: root.ambientWeather ? shade.weather : null
+    }
+    // The touch chip's own gestures under the always-on clock, where a device
+    // senses them in the dark (the OnePlus 13's, with the fingerprint sensor
+    // shown there; its touchscreen is closed then): a finger held on the
+    // sensor comes as F24, held while it stays, and a double tap as the wake
+    // key. Hyprland binds both to these (hypr-mobile.lua).
+    GlobalShortcut {
+        appid: "omarchy-mobile"
+        name: "fingerprint"
+        description: "Finger on the fingerprint sensor, screen dark"
+        onPressed: if (ambientDisplay.fingerprint !== null) lockScreen.ambientFinger(lockScreen.sensor.x, lockScreen.sensor.y)
+        onReleased: lockScreen.ambientFingerUp()
+    }
+    GlobalShortcut {
+        appid: "omarchy-mobile"
+        name: "wake"
+        description: "Double tap on the dark screen"
+        onPressed: if (MobileStatus.ambient) Quickshell.execDetached([Quickshell.env("HOME") + "/.local/bin/omarchy-mobile-display", "on"])
     }
     // The weather under the always-on clock (prefs ambientWeather): fetched as
     // the screen goes to it (omarchy-mobile-weather keeps 15 minutes), and
@@ -1024,18 +1618,86 @@ ShellRoot {
         lit: root.screenLit
         ambient: MobileStatus.ambient
         alwaysOn: root.prefsData.alwaysOn === true
+        cameraGesture: root.prefsData.powerCamera !== false
+        onCamera: root.powerCamera()
         ringing: phoneCalls.ringing || alarms.ringing
         onSilence: { if (phoneCalls.ringing) phoneCalls.silence(); else alarms.snooze(); }
         onPowerMenu: { root.closeDrawer(); shade.close(); systemPowerMenu.show(); }
-        onVolume: action => root.volumeKey(action)
+        onVolume: (action, repeat) => root.volumeKey(action, repeat)
         onScreenshot: root.screenshot(0)
     }
+    // Two quick presses of the power key (PowerKey): the camera, as on
+    // Android, not during a call. Locked, or locking as the screen went off,
+    // it opens in its secure mode (apps/camera, OMARCHY_MOBILE_APP_ARG
+    // "secure"): above the lock screen (hypr-mobile.lua), showing only the
+    // photos taken then and sharing nothing, closed back to the lock. Its
+    // marker holds its process ID; unlocked meanwhile, the camera opens
+    // as it is, with all photos.
+    readonly property string secureCameraMarker: Quickshell.env("XDG_RUNTIME_DIR") + "/omarchy-mobile/secure-camera"
+    function powerCamera() {
+        if (phoneCalls.ongoing !== null || phoneCalls.incoming !== null) return;
+        closeDrawer();
+        shade.close();
+        if (lockScreen.locked || (root.lockPending && lockScreen.enabled)) {
+            Quickshell.execDetached([Quickshell.env("HOME") + "/.local/bin/omarchy-mobile-app", "launch", "camera", "secure"]);
+            return;
+        }
+        const camera = root.apps.find(app => app.id === "camera");
+        if (camera) root.launch(camera);
+    }
+    Connections {
+        target: lockScreen
+        function onLockedChanged() { if (!lockScreen.locked) secureCameraOpen.running = true; }
+    }
+    Process {
+        id: secureCameraOpen
+        command: ["sh", "-c", "pid=$(cat \"$1\" 2>/dev/null) && [ -n \"$pid\" ] && kill -0 \"$pid\" 2>/dev/null",
+                  "secure-camera", root.secureCameraMarker]
+        onExited: code => { if (code === 0) Quickshell.execDetached([Quickshell.env("HOME") + "/.local/bin/omarchy-mobile-app", "launch", "camera"]); }
+    }
     // A volume key: it silences a ringing call and snoozes a ringing alarm,
-    // as on Android, else it changes the volume.
-    function volumeKey(action) {
+    // as on Android; the app in front that claims the keys (AppVolumeKeys: a
+    // camera's shutter) gets the press, a held key's repeats going nowhere;
+    // else it changes the volume.
+    function volumeKey(action, repeat) {
         if (phoneCalls.ringing && action !== "up") phoneCalls.silence();
         else if (alarms.ringing) alarms.snooze();
+        else if (action !== "mute" && volumeClaimed()) { if (!repeat) volumeKeyFile.setText(action + " " + Date.now() + "\n"); }
         else volumeOsd.adjust(action);
+    }
+    // The pid of the app claiming the volume keys (empty: none), and the
+    // presses sent to it; both files written in place, so the watches see
+    // each change, and made first, as a watch needs the file.
+    property string volumeClaim: ""
+    function volumeClaimed() {
+        if (!volumeClaim || lockScreen.locked || !screenLit || page !== "" || shade.opened
+                || phoneCalls.calls.length > 0)
+            return false;
+        return Hyprland.toplevels.values.some(w => w.workspace && w.workspace.id === 1
+            && String((w.lastIpcObject || {}).pid || "") === volumeClaim);
+    }
+    Process {
+        command: ["sh", "-c", "mkdir -p \"$1\" && for f in volume-claim volume-key; do [ -e \"$1/$f\" ] || : > \"$1/$f\"; done"
+                  + " && { [ -e \"$1/android-keyboard\" ] || echo hidden > \"$1/android-keyboard\"; }",
+                  "omarchy-volume-keys", Quickshell.env("XDG_RUNTIME_DIR") + "/omarchy-mobile"]
+        running: true
+        onExited: {
+            volumeClaimFile.path = Quickshell.env("XDG_RUNTIME_DIR") + "/omarchy-mobile/volume-claim";
+            volumeKeyFile.path = Quickshell.env("XDG_RUNTIME_DIR") + "/omarchy-mobile/volume-key";
+            androidKeyboardFile.path = Quickshell.env("XDG_RUNTIME_DIR") + "/omarchy-mobile/android-keyboard";
+        }
+    }
+    FileView {
+        id: volumeClaimFile
+        watchChanges: true
+        printErrors: false
+        onFileChanged: reload()
+        onLoaded: root.volumeClaim = text().trim()
+    }
+    FileView {
+        id: volumeKeyFile
+        atomicWrites: false
+        printErrors: false
     }
 
     // Lit, as far as the shell knows: the screen animation tells it (crt).
@@ -1074,6 +1736,7 @@ ShellRoot {
     }
     onAmbientTouchChanged: ambientTouchFlag.setText(root.ambientTouch ? "1\n" : "0\n")
     Component.onCompleted: {
+        updateHomeWidgets();
         ambientTouchFlag.setText(root.ambientTouch ? "1\n" : "0\n");
         pullForward.restart();
         // This shell starts lit: a display left dark or always-on by the
@@ -1092,6 +1755,7 @@ ShellRoot {
             const moved = root.sliderPosition !== "";
             root.sliderPosition = position;
             if (!moved) return;
+            sliderOsd.show(position);
             root.applySliderMute();
             if (position === "vibrate") MobileStatus.control(["vibrate", "80", "80"]);
         }
@@ -1151,6 +1815,8 @@ ShellRoot {
         onArrived: { root.closeDrawer(); shade.close(); root.keyboard("hide"); toast.dismiss(); }
         onBuzz: MobileStatus.control(["vibrate", "700", "100"])
     }
+    // Where the session's logs go (~/.local/state/omarchy-mobile).
+    readonly property string stateHome: (Quickshell.env("XDG_STATE_HOME") || Quickshell.env("HOME") + "/.local/state") + "/omarchy-mobile"
     // Preferences the shell follows as they change (Settings writes them).
     property var prefsData: ({})
     FileView {
@@ -1260,10 +1926,18 @@ ShellRoot {
             toast.offer(notification);
             phoneLink.offer(notification);
             // A buzz as on Android: not in Do Not Disturb or Silent, and not
-            // for low-urgency notifications.
-            if (!MobileStatus.dnd && MobileStatus.controls.haptics === true && root.sliderPosition !== "silent"
-                    && notification.urgency !== NotificationUrgency.Low)
-                MobileStatus.control(["vibrate", "150", "70"]);
+            // for low-urgency notifications. Two full pulses, as Android's
+            // default: one 150 ms pulse at 70 % went unnoticed in a pocket
+            // (owner, October 22).
+            const why = MobileStatus.dnd ? "dnd" : MobileStatus.controls.haptics !== true ? "no-motor"
+                : root.sliderPosition === "silent" ? "silent" : notification.urgency === NotificationUrgency.Low ? "low" : "";
+            if (why === "")
+                MobileStatus.control(["vibrate", "220,140,220", "100"]);
+            // Which notifications buzzed (never their text), to trace a miss.
+            Quickshell.execDetached(["sh", "-c", 'printf "%s %s urgency=%s %s\\n" "$(date +%FT%T)" "$2" "$3" "$4" >> "$1"',
+                "notification-log", root.stateHome + "/notifications.log",
+                String(notification.desktopEntry || notification.appName || "?").replace(/\s+/g, "_"),
+                String(notification.urgency), why === "" ? "buzz" : "quiet:" + why]);
         }
         onKeyboardRequested: action => root.keyboard(action)
         onVolumeRequested: action => { volumeOsd.adjust(action); MobileStatus.refresh(); }
@@ -1275,19 +1949,40 @@ ShellRoot {
         onNotificationOpened: notification => root.openNotification(notification)
         onAndroidReplyRequested: (notification, text) => root.androidReply(notification, text)
     }
+    // An OWL face in view on home (HomeScreen.faceInView): the bar wears its
+    // background (the wallpaper when it has none), and with statusBar: false
+    // its contents go. The strip itself stays, mapped and reserved, so no
+    // window is resized for it, and a swipe down on it still opens the shade.
+    readonly property Item homeFace: atHome && page === "" && !shade.opened ? home.faceInView : null
+    // OWL apps (apps/owl) that hide the bar (owl 11's statusBar: false), by
+    // process id, as they tell it (IPC owlStatusBar): while one is in front
+    // the bar's contents go as for a face; the strip stays.
+    property var owlBarless: ({})
+    readonly property bool owlAppBarless: page === "" && !shade.opened && Hyprland.toplevels.values.some(w => {
+        const info = w.lastIpcObject || {};
+        return w.workspace && w.workspace.id === 1 && info.pid !== undefined && root.owlBarless[String(info.pid)] === true;
+    })
+    readonly property bool statusHidden: (homeFace !== null && !homeFace.statusBarShown) || owlAppBarless
     PanelWindow {
         id: statusBar
         anchors { top: true; left: true; right: true }
         implicitHeight: 36
-        color: MobileTheme.background
+        color: root.homeFace ? (root.homeFace.barColor || "transparent") : MobileTheme.background
         WlrLayershell.namespace: "omarchy-mobile-status"
         WlrLayershell.keyboardFocus: WlrKeyboardFocus.None
         RowLayout {
             anchors.fill: parent; anchors.leftMargin: 16; anchors.rightMargin: 16
+            opacity: root.statusHidden ? 0 : 1
+            enabled: !root.statusHidden
+            Behavior on opacity { NumberAnimation { duration: 180 } }
             Text { font.family: MobileTheme.fontFamily; text: "omarchy"; color: MobileTheme.accent; font.pixelSize: 17; font.bold: true }
-            // Unread texts: tap for Messages.
+            // Unread texts while their notification is still in the shade,
+            // as Android's status bar goes with its notifications: swiping
+            // them away cleared nothing here, the count stayed for days
+            // (owner, October 19). The threads stay unread in Messages.
+            // Tap for Messages.
             Text {
-                visible: root.unreadTexts > 0
+                visible: root.unreadTexts > 0 && shade.notificationValues.some(n => n.appName === "Messages")
                 font.family: MobileTheme.fontFamily
                 text: "\u{F0369} " + root.unreadTexts
                 color: MobileTheme.accent
@@ -1314,7 +2009,9 @@ ShellRoot {
                 Text { id: recordChip; anchors.centerIn: parent; font.family: MobileTheme.fontFamily; text: "\u{F044A} REC"; color: MobileTheme.background; font.pixelSize: 13; font.bold: true }
                 TapHandler { onTapped: root.toggleRecording() }
             }
-            Text { font.family: MobileTheme.fontFamily; text: root.keyboardError || root.startupError || "Space " + root.workspace; color: MobileTheme.secondary; font.pixelSize: 13; Layout.fillWidth: true; horizontalAlignment: Text.AlignHCenter }
+            // Only problems show here: the workspace number sat behind the
+            // OnePlus 13's camera hole and told the owner nothing.
+            Text { font.family: MobileTheme.fontFamily; text: root.keyboardError || root.startupError; color: MobileTheme.secondary; font.pixelSize: 13; Layout.fillWidth: true; horizontalAlignment: Text.AlignHCenter }
             WifiStatus { TapHandler { onTapped: shade.showDetail("wifi") } }
             BatteryStatus { TapHandler { onTapped: shade.showDetail("battery") } }
             Text { font.family: MobileTheme.fontFamily; text: Qt.formatDateTime(clock.date, "h:mm"); color: MobileTheme.foreground; font.pixelSize: 16; TapHandler { onTapped: shade.showDetail("calendar") } }
@@ -1408,8 +2105,15 @@ ShellRoot {
         }
     }
     // Back from either side edge, as on Android. At home Back has nothing to
-    // do, and the edges belong to page swipes.
-    readonly property bool backEnabled: page === "" && !shade.opened && launchZoom.t < 0.01 && !atHome
+    // do, and the edges belong to page swipes, unless an OWL widget's screen
+    // is open over it or the keyboard is up (a terminal tile, a field): Back
+    // puts it away, at home and over the drawer's search alike. The strips
+    // end above the keyboard, so a swipe typed from a key at the edge (q, a,
+    // p, l) stays a word.
+    readonly property bool zooming: launchZoom.t > 0.01 || appMorph.active
+    readonly property bool backEnabled: !shade.opened && !zooming
+        && (page === "" ? (!atHome || home.backWanted || keyboardLayer !== null) : page === "apps" && keyboardLayer !== null)
+    readonly property real backStripHeight: keyboardLayer ? Math.max(0, keyboardLayer.y) : -1
     PanelWindow {
         id: backEdge
         anchors { left: true; top: true; bottom: true }
@@ -1432,7 +2136,7 @@ ShellRoot {
             // drag is even recognized, so the resting strip is only the edge:
             // at 64 px it took taps meant for apps (a calendar's Sundays).
             width: root.backEnabled ? ((backSwipe.down || backSwipe.pressed || backSwipe.tracking) ? backEdge.width : 40) : 0
-            height: backEdge.height
+            height: root.backStripHeight >= 0 ? Math.min(backEdge.height, root.backStripHeight) : backEdge.height
         }
         LeftBack {
             id: backSwipe
@@ -1460,7 +2164,7 @@ ShellRoot {
                 ? ((backSwipeRight.down || backSwipeRight.pressed || backSwipeRight.tracking) ? backEdgeRight.width : 40) : 0
             x: backEdgeRight.width - strip
             width: strip
-            height: backEdgeRight.height
+            height: root.backStripHeight >= 0 ? Math.min(backEdgeRight.height, root.backStripHeight) : backEdgeRight.height
         }
         LeftBack {
             id: backSwipeRight
@@ -1477,7 +2181,10 @@ ShellRoot {
         anchors { bottom: true; left: true; right: true }
         exclusionMode: ExclusionMode.Ignore
         exclusiveZone: 0
-        implicitHeight: 24
+        // 40, as the back strips: a case's lip kept swipes from starting in
+        // the last 24 (owner, October 19). Touches that do not swipe up go
+        // to the app below (Hyprland patch 0003), so the strip takes no taps.
+        implicitHeight: 40
         color: "transparent"
         // Keep drawer swipes but let the keyboard's Enter corner receive taps.
         mask: Region { width: root.keyboardLayer ? navigation.width * 2 / 3 : navigation.width; height: navigation.height }
@@ -1492,7 +2199,7 @@ ShellRoot {
             // to the app below (the shade's Keyboard tile shows the keyboard).
             onTapped: if (root.page === "" && !root.atHome) root.keyboard("show")
             onStarted: root.edgeStarted()
-            onMoved: (distance, velocity) => motion.update(distance, velocity)
+            onMoved: (distance, velocity) => { if (!root.gestureClosesScreen) motion.update(distance, velocity); }
             onHeld: root.edgeHeld()
             onReleased: (distance, velocity, held) => root.edgeReleased(distance, velocity, held)
             onCanceled: if (motion.dragging) motion.cancel()
@@ -1510,7 +2217,13 @@ ShellRoot {
         // small buffer until it is configured.
         visible: true
         anchors { top: true; left: true; right: true; bottom: true }
-        exclusionMode: ExclusionMode.Normal
+        // Under the status bar, but not out of the keyboard's way: its
+        // reserved space resized home and the drawer each time it came or
+        // went, and home's tiles jumped about behind the drawer as it opened
+        // and closed (owner, October 19). OWL faces make room for the
+        // keyboard themselves (keyboardHeight), the drawer too (below).
+        exclusionMode: ExclusionMode.Ignore
+        margins.top: statusBar.height
         exclusiveZone: 0
         color: "transparent"
         mask: Region {
@@ -1520,26 +2233,48 @@ ShellRoot {
         }
         WlrLayershell.namespace: "omarchy-mobile-home"
         WlrLayershell.layer: WlrLayer.Bottom
-        WlrLayershell.keyboardFocus: WlrKeyboardFocus.None
+        // Keys only while a field on home has them (an OWL one, a folder's
+        // name: HomeScreen.wantsKeys).
+        WlrLayershell.keyboardFocus: home.wantsKeys ? WlrKeyboardFocus.OnDemand : WlrKeyboardFocus.None
         HomeScreen {
             id: home
             anchors.fill: parent
             apps: root.apps
-            shown: root.atHome && (root.page === "" || root.page === "apps")
-            visible: shown
-            opacity: root.page === "apps" ? 1 - motion.progress : 1
+            agents: root.agents
+            agent: root.agent
+            shown: root.atHome && (root.page === "" || root.page === "apps" || root.closingIntoIcon)
+            // Kept built, clear and untouchable, under the switcher a swipe
+            // from an app opens: hidden there, it was rebuilt as the app
+            // closed into it, and its widgets' first frames back stalled the
+            // close (October 21, 160-190 ms on the GUI thread).
+            visible: shown || (root.page === "spaces" && root.gestureFromApp)
+            enabled: shown
+            opacity: !shown ? 0 : root.page === "apps" ? 1 - motion.progress : 1
             scale: root.page === "apps" ? 1 - 0.06 * motion.progress : 1
-            active: shown && root.page === "" && root.screenLit && !shade.opened
+            active: root.homeWidgetsRun
             weather: shade.weather
             onLaunchApp: (app, from, icon) => root.launch(app, from, icon)
             onWeatherWanted: if (Date.now() / 1000 - (shade.weather.fetched || 0) > 1800) shade.fetchWeather("status", {})
             onWeatherOpened: shade.showDetail("weather")
+            onSearchWanted: root.startSearch()
+            onAskWanted: text => root.askAgent(text)
+            recent: root.recentIds
+            notifications: shade.notificationValues
+            notificationTimes: shade.arrivedAt
+            nextAlarm: alarms.nextAlarm
+            navigationInset: navigation.height
+            keyboardHeight: root.keyboardLayer ? root.keyboardLayer.h : 0
+            onKeyboardRequested: action => root.keyboard(action)
+            onNotificationAction: (command, key) => root.owlNotification(command, key)
         }
-        // Up opens the drawer, down the controls shade.
+        // Up opens the drawer, down the controls shade. Not over a widget's
+        // full screen (as over an app): its drags are its own, the shade
+        // still comes from the status bar and Back closes it.
         DragHandler {
             id: homeDrag
             target: null
-            enabled: homeDrag.active || (root.atHome && root.page === "" && launchZoom.t < 0.01 && !shade.opened && !home.editing)
+            enabled: homeDrag.active || (root.atHome && root.page === "" && !root.zooming && !shade.opened && !home.editing
+                                         && home.openScreens.length === 0)
             xAxis.enabled: false
             yAxis.enabled: true
             property string mode: ""
@@ -1576,17 +2311,21 @@ ShellRoot {
         visible: true
         mask: Region {
             // Home's own touches go to the home surface below (homeLayer).
-            width: root.page !== "" || launchZoom.t > 0.01 || homeDrag.active || root.clearing ? drawer.width : 0
-            height: root.page !== "" || launchZoom.t > 0.01 || homeDrag.active || root.clearing ? drawer.height : 0
+            width: root.page !== "" || root.zooming || homeDrag.active || root.clearing ? drawer.width : 0
+            height: root.page !== "" || root.zooming || homeDrag.active || root.clearing ? drawer.height : 0
         }
         anchors { top: true; left: true; right: true; bottom: true }
-        exclusionMode: ExclusionMode.Normal
+        // As home's: under the status bar, its size kept when the keyboard
+        // comes; the list makes room for it.
+        exclusionMode: ExclusionMode.Ignore
+        margins.top: statusBar.height
         exclusiveZone: 0
         color: "transparent"
         WlrLayershell.namespace: "omarchy-mobile-drawer"
         WlrLayershell.layer: WlrLayer.Top
-        WlrLayershell.keyboardFocus: WlrKeyboardFocus.None
-        Rectangle { anchors.fill: parent; color: "black"; opacity: root.page === "spaces" ? motion.progress * 0.45 : motion.progress * 0.28 }
+        // Keys only while the search is being typed in.
+        WlrLayershell.keyboardFocus: root.appSearching ? WlrKeyboardFocus.OnDemand : WlrKeyboardFocus.None
+        Rectangle { anchors.fill: parent; color: "black"; opacity: root.closingIntoIcon ? 0 : root.page === "spaces" ? motion.progress * 0.45 : motion.progress * 0.28 }
         TapHandler {
             enabled: root.page === "apps"
             onTapped: point => { if (point.position.y < sheet.y) root.closeDrawer(); }
@@ -1608,14 +2347,51 @@ ShellRoot {
             ColumnLayout {
                 anchors.fill: parent
                 anchors.margins: root.page === "spaces" ? 0 : 24
+                // The keyboard's room, which the window no longer gives up.
+                anchors.bottomMargin: root.page === "spaces" ? 0 : 24 + root.drawerKeyboardRoom
                 spacing: root.page === "spaces" ? 0 : 24
                 Item {
+                    id: drawerHeader
                     visible: root.page === "apps"
                     Layout.fillWidth: true
-                    implicitHeight: visible ? 88 : 0
-                    Text { font.family: MobileTheme.fontFamily; y: 0; text: "EXPLORE"; color: MobileTheme.accent; font.pixelSize: 11; font.letterSpacing: 2.4; font.bold: true }
-                    Text { font.family: MobileTheme.fontFamily; y: 23; text: "Applications"; color: MobileTheme.foreground; font.pixelSize: 34; font.bold: true }
-                    TouchButton { anchors.right: parent.right; y: 21; implicitWidth: 48; implicitHeight: 48; radius: MobileTheme.radius(24); label: "×"; textSize: 26; onClicked: root.closeDrawer() }
+                    implicitHeight: visible ? (MobileTheme.framed || root.drawerPanelActive ? 52 : 88) : 0
+                    Item {
+                        visible: !MobileTheme.framed && !root.drawerPanelActive
+                        anchors.fill: parent
+                        Text { font.family: MobileTheme.fontFamily; y: 0; text: "EXPLORE"; color: MobileTheme.accent; font.pixelSize: 11; font.letterSpacing: 2.4; font.bold: true }
+                        Text { font.family: MobileTheme.fontFamily; y: 23; text: "Applications"; color: MobileTheme.foreground; font.pixelSize: 34; font.bold: true }
+                        TouchButton { anchors.right: parent.right; y: 21; implicitWidth: 48; implicitHeight: 48; radius: MobileTheme.radius(24); label: "×"; textSize: 26; onClicked: root.closeDrawer() }
+                    }
+                    // Framed: omalauncher's drawer, a search bar with the
+                    // terminal and settings beside it.
+                    RowLayout {
+                        visible: MobileTheme.framed || root.drawerPanelActive
+                        anchors.fill: parent
+                        spacing: 8
+                        TouchTextField {
+                            id: headerSearch
+                            Layout.fillWidth: true; Layout.fillHeight: true
+                            font.family: MobileTheme.fontFamily
+                            placeholderText: root.agent ? "search apps · ask " + root.agent.name.toLowerCase() : "search apps"
+                            color: MobileTheme.foreground; placeholderTextColor: MobileTheme.secondary
+                            background: Rectangle {
+                                radius: MobileTheme.radius(10)
+                                color: MobileTheme.glass
+                                border.width: 2
+                                border.color: root.appSearching ? MobileTheme.accent : MobileTheme.outline
+                            }
+                            editing: root.appSearching
+                            onEditingRequested: {
+                                root.appSearching = true;
+                                headerSearch.forceActiveFocus(Qt.MouseFocusReason);
+                                root.keyboard("show");
+                            }
+                            onTextChanged: if (MobileTheme.framed || root.drawerPanelActive) root.appQuery = text
+                            onAccepted: root.searchAccepted()
+                        }
+                        TouchButton { id: headerTerminal; implicitWidth: 52; Layout.fillHeight: true; radius: MobileTheme.radius(10); label: ">_"; onClicked: root.terminal(headerTerminal) }
+                        TouchButton { id: headerSettings; implicitWidth: 52; Layout.fillHeight: true; radius: MobileTheme.radius(10); label: "\u{F0493}"; textSize: 22; onClicked: root.openSettings("home", headerSettings) }
+                    }
                 }
                 WorkspaceOverview {
                     id: overview
@@ -1624,7 +2400,7 @@ ShellRoot {
                     active: visible
                     openness: motion.progress
                     captureScreen: drawer.screen
-                    warmPaused: root.page !== "" || shade.opened || launchZoom.t > 0.01 || crtPower.playing || crtPower.mode === "parked"
+                    warmPaused: root.page !== "" || shade.opened || root.zooming || crtPower.playing || crtPower.mode === "parked"
                     Layout.fillWidth: true
                     Layout.fillHeight: visible
                     onOpenGroup: id => root.openGroup(id)
@@ -1635,10 +2411,63 @@ ShellRoot {
                     onTileGroups: (source, target) => root.tileGroups(source, target)
                     onDismissed: root.closeDrawer()
                 }
+                // The picked panel, in the list's place.
+                Item {
+                    id: panelArea
+                    visible: root.page === "apps" && root.drawerPanelActive
+                    Layout.fillWidth: true; Layout.fillHeight: visible
+                    clip: true
+                    Loader {
+                        id: panelLoader
+                        anchors.fill: parent
+                        active: root.drawerPanelPath !== ""
+                        sourceComponent: Item {
+                            readonly property alias runtime: panelRuntime
+                            Owl.OwlRuntime {
+                                id: panelRuntime
+                                file: root.drawerPanelPath
+                                // The home screen (its apps, open(), ask), named through root:
+                                // "home: home" here would be the runtime's own property.
+                                home: root.homeScreen
+                                status: MobileStatus
+                                active: root.page === "apps" && motion.progress > 0
+                                fullView: true
+                                cols: 6
+                                rows: Math.max(1, Math.round(6 * panelView.height / Math.max(1, panelView.width)))
+                                tileWidth: panelView.width
+                                tileHeight: panelView.height
+                                screenWidth: panelView.width
+                                screenHeight: panelView.height
+                                query: root.appQuery
+                                onFrame: panelView.frame()
+                            }
+                            Owl.OwlView {
+                                id: panelView
+                                anchors.fill: parent
+                                enabled: motion.settledOpen
+                                tree: panelRuntime.tree
+                                bridge: ({
+                                    dispatch: (id, args) => panelRuntime.dispatch(id, args),
+                                    draw: (key, w, h) => panelRuntime.draw(key, w, h),
+                                    image: src => panelRuntime.image(src),
+                                    action: (name, args) => panelRuntime.userAction(name, args),
+                                    report: message => panelRuntime.report(message)
+                                })
+                                host: home
+                                overlay: panelArea
+                                longPresses: true
+                                colors: panelRuntime.viewColors
+                                fontFamily: MobileTheme.fontFamily
+                                iconFamily: MobileTheme.fontFamily
+                                corners: MobileTheme.square ? 0 : 1
+                            }
+                        }
+                    }
+                }
                 Flickable {
                     id: appList
                     enabled: motion.settledOpen
-                    visible: root.page === "apps"
+                    visible: root.page === "apps" && !root.drawerPanelActive
                     Layout.fillWidth: true; Layout.fillHeight: visible
                     clip: true; contentHeight: contents.height
                     // Android 12's stretch at the ends. A drag past an end
@@ -1678,30 +2507,108 @@ ShellRoot {
                             origin.y: (appList.absorb > 0 ? appList.absorbAtTop : appList.verticalOvershoot < 0) ? 0 : contents.height
                             yScale: 1 + appList.stretch
                         }
+                        TouchTextField {
+                            id: appSearch
+                            visible: root.page === "apps" && !MobileTheme.framed; width: parent.width; implicitHeight: 50
+                            font.family: MobileTheme.fontFamily
+                            placeholderText: "search apps"
+                            color: MobileTheme.foreground; placeholderTextColor: MobileTheme.secondary
+                            background: Rectangle {
+                                radius: MobileTheme.radius(10)
+                                color: MobileTheme.framed ? MobileTheme.glass : MobileTheme.surface
+                                border.width: MobileTheme.framed ? 2 : 1
+                                border.color: root.appSearching ? MobileTheme.accent : (MobileTheme.framed ? MobileTheme.outline : MobileTheme.muted)
+                            }
+                            editing: root.appSearching
+                            onEditingRequested: {
+                                root.appSearching = true;
+                                appSearch.forceActiveFocus(Qt.MouseFocusReason);
+                                root.keyboard("show");
+                            }
+                            onTextChanged: if (!MobileTheme.framed) root.appQuery = text
+                            onAccepted: root.searchAccepted()
+                        }
+                        // What was typed, as a question for the agent.
+                        Rectangle {
+                            visible: root.page === "apps" && root.agent !== null && root.appQuery.trim().length > 0
+                            width: parent.width; height: 48
+                            radius: MobileTheme.radius(10)
+                            color: askTap.pressed ? MobileTheme.muted : (MobileTheme.framed ? MobileTheme.glass : MobileTheme.surface)
+                            border.width: MobileTheme.framed ? 2 : 1
+                            border.color: askTap.pressed ? MobileTheme.accent : (MobileTheme.framed ? MobileTheme.outline : MobileTheme.muted)
+                            Text {
+                                id: askLabel
+                                anchors.left: parent.left; anchors.leftMargin: 14; anchors.verticalCenter: parent.verticalCenter
+                                text: "ask " + (root.agent ? root.agent.name.toLowerCase() : "") + " ›"; color: MobileTheme.accent
+                                font.family: MobileTheme.fontFamily; font.pixelSize: 14; font.bold: true
+                            }
+                            Text {
+                                anchors.left: askLabel.right; anchors.leftMargin: 10; anchors.right: parent.right; anchors.rightMargin: 14
+                                anchors.verticalCenter: parent.verticalCenter
+                                text: root.appQuery.trim(); textFormat: Text.PlainText; elide: Text.ElideRight
+                                color: MobileTheme.foreground; font.family: MobileTheme.fontFamily; font.pixelSize: 14
+                            }
+                            TapHandler { id: askTap; onTapped: root.askAgent(root.appQuery) }
+                        }
                         RowLayout {
-                            visible: root.page === "apps"; width: parent.width; spacing: 12
+                            visible: root.page === "apps" && root.appQuery.length === 0 && !MobileTheme.framed; width: parent.width; spacing: 12
                             TouchButton { id: terminalButton; Layout.fillWidth: true; label: ">_  Terminal"; selected: true; onClicked: root.terminal(terminalButton) }
                             TouchButton { id: settingsButton; Layout.fillWidth: true; label: "Settings"; onClicked: root.openSettings("home", settingsButton) }
                         }
-                        GridLayout {
-                            width: parent.width; columns: 3; columnSpacing: 12; rowSpacing: 24
-                            Repeater {
-                                model: root.apps
-                                Item {
-                                    required property var modelData
-                                    Layout.fillWidth: true; Layout.preferredWidth: 1; implicitHeight: 116
-                                    AppIcon {
-                                        id: appTile
-                                        anchors.horizontalCenter: parent.horizontalCenter; width: 66; height: 66
-                                        icon: modelData.icon || ""; name: modelData.name || ""; pressed: appTap.pressed
-                                    }
-                                    Text { font.family: MobileTheme.fontFamily; anchors { top: parent.top; topMargin: 80; left: parent.left; right: parent.right } text: modelData.name; textFormat: Text.PlainText; color: MobileTheme.foreground; font.pixelSize: 13; horizontalAlignment: Text.AlignHCenter; wrapMode: Text.WordWrap; maximumLineCount: 2; elide: Text.ElideRight }
-                                    // A long press puts the app on the home screen.
-                                    TapHandler {
-                                        id: appTap
-                                        longPressThreshold: 0.5
-                                        onTapped: root.launch(modelData, appTile, appTile.found ? appTile.source : "")
-                                        onLongPressed: { home.addApp(modelData.id); root.closeDrawer(); }
+                        // One grid in the classic style; the framed one has
+                        // omalauncher's denser grid in sections.
+                        Repeater {
+                            model: MobileTheme.framed
+                                ? [{ title: "linux", apps: root.shownLinuxApps }, { title: "android", apps: root.shownAndroidApps }]
+                                    .filter(section => section.apps.length > 0)
+                                : [{ title: "", apps: root.shownApps }]
+                            Column {
+                                id: section
+                                required property var modelData
+                                width: contents.width; spacing: 10
+                                Text {
+                                    visible: MobileTheme.framed
+                                    text: section.modelData.title; color: MobileTheme.secondary
+                                    font.family: MobileTheme.fontFamily; font.pixelSize: 12
+                                }
+                                GridLayout {
+                                    // Framed: its own width, so a section shorter than a
+                                    // row keeps the grid's spacing (two Android apps were
+                                    // spread across the whole row, October 19).
+                                    width: MobileTheme.framed ? implicitWidth : parent.width
+                                    columns: MobileTheme.framed ? 5 : 3
+                                    columnSpacing: MobileTheme.framed ? 6 : 12; rowSpacing: MobileTheme.framed ? 12 : 24
+                                    Repeater {
+                                        model: section.modelData.apps
+                                        Item {
+                                            required property var modelData
+                                            // Framed: fixed cells, so a short search result
+                                            // keeps the grid's spacing.
+                                            Layout.fillWidth: !MobileTheme.framed
+                                            Layout.preferredWidth: MobileTheme.framed ? (contents.width - 4 * 6) / 5 : 1
+                                            implicitHeight: MobileTheme.framed ? 88 : 116
+                                            AppIcon {
+                                                id: appTile
+                                                anchors.horizontalCenter: parent.horizontalCenter
+                                                width: MobileTheme.framed ? 54 : 66; height: width
+                                                icon: modelData.icon || ""; name: modelData.name || ""; pressed: appTap.pressed
+                                                framed: MobileTheme.framed; mono: MobileTheme.monoIcons
+                                            }
+                                            Text {
+                                                font.family: MobileTheme.fontFamily
+                                                anchors { top: parent.top; topMargin: appTile.height + (MobileTheme.framed ? 6 : 14); left: parent.left; right: parent.right }
+                                                text: modelData.name; textFormat: Text.PlainText; color: MobileTheme.foreground
+                                                font.pixelSize: MobileTheme.framed ? 11 : 13
+                                                horizontalAlignment: Text.AlignHCenter; wrapMode: Text.WordWrap; maximumLineCount: 2; elide: Text.ElideRight
+                                            }
+                                            // A long press puts the app on the home screen.
+                                            TapHandler {
+                                                id: appTap
+                                                longPressThreshold: 0.5
+                                                onTapped: root.launch(modelData, appTile, appTile.found ? appTile.source : "")
+                                                onLongPressed: { home.addApp(modelData.id); root.closeDrawer(); }
+                                            }
+                                        }
                                     }
                                 }
                             }
@@ -1713,7 +2620,8 @@ ShellRoot {
                 anchors.fill: parent
                 available: root.page === "apps" && motion.progress > 0.05 && !motion.dragging
                 atTop: root.page === "spaces" || appList.atYBeginning
-                headerBottom: 24 + 88
+                headerBottom: 24 + drawerHeader.implicitHeight
+                claimAtTop: 7
                 blocked: root.page === "spaces" && overview.heldId !== 0
                 onStarted: motion.begin()
                 onMoved: (distance, velocity) => motion.update(-Math.max(0, distance), -velocity)
@@ -1733,6 +2641,41 @@ ShellRoot {
                 font.pixelSize: 15
             }
         }
+        // The snapshots' textures (root.snapshots), in the morph's window,
+        // which samples them. Nearly clear and a pixel big, so each copies
+        // as it is taken (in a hidden item it would wait for the morph, and
+        // copy whatever the screen copy shows by then).
+        Item {
+            width: 1
+            height: 1
+            opacity: 0.004
+            Repeater {
+                id: snapshotPool
+                model: 6
+                ShaderEffectSource {
+                    width: 1
+                    height: 1
+                    live: false
+                    smooth: true
+                    mipmap: true
+                }
+            }
+        }
+        AppMorph {
+            id: appMorph
+            anchors.fill: parent
+            z: 5
+            windowRect: Qt.rect(launchZoom.tileX, launchZoom.tileY, launchZoom.tileW, launchZoom.tileH)
+            windowRadius: MobileTheme.radius(8)
+            onGrown: root.morphGrown()
+            onShrunk: {
+                if (root.closingIntoIcon) {
+                    root.closingIntoIcon = false;
+                    root.finishHome();
+                }
+                overview.hideFront = false;
+            }
+        }
         Item {
             id: launchZoom
             anchors.fill: parent
@@ -1744,21 +2687,20 @@ ShellRoot {
             property real iy: 0
             property real iw: 70
             property real ih: 70
-            property string icon: ""
-            property string letter: ""
             property var startedAddresses: []
             readonly property real tileX: overview.tileGap
             readonly property real tileY: overview.tileGap
             readonly property real tileW: Math.max(1, width - overview.tileGap * 2)
             readonly property real tileH: Math.max(1, height - overview.tileGap * 2)
-            function beginAt(x, y, w, h, iconSource, glyph) {
+            // A plain surface growing out of the icon (no icon of its own:
+            // one in its middle looked off, October 21).
+            function beginAt(x, y, w, h) {
+                growAnim.duration = Math.max(1, root.motionMs(400));
                 const tops = Hyprland.toplevels.values;
                 const found = [];
                 for (let i = 0; i < tops.length; i++) found.push(String(tops[i].address));
                 startedAddresses = found;
                 ix = x; iy = y; iw = Math.max(1, w); ih = Math.max(1, h);
-                icon = iconSource || "";
-                letter = glyph || "";
                 launchZoom.fade = 1;
                 launchZoom.t = 0;
                 fadeAnim.stop();
@@ -1784,7 +2726,8 @@ ShellRoot {
                 if (fadeAnim.running || t < 0.05) return;
                 fadeAnim.start();
             }
-            NumberAnimation { id: growAnim; target: launchZoom; property: "t"; to: 1; duration: 320; easing.type: Easing.OutCubic }
+            // Android's emphasized curve (as AppMorph's), at the chosen pace.
+            NumberAnimation { id: growAnim; target: launchZoom; property: "t"; to: 1; duration: 400; easing.type: Easing.BezierSpline; easing.bezierCurve: [0.2, 0, 0, 1, 1, 1] }
             NumberAnimation { id: fadeAnim; target: launchZoom; property: "fade"; to: 0; duration: 80; easing.type: Easing.OutCubic; onFinished: launchZoom.t = 0 }
             // The new window exists before it has painted. Hold the cover
             // until that first picture is up, then let it show through.
@@ -1806,26 +2749,10 @@ ShellRoot {
                 y: launchZoom.iy + (launchZoom.tileY - launchZoom.iy) * launchZoom.t
                 width: launchZoom.iw + (launchZoom.tileW - launchZoom.iw) * launchZoom.t
                 height: launchZoom.ih + (launchZoom.tileH - launchZoom.ih) * launchZoom.t
-                radius: MobileTheme.radius(21) + (MobileTheme.radius(8) - MobileTheme.radius(21)) * launchZoom.t
-                color: MobileTheme.surface
+                radius: MobileTheme.radius(launchZoom.iw * 0.16) + (MobileTheme.radius(8) - MobileTheme.radius(launchZoom.iw * 0.16)) * launchZoom.t
+                // Clear at the icon, so it starts as the home icon itself.
+                color: Qt.rgba(MobileTheme.surface.r, MobileTheme.surface.g, MobileTheme.surface.b, Math.min(1, launchZoom.t * 4))
                 opacity: launchZoom.fade
-                Image {
-                    anchors.centerIn: parent
-                    width: 40 + 24 * launchZoom.t
-                    height: width
-                    source: launchZoom.icon
-                    fillMode: Image.PreserveAspectFit
-                    visible: status === Image.Ready
-                }
-                Text {
-                    anchors.centerIn: parent
-                    visible: !parent.children[0].visible
-                    text: launchZoom.letter
-                    color: MobileTheme.accent
-                    font.family: MobileTheme.fontFamily
-                    font.pixelSize: 28 + 16 * launchZoom.t
-                    font.bold: true
-                }
             }
         }
     }
@@ -1911,4 +2838,6 @@ ShellRoot {
             onStreamFinished: { try { root.screenRecording = JSON.parse(this.text).recording === true; } catch (e) {} }
         }
     }
+    // A car connecting picks the music up again (CarResume.qml).
+    CarResume {}
 }

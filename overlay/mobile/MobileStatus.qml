@@ -115,12 +115,16 @@ Singleton {
         sampleCommand: [Quickshell.env("HOME") + "/.local/bin/omarchy-mobile-bluetooth"]
         // BlueZ signals power, connection and pairing changes on the system bus.
         eventCommand: ["dbus-monitor", "--system", "type='signal',sender='org.bluez'"]
-        pollInterval: 30000
+        pollInterval: 120000
     }
     StatusProbe {
         id: volumeProbe
         sampleCommand: [Quickshell.env("HOME") + "/.local/bin/omarchy-mobile-volume"]
-        pollInterval: 10000
+        // Shown only in the shade, which reads it as it opens and every 5 s
+        // while open; changes made elsewhere reach VolumeOsd (its own pactl
+        // watch). A status costs 0.1 CPU-s (pw-dump and wpctl), which a 10 s
+        // poll spent around the clock (October 21).
+        pollInterval: 600000
     }
     StatusProbe {
         id: statsProbe

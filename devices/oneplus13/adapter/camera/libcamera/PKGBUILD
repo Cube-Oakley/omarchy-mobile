@@ -1,0 +1,111 @@
+# libcamera for the OnePlus 13: the OnePlus 7 Pro series (0001-0021), the
+# Pixel 7 Pro's 0022-0025 and 0026-0027 for the four sensors, with tuning files
+# for the four cameras (identity colour matrices until a calibration).
+# Build on the phone with scripts/phone-libcamera-package.sh; meson and Jinja2
+# may come from PyPI (MESON=/var/tmp/pydeps/bin/meson) when the system's are
+# missing. Rollback: pacman -R libcamera-oneplus13.
+pkgname=libcamera-oneplus13
+pkgver=0.7.2
+pkgrel=3
+pkgdesc='Linux camera framework, with the OnePlus 13 camera helpers, autofocus and fixes'
+arch=(aarch64)
+url='https://libcamera.org/'
+license=('LGPL-2.1-or-later' 'GPL-2.0-or-later')
+depends=(gcc-libs glibc gnutls libevent libglvnd libjpeg-turbo libtiff libyaml systemd-libs)
+makedepends=(ninja python-ply python-yaml)
+provides=("libcamera=$pkgver" "libcamera-ipa=$pkgver" "libcamera-tools=$pkgver"
+          'libcamera.so=0.7-64' 'libcamera-base.so=0.7-64')
+conflicts=(libcamera libcamera-ipa libcamera-tools)
+# Stripping after install would invalidate the IPA module signatures, and
+# unsigned IPA modules run out of process.
+options=(!strip !debug)
+source=("https://gitlab.freedesktop.org/camera/libcamera/-/archive/v$pkgver/libcamera-v$pkgver.tar.gz"
+        0001-libcamera-simple-Enable-softISP-for-the-Pinephone.patch
+        0002-libcamera-simple-Skip-hwISP-formats-if-swISP-is-acti.patch
+        0003-libcamera-add-Samsung-S5K3M5-sensor-data.patch
+        0004-libcamera-add-Sony-IMX586-sensor-data.patch
+        0005-libcamera-software-isp-add-contrast-autofocus.patch
+        0006-libcamera-add-Sony-IMX481-sensor-data.patch
+        0007-libcamera-add-Sony-IMX471-sensor-data.patch
+        0008-libcamera-software-isp-responsive-3a-and-af-windows.patch
+        0009-libcamera-software-isp-preserve-requested-agc-state.patch
+        0010-libcamera-software-isp-tighten-automatic-controls.patch
+        0011-libcamera-dma-buf-allocator-fall-back-to-the-system-heap.patch
+        0012-libcamera-software-isp-gather-GPU-statistics-over-the-visible-input.patch
+        0013-libcamera-software-isp-let-the-lens-settle-before-autofocus-samples.patch
+        0014-libcamera-software-isp-take-contrast-and-saturation-defaults-from-tuning.patch
+        0015-libcamera-software-isp-keep-exposure-and-white-balance-across-configurations.patch
+        0016-libcamera-software-isp-fit-the-autofocus-peak-between-fine-samples.patch
+        0017-libcamera-software-isp-keep-focus-across-configurations.patch
+        0018-libcamera-software-isp-keep-highlights-with-exposure-headroom-and-digital-gain.patch
+        0019-libcamera-software-isp-keep-highlights-clipped-in-every-channel-white.patch
+        0020-libcamera-software-isp-steadier-continuous-autofocus.patch
+        0021-libcamera-software-isp-start-autofocus-scans-on-settled-exposure.patch
+        0022-libcamera-simple-Add-the-Pixel-7-Pro-cameras.patch
+        0023-libcamera-add-the-Pixel-7-Pro-sensor-data.patch
+        0024-libcamera-software-isp-low-light-digital-gain.patch
+        0025-libcamera-simple-accept-a-near-sensor-configuration.patch
+        0026-libcamera-add-the-OnePlus-13-sensor-data.patch
+        0027-correct-imx615-analogue-gain.patch
+        lyt808.yaml
+        lyt600.yaml
+        imx615.yaml
+        s5kjn5.yaml)
+sha512sums=('b317cdc96f61682ee0bf26dfb7c4d6441db9a9c5b93ab53528121a8cd44862b3d59cbaa3881bb0837e3e381564c184c7b742124aef4267eea754c6083de353c1'
+            'eef5e38efc874f2049d17f08b04d9f21c3e4616f66873358cd2c446e651f78d6952ae25ee13a6ef917e3f85bc7b6a6991152e42c8efd8c7f5bff69829a518826'
+            '191dfa09cfd08bcdf0d0d07410d17af590cf78b8bc8f8b7587fd2dc1c645a9ca07f2926b5d98381c011319b1f4e1d6195dd0d6dba65fd8c723882e6be0d6117d'
+            '7493ea7a9d654b122c8f077e26b4fd8ad6036cba615572f2b13309bd7cf1347204fffdfe9bec66a5c4c1fd2ebd4bdb4e88e7b140e433622e70be96f9aaf10952'
+            '5175312b79827ad3a87d5c5a1d1a8e23680bcd789d5d522f07943bcc7750a885f9639a8758e78505e66e6ff1a4f7bb1e0553f3bc318bfe5307514be68a5ad7dc'
+            '3dbc7aa9fba65798c26569b612545d501484417a06d408d9af0a63bb9f2b9a8c93ec3f0967e3153f01043944e8e58ec1d94f092d6ab233a10b7d9d0c37c6b73d'
+            '81582b83d865d364544fc845f2c02c319aa97c3a4c92b602772cf9c80351cf0bb65c91623c7caad2d6d16f621596f30ec0d4d515d9e3ab5118b4d57508dbb600'
+            '553c1fecc04c85ae08fbcab16d64bbaa52e3df6f27d68e8cb755db423a045e18810a91e734ee0647e28255d6a54cd6c1ec80d171e95af8f618ad58cb7207e7ad'
+            '1f8b92c20d49274118f8658d17b126c9fabc3fa130ef2a3008749e692bb402d21226d755d46118ba1d702174040df67bea967795fee527c77aa5112c82223dbd'
+            '9ac3ff1edbbb7de39f49551b0a3ff8650a969df20e4d7f30add9723bfffe3b2112d7fc7a0544c5b207c6bd869035cd8a8dfac3371b06990f1cdaef5aa6afef61'
+            '5a0814183ce5dcfa3d4bb890247207cd38c0e0acb6be18a279a38e20622f9f87bb51b3ec90bd5eae1a9d3c7a5fbf82029e49b9f07f74b729f858a27a86bef193'
+            '6d79fa3db881746dd5eeee4eb667239e704f271578b036b6756cb048e0ed0ae2dd499f97a0ec84ef15b27c54a3057674e282d3fbc047bc81975cbd55506ca02b'
+            'e1ac858250c8363521b0d0705388ae08d8843a01db1379e56b327d8b101650172cd41321f0d9f76c5a3583cdda829910d915073b85ee8e3937394ec19a5bffd3'
+            '8abdb92c3d04b5aee5fd3f2f7bfab22240cc67adb910c00b2eded6995d37e132bcae5b4a6ea995b613310763ed9ee83523ee67450c8304f1f057d3448295ef2a'
+            'f53389c598e0bad7f09862f6031ef9c4a7e3d62e6cb66a2d3df1d24019b774cb253ab3ed31d1e45fe42b788b3011c000451e778486cd631056563452eb21bd7d'
+            'fd97ba5506a3d17b7884b166d0903f6dd9c2ee1917c650f3822d289e1f2c496e3d2f5268e0a6260339d442107692a0588e356cfe2ffb76cdaf72fcc49e6520fd'
+            '5b04e0a02a640c6f5f6a5e122c578e5f99143c43e2706fb932056f3d938e33a841d049dfa5d10ca2ed6e99de504bd7a7ffac5f38afa6ce55971f6190d5e1db07'
+            'e95bd9bec482efc6e065a05e8663dd88e07e181f828a3d24134021d02da8eda473edc1d77c320d348d27bb02c121a849cc7539dc0375593fbd2cc5e8cedbed7e'
+            'a63cf1c28ae62bccedfbd9998f237708ce1d36910d178bd981d433c4830e3a25a51b8105e4212780b6f54d11beab0a28b12a244eb6a0bdd0bc240e97641657b0'
+            '057f14a66078084bdb9799fd535f7f8d3b832bff6518c3de0be3811e6df4707a26cd8e858050301d5cc2ec8eecec88c89a8f74f94d09891835c7c0a93237fecf'
+            'aed89e39dc6f4e85c8a828ff2a7787ffc2afeacd91e3b39cc5692ba5eafb906dbfa5e5dd42a4bf1aca4f5679dd97778e806391a288485ce37e7bf239de6538d7'
+            'bf969357e4f5c62a69d822e883b735ed726b3d1bae7bad04b5594a3f2aed8f70253177342fbb67bb2b3b0cb9c87ccd9844e57d8785a38c72917f72935facc068'
+            '377f7dbd7ded40d0cd83e049e1d4558fc096cdde6d6c6f3c33858adf505fc5a3163ad284caf64e521ad5ebaf23379446e5d7c164d34766ae89b3e577fe80e70b'
+            '59082eaffd7d7116a7e1270702381db4b12a956d00e082a5f1dcbc2acb0f50d5679d6174f07743dc5d4ec5c97325dfc85b024a051d517670ca7af275d36f324b'
+            'c2dbd66b066d30d5d82d51eb819aa684d941cf6011d9ab0936cd14e931d3f0adff0fc020a5c927e2ca95f84a8151d0959f4581c6d95bb2eba5d1421e6f07fb97'
+            'bccc051789b157aaaa794a1ebc2f8b445318a7288fc078b898dd36b3c06220eb1ae0bdb193e2701b91f625e0531c6f273150e09ee7853dd3610e61fe9ac4035a'
+            'bdea0f7aa9162a457f7cbafda16a7d472c41ac2807a3faf8a90fb5599d4c25e703255813f2af5b1b64fdbbf9e0d1f8e10097287721b1e2101c32f7c3bf4441ec'
+            '1d55536baddc191a59541631a842b397247db03ff5ae8cb8056777ee98e41b7e9be62a90db571b81fb821b05e98003150bf92a99095f51a263e38e58d575b070'
+            '3d46d1199884b8cc39264535c0373ff84670604255ebfe0462ecdfaee01c9da0ebec43c185e0b9221ff7433e5ffa265cbc98a375d943f78139d1e3425b68de72'
+            '4c7c4f9cdfbe9be4ff4d3cd83873a8d3ee52fd72e5f7b2c90b47565f7b67332483721bd957e10ac80fe8ccd55866c5a8311ab0e6c135f4079dad57d973c64998'
+            'ce90acd5140ad665f5709128cb4565266403097be6dd52b19084651302662d2fa21e2f915e09b7db2f16cf35e674f6d74cdfdea0be4ddca68a811744ab600a12'
+            '6fe96884d9af04c9ae199108913c3281c61175c4112bfd880949aff15b64745ff0a20dea52ebf75b3f0296e47308eaadc2436b60c28eaed73530b4dfb7f17ced')
+
+prepare() {
+  cd libcamera-v$pkgver
+  local patch
+  for patch in "${source[@]}"; do
+    [[ $patch == 00*.patch ]] || continue
+    patch -p1 -s --no-backup-if-mismatch < "$srcdir/$patch"
+  done
+}
+
+build() {
+  "${MESON:-meson}" setup --prefix /usr --libexecdir lib --sbindir bin \
+    --buildtype plain --wrap-mode nodownload -Db_pie=true \
+    libcamera-v$pkgver build \
+    -Dpipelines=simple,uvcvideo -Dipas=simple \
+    -Dcam=enabled -Dcam-output-kms=disabled -Dcam-output-sdl2=disabled \
+    -Dqcam=disabled -Dgstreamer=disabled -Dpycamera=disabled \
+    -Ddocumentation=disabled -Dlc-compliance=disabled -Dtracing=disabled \
+    -Dv4l2=false -Dtest=false -Dwerror=false
+  "${MESON:-meson}" compile -C build -j "${BUILD_JOBS:-$(nproc)}"
+}
+
+package() {
+  "${MESON:-meson}" install -C build --destdir "$pkgdir"
+  install -Dm644 -t "$pkgdir/usr/share/libcamera/ipa/simple" lyt808.yaml lyt600.yaml imx615.yaml s5kjn5.yaml
+}

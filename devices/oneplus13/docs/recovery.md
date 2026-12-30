@@ -1,11 +1,19 @@
 # Stock recovery preparation — October 11, 2026
 
-**Current native checkpoint:** `boot_a` contains the verified probe 20 PCIe/DWC
+> **Historical test record.** These operations can permanently erase data,
+> replace Android's boot slot and leave the phone unbootable. The partition
+> layout differs from Omamobile's. Do not replay the commands on another
+> phone. No images, personal backups, keys or calibration files are included.
+
+The [last entry](#back-to-stock-october-25) records the return to OxygenOS
+on October 25. The intermediate state below dates from October 12.
+
+**Native checkpoint at the time** — `boot_a` contains the verified probe 20 PCIe/DWC
 MSI/UART-alias revision with native station Wi-Fi and experimental Bluetooth;
 the installed ext4 root boots directly. Slot A success is marked and
 confirmed by fastboot. Stock `vbmeta_a` remains byte-identical. The stock Android
 observations below are historical; do not boot stock recovery and format data.
-See the final section for the tested native image and recovery path.
+See the installation checkpoint below for the tested native image.
 
 The CPH2655 bootloader is unlocked. Both Android boot properties and fastboot
 confirm it; stock Android still boots on slot A, with region `US`, project
@@ -137,12 +145,11 @@ kernel with a Magisk-patched generic ramdisk; Android booted, but root did not
 initialize. This is consistent with the installed separate init_boot supplying
 the ramdisk. It does not establish that an arbitrary Linux image can boot.
 
-The owner explicitly authorized device flashing with recoverability preserved.
 Magisk v30.7 was downloaded from its official GitHub release, its release digest
 checked, and the authenticated stock init_boot patched on this same handset.
 Patch options kept verity and force encryption and did not change VBMeta flags.
 At that checkpoint only `init_boot_a` was flashed. Android completed boot, Magisk reports 30.7,
-and its daemon is running. After a separate explicit approval, the Shell root
+and its daemon is running. The Shell root
 grant was enabled and `/debug_ramdisk/su -c id` returned uid 0. The binary is
 outside the normal ADB PATH.
 
@@ -166,9 +173,101 @@ with Magisk absent from the process list. Do not relock the bootloader or
 restore factory/NV partitions as part of that operation. Removing root will
 remove the privileged read path needed for the remaining capture work.
 
+## Stock Android run, root backup and restore — October 14
+
+For a call-audio reference (see
+[voice calls](voice-calls.md)) stock OxygenOS ran once more and the native
+root was restored afterwards. Everything below was exercised end to end.
+
+- **Stock from RAM no longer works** with Linux in `boot_a`: `fastboot boot`
+  of the exact stock `boot` returned to the fastboot menu, and the October 11
+  combined image booted `boot_a` (Linux) instead.
+- **Backup** (running Linux, 8.8 GB used): `tar --xattrs
+  --xattrs-include='*' --acls --numeric-owner --one-file-system -cpf - .` from
+  `/`, `zstd -T6 -3`, streamed over SSH to `out/root-backup-20261014/` (3.5 GB,
+  hashed on both ends, 132,912 entries on the phone and in the archive), plus
+  `dumpe2fs -h` of `sda15`.
+- **Stock boot**: `op13-boot.py flash` of the exact stock `boot` (hash
+  `verified locally`) to `boot_a`. Stock found userdata unreadable and its recovery
+  offered "Format data"; formatting is what lets stock start, and it erases
+  only userdata. `init_boot_a` still held the Magisk image (`verified locally`), so
+  stock came up rooted after the setup wizard (USB debugging authorized by the
+  owner, Magisk app installed).
+- **Back to Linux**: `adb reboot bootloader`, `op13-boot.py flash` of image 78
+  (`verified locally`). With no ext4 root it stops after 15 s and returns to fastboot
+  (`native-persistent-start` never formats), so the restore ran in the RAM
+  probe 17 image (`out/native-probe17/boot.img`, `verified locally`): kill its
+  reboot-deadline subshell first (the parent of the `sleep 180`, then the
+  sleep), fetch the toolkit from `scripts/make-restore-tools.sh` (mkfs, fsck,
+  GNU tar and zstd with their libraries from the backup, run through the
+  bundled loader) with busybox `nc` (the laptop's firewall blocks inbound
+  HTTP), `blockdev --setrw` only `sda` and `sda15`, then `mkfs.ext4 -F -t ext4
+  -L omarchy-op13 -U <original UUID> -m 1 -N 1048576 -E
+  nodiscard,lazy_itable_init=1,lazy_journal_init=1 /dev/sda15` (the
+  installer's options), mount, and `nc -l | zstd -dc | tar --xattrs
+  --xattrs-include='*' --acls --numeric-owner -xpf - -C /mnt/r` fed from the
+  laptop (36 MB/s). Result: tar exit 0, 132,912 entries, `e2fsck -fn` clean,
+  normal boot with desktop, Wi-Fi and modem; slot A re-marked successful with
+  `mark-boot-successful.py` (flashing `boot_a` clears it).
+
+A fresh backup with the same method, October 15 (after the camera clock,
+DDR floor, usbtemp guard and libcamera 0.7.2-3 changes):
+`out/root-backup-20261015/` (3.54 GB, hash `verified locally` on both ends, 133,259
+entries on the phone and in the archive).
+
+Second stock run, October 15 (DDR sleep votes and the 5 GHz hotspot, see
+[power](power.md) and [wireless](wireless.md)), restored from that backup the
+same way: 97 s at 36.6 MB/s, tar exit 0, 133,259 entries, `fsck.ext4 -fn`
+clean. Differences from the first run:
+
+- `boot_a` still held stock's boot during the restore, so probe 17 left with
+  its `/bin/reboot-bootloader` (straight to fastboot, never into stock with
+  an ext4 userdata), then `op13-boot.py flash` of image 78 and
+  `mark-boot-successful.py`.
+- `make-restore-tools.sh` now extracts all of e2fsprogs' hard-linked names
+  (`mkfs.ext4` is a hard link to `mkfs.ext3` in the archive, and tar cannot
+  create it alone).
+- The backup carried a `wifi-starting` marker left by the deliberate
+  no-Wi-Fi test boot, so the first restored boot skipped Wi-Fi (and
+  NetworkManager). Check `/var/lib/omarchy-mobile/oneplus13/` before a
+  backup; clear a marker you set yourself.
+
+Third stock run, October 18 (the stock camera's Hi-Res session,
+[camera algorithms](camera-algorithms.md)):
+
+- **Backup**: the root had grown to 91 GB, 53 GB of it probe archives in
+  `/root/op13-dev/cdsp-probe-20261016`, so the backup (same method, `/tmp`'s
+  contents left out) was 50.8 GB and took 22 minutes:
+  `out/root-backup-20261018/`, hash matching on both ends, 203,326 entries
+  in the archive and on the phone (less two sockets tar skips).
+- **Stock**: `op13-boot.py flash` of stock `boot`, Format data, the setup
+  wizard and USB debugging by the owner. `adb shell` answered "closed" to
+  every command until the phone was set up and unlocked. Magisk (still in
+  `init_boot_a`) gave root after `adb install` of its app. A Magisk module
+  (`scripts/camera-stock/stock-trace/camxlog`) put a
+  `camxoverridesettings.txt` into `/vendor/etc/camera` for CamX's verbose
+  log after one reboot. The on-phone logger (`stock-trace/cap.sh`, logcat and
+  camera service dumps while a camera is open) covered an unplugged outdoor
+  camera test.
+- **Restore**: as before, in probe 17, but fed from the laptop without the
+  probe archives (`tar --delete` of that folder in the stream, 17 GB sent at
+  about 34 MB/s): tar exit 0, 194,732 entries (the archive's less the
+  folder's 8,594), `fsck.ext4 -fn` clean, 30.8 GB used. The archives are
+  on the laptop now (`out/op13-lab-archive/cdsp-probe-20261016/`); the
+  camera test harness went back to the phone at its old path (54 MB). Then
+  `/bin/reboot-bootloader`, `op13-boot.py flash` of image test108
+  (`verified locally`) and `mark-boot-successful.py`.
+- Keep big lab output on the laptop: a 30 GB root restores in a third of
+  the time. Later the same day another 4.6 GB went the same way
+  (`out/op13-lab-archive/op13-dev-1018/`: Waydroid's spare image copies and
+  sysroot tars, two GPU hang dumps, video and camera-quality test sets,
+  Hi-Res samples and verbose probe logs); the root is 27 GB now.
+
+These tests used a dedicated development handset. Keep all local backups
+and diagnostic output private.
+
 ## Native installation checkpoint, October 12
 
-The owner authorized all required flashing on this dedicated project handset.
 Android userdata (`sda15`, 493,792,325,632 bytes) now contains the native ext4
 root, label `omarchy-op13`. The stock photos were independently backed up
 before unlocking. Native installation verified a remounted 16 MiB write,
@@ -229,10 +328,9 @@ returned to fastboot, while RAM boot succeeds. It retains the probe 20 module
 ABI. Stock `boot_a` restoration is verified by full partition readback.
 
 A separate, **unflashed** test changes byte 123 of the exact 64 KiB active
-`vbmeta_a` from 0 to 2, setting only AVB `VERIFICATION_DISABLED`. Automatic
-approval review initially rejected that flash. The owner subsequently approved
-the specific test, but early logs proved that Linux had booted and USB reset
-was the failure. The AVB experiment was abandoned without flashing it.
+`vbmeta_a` from 0 to 2, setting only AVB `VERIFICATION_DISABLED`. Early
+logs proved Linux had booted and the problem was the USB reset. The
+experiment was abandoned without flashing the modified image.
 Stock VBMeta readback remains
 `3f8e42997ebad9db1104af3146060cebe69c8db398620e01330df150d4b73792`.
 The prepared modified file hashes to
@@ -248,7 +346,49 @@ radio firmware or calibration are needed for this proposed experiment.
 
 ### Installed native boot and slot success
 
-The current image is `out/native-persistent22-audio/boot-persistent.img`, SHA256
+The current image (October 18) is `out/native-test108-qrtr/boot-persistent.img`,
+SHA256 `ad01173f1cd1b5e3500539a36c8990a4b332de2f7aef4667da3aeda4b50afa17`:
+probe21 build #165 from `out/linux-op13-stockcam`, the CDSP image below with
+`kernel/qrtr-expedited-port-remove.patch` in the initramfs's `qrtr.ko`
+(cameras open and close in about 0.2 s instead of a second). It was RAM-tested,
+flashed and marked successful. The image before it is
+`out/cdsp-probe/image/boot-persistent.img`, SHA256 `verified locally` (#164: the
+CDSP's reserved memory, [camera algorithms](camera-algorithms.md)). The
+images between October 13 and then are in [status](status.md).
+
+The October 13 image was `out/native-persistent37-camera/boot-persistent.img`,
+SHA256 `fa9c1baf0fada10609278ae29e048e3354340eed6f868bba52886bece403174e`: the
+camera layer (PM8010 rails, CCI controllers, QUP2 GPI DMA, sensor probe
+nodes; [camera plan](camera-plan.md)). Slot A marked successful (October 13).
+The previous image is `out/native-persistent36-torch/boot-persistent.img`,
+SHA256 `1d3d197b2485d46ab1bb060e0071df3c880cf101ff4e019f3cd8416e4cc3767d`: the
+rear torch in the tree ([controls](controls.md)).
+The image before it is `out/native-persistent35-aod/boot-persistent.img`, SHA256
+`8f1d62dfb0de9ad62513a364327a3a77cc72c780393886505aa84f7e15a0c08e`: the
+panel's always-on display mode ([panel](panel.md)).
+The image before it is `out/native-persistent34-nfc/boot-persistent.img`, SHA256
+`f353bc966a88473a98d1ae6f4330c5f99d2b800e72986f4fa4825daba463b119`: the NFC
+controller's power line in the tree ([controls](controls.md)).
+The image before it is `out/native-persistent33-controls/boot-persistent.img`,
+SHA256 `3fec81687d97755c19a91194d6da6731f15c5ffbabf5bf7c3586bc968c3f9861`: the
+alert slider and IR LED in the tree ([controls](controls.md)), and a
+`native-reboot` that clears startup markers on an orderly shutdown.
+The image before it is `out/native-persistent30-idle/boot-persistent.img`, SHA256
+`b80c65bf884b36540abc11ae371b3ff422c5e677e2a9e9cb3e6436d79b41840c`: all of
+upstream's CPU idle states (cluster power-down and APSS collapse), the
+scanout's own memory bandwidth vote and on-demand TE interrupts; see
+[power](power.md).
+The image before it is `out/native-persistent26-modem/boot-persistent.img`, SHA256
+`b5772a2082d9a73eee0c1e4093aaab6a99c02057ae44c63068be4eba499bbf06`: adds the
+IPA node (disabled at boot, enabled with the modem), the interrupt-driven
+touch driver, and a `native-reboot` that stops the modem first and retries
+until the installed root's processes are gone and its mounts are released.
+See [modem](modem.md).
+The image before it is `out/native-persistent23-modem/boot-persistent.img`, SHA256
+`499c58200da0916dd6bc53100bfb398a41fee5837c38b3952b2f8d26686ec88b`: the audio
+image plus the modem's reservations (rmtfs, ramoops, MPSS carveouts) with the
+modem node disabled at boot.
+The image before it is `out/native-persistent22-audio/boot-persistent.img`, SHA256
 `31c8b49bf190b10c5f3b3fcf33814f88e6037fa12deaee5a60601c94daf12c11`, built from
 the `out/linux-op13` tree. It adds audio ([audio](audio.md)) and describes
 Bluetooth in the base tree, so the Bluetooth startup no longer loads the
@@ -328,3 +468,48 @@ hashes. An interrupted start leaves
 it. Reboot removes the retained UART overlay; do not force-unload it.
 Bluetooth initialization, discovery and UI power cycling are tested, but
 accessory pairing/audio remain pending. See [Bluetooth details](bluetooth.md).
+
+## Plan: snapshots and a boot-time recovery menu (October 23)
+
+The owner asked for what Omarchy has on the desktop: when an update goes
+wrong, pick an earlier snapshot before the system boots. There it is btrfs,
+snapper (snapshots around each pacman run) and Limine, with
+limine-snapper-sync listing each snapshot as a boot entry.
+
+What the phone has now: Qualcomm's bootloader (ABL), which we cannot
+replace, boots `boot_a` or `boot_b` and offers fastboot (volume down). Our
+kernel and initramfs are in `boot_a`. The root is ext4 on the 459 GB
+userdata partition (`/dev/sda15`, 58 GB used).
+
+The plan, in three layers:
+
+- **Root snapshots.** The root moves to btrfs: back up the 58 GB to the
+  laptop, make the file system, restore. This is the step that needs care.
+  Then snapper and snap-pac, as on the desktop (Omarchy's `omarchy-snapshot`
+  wraps the same tools).
+- **The menu in our initramfs** (no new bootloader). Holding volume up at
+  power-on shows the snapshots as text on the panel (simpledrm on the
+  bootloader's framebuffer), chosen with the volume keys and power. The
+  initramfs mounts that snapshot as the root. A boot counter adds the
+  automatic case: after two boots that never reached the desktop, it offers
+  the last snapshot that did.
+- **Kernels outside the snapshots.** The kernel is in the boot partition,
+  not the root, so a rollback does not change it. New kernels go to the
+  other slot (A/B), are marked successful only after a good boot
+  (`mark-boot-successful.py`), and the bootloader falls back to the other
+  slot otherwise. The root keeps both kernels' module trees (it already
+  keeps one per release), so a rolled-back root still has the running
+  kernel's modules.
+
+Below all of it stays fastboot: a laptop can RAM-boot or flash a known-good
+image, as long as the bootloader's own partitions are never written.
+Chain-loading U-Boot for a real boot menu works on some Snapdragon phones,
+but nothing shows it on SM8750, so it is not part of the plan. Estimate:
+one to two days, most of it the btrfs move and the menu.
+
+## Back to stock, October 25
+
+The test handset returned to unrooted OxygenOS on October 25. The
+development filesystem stayed in a private backup. Both stock boot images
+were required because the earlier setup also changed `init_boot_a`.
+Formatting userdata erased the Linux installation.

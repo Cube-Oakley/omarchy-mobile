@@ -8,12 +8,14 @@
  	QCOM_BATTMGR_SM8550,
  	QCOM_BATTMGR_X1E80100,
  };
-@@ -895,6 +896,29 @@
+@@ -895,6 +896,32 @@
  	.get_property = qcom_battmgr_bat_get_property,
  };
  
 +/* Stock CPH2655 exposes mixed cell/pack and placeholder optional values.
-+ * Export only the common telemetry verified against Android; no setters. */
++ * Export only the common telemetry verified against Android, and the charge
++ * counter (a real coulomb count in mAh steps: it fell 10 mAh in 361 s at a
++ * measured 88 mA); no setters. */
 +static const enum power_supply_property cph2655_bat_props[] = {
 +	POWER_SUPPLY_PROP_STATUS,
 +	POWER_SUPPLY_PROP_HEALTH,
@@ -25,6 +27,7 @@
 +	POWER_SUPPLY_PROP_TECHNOLOGY,
 +	POWER_SUPPLY_PROP_CYCLE_COUNT,
 +	POWER_SUPPLY_PROP_STATE_OF_HEALTH,
++	POWER_SUPPLY_PROP_CHARGE_COUNTER,
 +};
 +
 +static const struct power_supply_desc cph2655_bat_psy_desc = {
@@ -38,7 +41,7 @@
  static const enum power_supply_property sm8550_bat_props[] = {
  	POWER_SUPPLY_PROP_STATUS,
  	POWER_SUPPLY_PROP_HEALTH,
-@@ -1612,6 +1636,8 @@
+@@ -1612,6 +1639,8 @@
  }
  
  static const struct of_device_id qcom_battmgr_of_variants[] = {
@@ -47,7 +50,7 @@
  	{ .compatible = "qcom,glymur-pmic-glink", .data = (void *)QCOM_BATTMGR_X1E80100 },
  	{ .compatible = "qcom,kaanapali-pmic-glink", .data = (void *)QCOM_BATTMGR_SM8550 },
  	{ .compatible = "qcom,sc8180x-pmic-glink", .data = (void *)QCOM_BATTMGR_SC8280XP },
-@@ -1690,7 +1716,9 @@
+@@ -1690,7 +1719,9 @@
  			return dev_err_probe(dev, PTR_ERR(battmgr->wls_psy),
  					     "failed to register wireless charing power supply\n");
  	} else {

@@ -2,6 +2,7 @@
 
 #include <QDebug>
 #include <QElapsedTimer>
+#include <QFile>
 #include <QRegularExpression>
 #include <QtConcurrent/QtConcurrentMap>
 
@@ -115,6 +116,12 @@ constexpr double kGlareFloorShare = 0.01;
 constexpr float kGlareSafety = 0.8f;
 // ...and never takes more than this share of a pixel.
 constexpr float kGlareMost = 0.85f;
+// Lens shading: the colour part always in full; the brightness part, which
+// lifts the corners' noise with them, in full up to this total gain, falling
+// in log steps to kShadingLeast of it (in stops) at kShadingLeastGain.
+constexpr float kShadingFullGain = 8.0f;
+constexpr float kShadingLeastGain = 64.0f;
+constexpr float kShadingLeast = 0.5f;
 
 template<typename F>
 void parallelRows(int rows, F &&work)
@@ -399,6 +406,155 @@ Matrix3 saturationMatrix(float saturation)
 }
 
 
+// Lens shading correction, from a table installed for the camera model:
+// $OMARCHY_CAMERA_SHADING or /etc/omarchy-mobile/camera/shading, file
+// <model>.txt. The table is per-channel gains on a coarse grid over the
+// sensor:
+//
+//   grid COLUMNS ROWS
+//   frame X0 Y0 X1 Y1     grid coordinates of the frame's left, top, right
+//                         and bottom edges (X1 < X0 for a mirrored readout)
+//   table KELVIN          then red, green (red rows), green (blue rows) and
+//                         blue gains, each ROWS rows of COLUMNS, top first
+//
+// with one or more tables for different light; between two, the gains blend
+// by colour temperature in mireds. A lens darkens its corners and tints
+// them, as light reaches them at a steeper angle; without a table the photo
+// keeps both.
+class Shading
+{
+public:
+    // Ratios of red, green and blue to the least of the three, all at least
+    // 1, and the gain of that least channel.
+    struct Gains {
+        float r = 1.0f, g = 1.0f, b = 1.0f, luma = 1.0f;
+    };
+
+    static Shading load(const QString &model, unsigned int kelvin, float totalGain, QSize size)
+    {
+        Shading shading;
+        if (model.isEmpty())
+            return shading;
+        QString folder = qEnvironmentVariable("OMARCHY_CAMERA_SHADING");
+        if (folder.isEmpty())
+            folder = QStringLiteral("/etc/omarchy-mobile/camera/shading");
+        QFile file(folder + QLatin1Char('/') + model + QStringLiteral(".txt"));
+        if (!file.open(QIODevice::ReadOnly | QIODevice::Text))
+            return shading;
+
+        int columns = 0, rows = 0;
+        std::array<float, 4> frame{ 0, 0, 0, 0 };
+        std::vector<std::pair<float, std::vector<float>>> tables;
+        std::vector<float> *table = nullptr;
+        bool ok = true;
+        while (!file.atEnd() && ok) {
+            const QString line = QString::fromUtf8(file.readLine()).section(QLatin1Char('#'), 0, 0);
+            const QStringList words = line.split(QLatin1Char(' '), Qt::SkipEmptyParts);
+            if (words.isEmpty())
+                continue;
+            if (words[0] == QLatin1String("grid") && words.size() == 3) {
+                columns = words[1].toInt();
+                rows = words[2].toInt();
+            } else if (words[0] == QLatin1String("frame") && words.size() == 5) {
+                for (int i = 0; i < 4; ++i)
+                    frame[i] = words[i + 1].toFloat(&ok);
+            } else if (words[0] == QLatin1String("table") && words.size() == 2) {
+                tables.emplace_back(words[1].toFloat(&ok), std::vector<float>{});
+                table = &tables.back().second;
+            } else if (table) {
+                for (const QString &word : words) {
+                    const float value = word.toFloat(&ok);
+                    if (!ok || value <= 0.0f) {
+                        ok = false;
+                        break;
+                    }
+                    table->push_back(value);
+                }
+            } else {
+                ok = false;
+            }
+        }
+        const size_t nodes = size_t(std::max(columns, 0)) * size_t(std::max(rows, 0));
+        if (!ok || columns < 2 || rows < 2 || tables.empty() ||
+            std::any_of(tables.begin(), tables.end(),
+                        [&](const auto &t) { return t.second.size() != 4 * nodes; })) {
+            qWarning().noquote() << "Lens shading table" << file.fileName() << "is not valid";
+            return shading;
+        }
+
+        // The table for this light, blended between the two nearest in
+        // mireds; the first one when the light is not known.
+        std::sort(tables.begin(), tables.end(),
+                  [](const auto &a, const auto &b) { return a.first < b.first; });
+        std::vector<float> chosen = tables.front().second;
+        if (kelvin > 0 && tables.size() > 1) {
+            const float mired = 1e6f / float(kelvin);
+            size_t upper = 0;
+            while (upper < tables.size() && tables[upper].first < float(kelvin))
+                ++upper;
+            if (upper == tables.size()) {
+                chosen = tables.back().second;
+            } else if (upper > 0) {
+                const float m0 = 1e6f / tables[upper - 1].first;
+                const float m1 = 1e6f / tables[upper].first;
+                const float w = std::clamp((m0 - mired) / (m0 - m1), 0.0f, 1.0f);
+                for (size_t i = 0; i < chosen.size(); ++i)
+                    chosen[i] = tables[upper - 1].second[i] * (1 - w) + tables[upper].second[i] * w;
+            }
+        }
+
+        const float stops = std::log2(std::max(totalGain, 1.0f));
+        const float from = std::log2(kShadingFullGain), to = std::log2(kShadingLeastGain);
+        const float strength =
+            1.0f - (1.0f - kShadingLeast) * std::clamp((stops - from) / (to - from), 0.0f, 1.0f);
+        shading.nodes_.resize(nodes);
+        for (size_t i = 0; i < nodes; ++i) {
+            const float r = chosen[i];
+            const float g = (chosen[nodes + i] + chosen[2 * nodes + i]) / 2;
+            const float b = chosen[3 * nodes + i];
+            const float least = std::min({ r, g, b });
+            shading.nodes_[i] = { r / least, g / least, b / least, std::pow(least, strength) };
+        }
+        shading.columns_ = columns;
+        shading.rows_ = rows;
+        shading.ax_ = frame[0];
+        shading.bx_ = (frame[2] - frame[0]) / float(size.width());
+        shading.ay_ = frame[1];
+        shading.by_ = (frame[3] - frame[1]) / float(size.height());
+        shading.strength_ = strength;
+        return shading;
+    }
+
+    bool empty() const { return nodes_.empty(); }
+    float strength() const { return strength_; }
+
+    // At a pixel position, from the frame's top left corner.
+    Gains at(float x, float y) const
+    {
+        if (nodes_.empty())
+            return {};
+        const float gx = std::clamp(ax_ + bx_ * x, 0.0f, float(columns_ - 1));
+        const float gy = std::clamp(ay_ + by_ * y, 0.0f, float(rows_ - 1));
+        const int x0 = std::min(int(gx), columns_ - 2), y0 = std::min(int(gy), rows_ - 2);
+        const float wx = gx - x0, wy = gy - y0;
+        const auto &a = nodes_[size_t(y0) * columns_ + x0];
+        const auto &b = nodes_[size_t(y0) * columns_ + x0 + 1];
+        const auto &c = nodes_[size_t(y0 + 1) * columns_ + x0];
+        const auto &d = nodes_[size_t(y0 + 1) * columns_ + x0 + 1];
+        const auto mix = [&](int i) {
+            return (a[i] * (1 - wx) + b[i] * wx) * (1 - wy) + (c[i] * (1 - wx) + d[i] * wx) * wy;
+        };
+        return { mix(0), mix(1), mix(2), mix(3) };
+    }
+
+private:
+    int columns_ = 0;
+    int rows_ = 0;
+    std::vector<std::array<float, 4>> nodes_;
+    float ax_ = 0, bx_ = 0, ay_ = 0, by_ = 0;
+    float strength_ = 1.0f;
+};
+
 // White balance for the photo, from the merged frame. The image processor
 // balances the average of the whole frame to grey, so a lamp or a wall of
 // leaves in view tints everything else. This balances the parts of the frame
@@ -411,8 +567,8 @@ struct Balance {
     float tint = 1.0f;     // red and blue against the image processor's
 };
 
-Balance balance(const std::vector<float> &raw, const RawLayout &layout, float black,
-                             float white, std::array<float, 2> gains)
+Balance balance(const std::vector<float> &raw, const RawLayout &layout, const Shading &shading,
+                float black, float white, std::array<float, 2> gains)
 {
     struct Sample {
         float r, g, b;
@@ -428,11 +584,14 @@ Balance balance(const std::vector<float> &raw, const RawLayout &layout, float bl
             const auto at = [&](int dx, int dy) {
                 return raw[size_t(y + dy) * width + x + dx] - black;
             };
-            const Sample s{ at(rx, ry), (at(1 - rx, ry) + at(rx, 1 - ry)) / 2,
-                            at(1 - rx, 1 - ry) };
+            Sample s{ at(rx, ry), (at(1 - rx, ry) + at(rx, 1 - ry)) / 2, at(1 - rx, 1 - ry) };
             // Clipped samples have lost their colour; the darkest are noise.
             if (std::max({ s.r, s.g, s.b }) > kBalanceClip * range || s.g < kBalanceDark * range)
                 continue;
+            // The lens tints the corners; take that out first.
+            const Shading::Gains lens = shading.at(float(x + 1), float(y + 1));
+            s.r *= lens.r / lens.g;
+            s.b *= lens.b / lens.g;
             samples.push_back(s);
         }
     }
@@ -690,7 +849,7 @@ struct Glare {
     }
 };
 
-Glare glareFor(const RawLayout &layout, const QuadColour &colourAt)
+Glare glareFor(const RawLayout &layout, const Shading &shading, const QuadColour &colourAt)
 {
     const int qw = layout.size.width() / 2, qh = layout.size.height() / 2;
     Glare glare;
@@ -746,7 +905,12 @@ Glare glareFor(const RawLayout &layout, const QuadColour &colourAt)
         const float peak = std::max({ mean[0][i], mean[1][i], mean[2][i] });
         float weight = std::clamp((peak - kGlareSourceFrom) / (kGlareSourceTo - kGlareSourceFrom),
                                   0.0f, 1.0f);
-        if (peak >= kGlareClip)
+        // Clipping, where the lens shading correction lifted the sensor's
+        // range: by its gain at the cell.
+        const float ceiling = shading.at(float(2 * kBaseStep * (int(i) % glare.width) + kBaseStep),
+                                         float(2 * kBaseStep * (int(i) / glare.width) + kBaseStep))
+                                  .luma;
+        if (peak >= kGlareClip * ceiling)
             weight *= kGlareClipBoost;
         for (int c = 0; c < 3; ++c)
             source[c][i] = weight * mean[c][i];
@@ -792,7 +956,7 @@ void softClip(float &r, float &g, float &b)
 }
 
 QImage render(const std::vector<float> &raw, const RawLayout &layout, const RawFrame &settings,
-              int frames)
+              const Shading &shading, int frames)
 {
     const int width = layout.size.width();
     const int height = layout.size.height();
@@ -802,7 +966,7 @@ QImage render(const std::vector<float> &raw, const RawLayout &layout, const RawF
 
     Matrix3 ccm{ settings.ccm };
     const Matrix3 colour = saturationMatrix(settings.saturation) * ccm;
-    const Balance wb = balance(raw, layout, black, white, settings.colourGains);
+    const Balance wb = balance(raw, layout, shading, black, white, settings.colourGains);
     // Gains of at least 1 on every channel, so a highlight clipped in all
     // three stays white: with red below 1 under warm light, a clipped lamp
     // would turn cyan. The exposure takes the common factor back.
@@ -814,13 +978,14 @@ QImage render(const std::vector<float> &raw, const RawLayout &layout, const RawF
     // on every sensor.
     const float warmR = 1.0f + kWarmRed * wb.warmth;
     const float warmB = 1.0f - kWarmBlue * wb.warmth;
-    // Sensor values to linear RGB: black level, white balance saturated at
-    // the sensor range, then colour correction and saturation, as the
-    // software ISP does. The tone curve then sets the exposure.
-    const auto toLinear = [&](float &r, float &g, float &b) {
-        r = std::clamp((r - black) * scale * gainR, 0.0f, 1.0f);
-        g = std::clamp((g - black) * scale * gainG, 0.0f, 1.0f);
-        b = std::clamp((b - black) * scale * gainB, 0.0f, 1.0f);
+    // Sensor values to linear RGB: black level, white balance and the lens's
+    // tint saturated at the sensor range, the lens's darkening, then colour
+    // correction and saturation, as the software ISP does. The tone curve
+    // then sets the exposure.
+    const auto toLinear = [&](float &r, float &g, float &b, const Shading::Gains &lens) {
+        r = std::clamp((r - black) * scale * gainR * lens.r, 0.0f, 1.0f) * lens.luma;
+        g = std::clamp((g - black) * scale * gainG * lens.g, 0.0f, 1.0f) * lens.luma;
+        b = std::clamp((b - black) * scale * gainB * lens.b, 0.0f, 1.0f) * lens.luma;
         const float cr = warmR * (colour.m[0] * r + colour.m[1] * g + colour.m[2] * b);
         const float cg = colour.m[3] * r + colour.m[4] * g + colour.m[5] * b;
         const float cb = warmB * (colour.m[6] * r + colour.m[7] * g + colour.m[8] * b);
@@ -834,13 +999,13 @@ QImage render(const std::vector<float> &raw, const RawLayout &layout, const RawF
         r = at(rx, ry);
         g = (at(1 - rx, ry) + at(rx, 1 - ry)) / 2;
         b = at(1 - rx, 1 - ry);
-        toLinear(r, g, b);
+        toLinear(r, g, b, shading.at(float(2 * x + 1), float(2 * y + 1)));
     };
 
     QElapsedTimer timer;
     timer.start();
     // Glare off, then the black point: x and y in quads.
-    const Glare glare = glareFor(layout, quadColour);
+    const Glare glare = glareFor(layout, shading, quadColour);
     const auto unveil = [&](float &r, float &g, float &b, float x, float y) {
         float haze[3];
         glare.at(x, y, haze);
@@ -871,7 +1036,7 @@ QImage render(const std::vector<float> &raw, const RawLayout &layout, const RawF
     const int quadWidth = width / 2;
     qInfo().noquote() << QStringLiteral("White balance %1, %2 (image processor %3, %4; tint %14); warmth %5; "
                                         "glare %6; black %7; light %8, key %9; exposure %10 "
-                                        "(digital gain %11); slope %12; tone map %13 ms")
+                                        "(digital gain %11); slope %12; lens shading %15; tone map %13 ms")
                              .arg(gainR, 0, 'f', 3).arg(gainB, 0, 'f', 3)
                              .arg(settings.colourGains[0], 0, 'f', 3)
                              .arg(settings.colourGains[1], 0, 'f', 3)
@@ -885,7 +1050,9 @@ QImage render(const std::vector<float> &raw, const RawLayout &layout, const RawF
                              .arg(settings.digitalGain, 0, 'f', 2)
                              .arg(curve.slope, 0, 'f', 2)
                              .arg(timer.elapsed())
-                             .arg(wb.tint, 0, 'f', 3);
+                             .arg(wb.tint, 0, 'f', 3)
+                             .arg(shading.empty() ? QStringLiteral("none")
+                                                  : QString::number(shading.strength(), 'f', 2));
 
     // Gamma, then contrast about the middle of the encoded range, so contrast
     // shapes the picture as it is seen. (The software ISP applies contrast to
@@ -954,7 +1121,7 @@ QImage render(const std::vector<float> &raw, const RawLayout &layout, const RawF
                     }
                 }
 
-                toLinear(r, g, b);
+                toLinear(r, g, b, shading.at(x + 0.5f, y + 0.5f));
                 clear(r, g, b, x * 0.5f, y * 0.5f);
                 const float gain = gains[size_t(std::min(y / 2, height / 2 - 1)) * quadWidth +
                                          std::min(x / 2, quadWidth - 1)];
@@ -1040,7 +1207,8 @@ int framesForGain(double totalGain)
     return 8;
 }
 
-QImage process(const std::vector<RawFrame> &frames, const RawLayout &layout, MergeReport *report)
+QImage process(const std::vector<RawFrame> &frames, const RawLayout &layout, const QString &model,
+               MergeReport *report)
 {
     QElapsedTimer timer;
     timer.start();
@@ -1134,7 +1302,10 @@ QImage process(const std::vector<RawFrame> &frames, const RawLayout &layout, Mer
         });
     }
 
-    QImage image = render(sum, layout, first, report->frames);
+    const Shading shading =
+        Shading::load(model, first.colourTemperature,
+                      float(first.analogueGain * first.digitalGain), layout.size);
+    QImage image = render(sum, layout, first, shading, report->frames);
     report->milliseconds = timer.elapsed();
     return image;
 }

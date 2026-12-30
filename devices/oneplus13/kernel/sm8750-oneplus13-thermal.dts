@@ -1,0 +1,27 @@
+// SPDX-License-Identifier: BSD-3-Clause
+/* Board thermistors on the PMK8550 ADC (stock's channels and labels: 100k
+ * pull-up NTCs, ratiometric, 200 us settle). pm8550_skin_therm is the skin
+ * guard's input; PA2 reads open (-41 C) on this board. The PMIH0108 (SID 7)
+ * channels are ADC5 Gen4 (kernel/thermal/0001). */
+&pmk8550_vadc {
+#define OP13_THERM(addr, name) \
+    channel@addr { reg = <0x##addr>; label = name; qcom,ratiometric; \
+                   qcom,hw-settle-time = <200>; qcom,pre-scaling = <1 1>; }
+#define OP13_GEN4_THERM(addr, name) \
+    channel@addr { reg = <0x##addr>; label = name; qcom,ratiometric; qcom,adc5-gen4; \
+                   qcom,hw-settle-time = <200>; qcom,pre-scaling = <1 1>; }
+    OP13_THERM(44, "pmk8550_xo_therm");
+    OP13_THERM(144, "pm8550_skin_therm");
+    OP13_THERM(145, "pm8550_cam_flash_therm");
+    OP13_THERM(146, "pm8550_wlan_therm");
+    OP13_THERM(147, "pm8550_pa_therm_1");
+    OP13_THERM(148, "pm8550_rear_tof_therm");
+    OP13_THERM(149, "pm8550_gpio02_therm");
+    OP13_THERM(14a, "pm8550_pa_therm_2");
+    OP13_GEN4_THERM(744, "pmih010x_batt_con_therm");
+    OP13_GEN4_THERM(747, "pmih010x_usb_therm");
+    OP13_GEN4_THERM(74b, "pmih010x_svooc_mos_therm");
+    OP13_GEN4_THERM(74d, "pmih010x_wls_therm");
+#undef OP13_THERM
+#undef OP13_GEN4_THERM
+};

@@ -1,6 +1,6 @@
 # Hyprland patches
 
-The phone runs Arch Linux ARM's `hyprland 0.56.2-3` with three patches, built
+The phone runs Arch Linux ARM's `hyprland 0.56.2-3` with four patches, built
 on the phone and installed over `/usr/bin/Hyprland` (Arch's binary is kept as
 `/root/Hyprland.0.56.2-3.arch`). A `hyprland` package update replaces it
 again; the patches are small enough to send upstream.
@@ -56,7 +56,8 @@ showed nothing for it below its parent.)
 The shell's gestures start in strips along the edges: back from the left
 and right (layers `omarchy-mobile-back` and `omarchy-mobile-back-right`, 40
 logical pixels), home and the switcher from the bottom
-(`omarchy-mobile-navigation`, 24 pixels). They took every touch that landed
+(`omarchy-mobile-navigation`, 24 pixels; 40 since October 19, as a case's
+lip kept swipes from starting in the last 24). They took every touch that landed
 in them, so taps at the edges of apps often did nothing and scrolls starting
 there were lost (reported October 7). Android watches such touches without
 taking them and takes one over (`pilferPointers`, the app gets a cancel)
@@ -87,6 +88,42 @@ inside the bottom strip switched tabs, and a swipe up from the bottom went
 home. `/usr/bin/Hyprland` `725d0489…` (0001+0002 kept as
 `/root/Hyprland.opaque-alpha`).
 
+## 0004: a GPU reset carries on instead of aborting
+
+`CHyprOpenGLImpl::begin()` and `beginSimple()` asked
+`glGetGraphicsResetStatus()` before each frame and snapshot, and aborted on
+any reset ("Cannot continue until proper GPU reset handling is
+implemented"). On the OnePlus 13 the msm driver recovers the Adreno from a
+hang (`hangcheck recover!`, often another client's work), and Mesa's
+freedreno reports that reset once to every context and keeps them working.
+Hyprland aborted at its next snapshot or frame, and the whole session went
+with it, every app closed: eight times between October 15 and 20, all with
+this backtrace (`~/.cache/hyprland/hyprlandCrashReport*.txt`). It now logs
+the reset (and prints it to its stderr) and carries on.
+
+## 0005: every touch's lift reaches the client it went down on
+
+The seat manager keeps one touch focus for every finger: a lift went to the
+client that had the newest finger's down, and the input manager's
+`onTouchUp` dropped a lift outright when its event bus said cancelled
+(which it does after 0003's takeover), while a workspace swipe ran, or with
+no surface in focus. The client that got such a finger's down never heard
+it lift, and Qt kept it pressed and ignored later touches there. On the
+OnePlus 13 (October 23) the shell's gestures, the lock screen's swipe and
+the fingerprint (started from a touch) stopped answering while X, another
+client, scrolled on, until a later screen on. `SeatManager.cpp` now
+remembers each point's client (`s_touchPoints`): a lift goes there (with a
+frame, which Qt waits for), a cancel forgets that client's points, and
+`Touch.cpp`'s three early returns hand the lift to it
+(`omarchyTouchLiftLost`). No header changes: two files rebuild in seconds.
+Checked with synthetic two-finger touches (`touch-two.py`: an edge swipe
+claimed while another finger is in an app, a finger resting at the edge
+while another flicks): taps in Calculator, home and the shade still work.
+The morning's freeze itself did not reproduce with them on the old binary,
+so 0005 closes the paths that can leave a point pressed rather than one
+proven case. `/usr/bin/Hyprland` `fa35599a…` (0001-0004 kept as
+`/root/Hyprland.0004-op13`).
+
 ## Building and installing
 
 On the phone, as the session user, from Hyprland's release tarball
@@ -112,3 +149,18 @@ On the phone, as the session user, from Hyprland's release tarball
    `/root/pixel-gpu-session-start.sh`. Apps close; Android keeps running in
    its container and comes back with the next Android app launched from the
    shell.
+
+### OnePlus 13
+
+Its image had Arch's Hyprland without these patches until October 19. The
+phone has no `git` or `pip`, so it builds in `/root/op13-dev/hyprbuild`
+from what the laptop copies there: cmake 3.31.6's aarch64 release, the
+hyprwayland-scanner 0.4.5 and glaze 7.2.0 sources (cmake's
+`FETCHCONTENT_SOURCE_DIR_GLAZE`, `FETCHCONTENT_FULLY_DISCONNECTED`), and the
+source patched on the laptop (`build.sh` there; about 25 minutes at nice
+10). Arch's binary is kept as `/root/Hyprland.0.56.2-3.arch`. To restart
+onto a new binary, `pkill -x Hyprland`: the desktop watchdog starts the
+desktop and the shell again in about 7 s, unlocked or locked as it was.
+Checked: "0" and "=" on Calculator tapped inside the 40-pixel strip typed
+7+20 = 27, and swipes up starting 1023 and 1050 logical pixels down opened
+the drawer from home and went home from the app.

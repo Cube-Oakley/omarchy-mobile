@@ -1,0 +1,41 @@
+--- a/drivers/pci/controller/dwc/pcie-qcom.c
++++ b/drivers/pci/controller/dwc/pcie-qcom.c
+@@ -376,6 +376,22 @@
+ 	dw_pcie_dbi_ro_wr_dis(pci);
+ }
+ 
++static bool qcom_pcie_has_fixed_device(struct dw_pcie *pci)
++{
++	struct device_node *port, *child;
++
++	for_each_available_child_of_node(pci->dev->of_node, port) {
++		child = of_get_next_available_child(port, NULL);
++		if (child) {
++			of_node_put(child);
++			of_node_put(port);
++			return true;
++		}
++	}
++
++	return false;
++}
++
+ static void qcom_pcie_set_slot_cap(struct dw_pcie *pci)
+ {
+ 	u16 offset = dw_pcie_find_capability(pci, PCI_CAP_ID_EXP);
+@@ -396,6 +412,15 @@
+ 	 * Attention Button Present in Slot Capabilities.
+ 	 */
+ 	val &= ~PCI_EXP_SLTCAP_ABP;
++
++	/*
++	 * A Root Port whose device is described in the devicetree has it
++	 * soldered down, not in a hot-plug slot. Advertised Hot-Plug keeps
++	 * the port out of D3 without native pciehp, so the link never goes
++	 * to L2 and the controller stays powered through system suspend.
++	 */
++	if (qcom_pcie_has_fixed_device(pci))
++		val &= ~(PCI_EXP_SLTCAP_HPC | PCI_EXP_SLTCAP_HPS);
+ 	writel(val, pci->dbi_base + offset + PCI_EXP_SLTCAP);
+ 
+ 	dw_pcie_dbi_ro_wr_dis(pci);

@@ -1,0 +1,94 @@
+Subject: [PATCH] drm/msm/mdss: reset the AXI port after an MDSS power collapse
+
+[omarchy] When the MDSS power domain collapses while the multimedia NoC
+stays powered, the NoC side of the display's AXI port keeps its state, and
+after power-up the port stalls the first transactions: DSI command DMA
+times out (on the OnePlus 13 at the first or one of the first panel
+commands), the planes' fetches never complete (VBIF XIN and AXI port idle
+bits stay clear), the CTL reset fails, and the GPU's GMU, behind the same
+memory NoC, stops answering too. The NoC stays powered while anything
+votes for its MM0 node: the interconnect framework's boot votes until all
+providers have synced, or another master such as a streaming camera. With
+MM0 at zero during the collapse both sides start from reset and the
+display comes back.
+
+Reset the port's AXI clock branch from a power domain notifier each time
+the MDSS domain has powered off, as video does for its AXI ports, given an
+optional "axi" reset. Tested on SM8750 with MM0 held by the boot votes and
+by a second vote on the display's own path: screen off/on works every
+time, and fails without the reset.
+
+---
+--- a/drivers/gpu/drm/msm/msm_mdss.c
++++ b/drivers/gpu/drm/msm/msm_mdss.c
+@@ -13,6 +13,7 @@
+ #include <linux/irqchip/chained_irq.h>
+ #include <linux/of_platform.h>
+ #include <linux/platform_device.h>
++#include <linux/pm_domain.h>
+ #include <linux/pm_runtime.h>
+ #include <linux/reset.h>
+ 
+@@ -44,6 +45,8 @@
+ 	struct icc_path *mdp_path[2];
+ 	u32 num_mdp_paths;
+ 	struct icc_path *reg_bus_path;
++	struct reset_control *axi_reset;
++	struct notifier_block genpd_nb;
+ };
+ 
+ static int msm_mdss_parse_data_bus_icc_path(struct device *dev,
+@@ -293,11 +296,36 @@
+ 	return 0;
+ }
+ 
++/*
++ * The MDSS AXI port into the multimedia NoC keeps its NoC-side state when the
++ * MDSS power domain collapses while the NoC stays powered (another master's
++ * bandwidth vote on the same NoC, or interconnect boot votes until
++ * sync_state). After power-up the port then stalls the first transactions:
++ * DSI command DMA times out and the planes' fetches never complete. Reset
++ * the port's AXI clock branch each time the domain has powered off, as video
++ * does for its AXI ports, so both sides start from reset again.
++ */
++static int msm_mdss_genpd_notify(struct notifier_block *nb,
++				 unsigned long action, void *data)
++{
++	struct msm_mdss *msm_mdss = container_of(nb, struct msm_mdss, genpd_nb);
++
++	if (action == GENPD_NOTIFY_OFF) {
++		reset_control_assert(msm_mdss->axi_reset);
++		udelay(10);
++		reset_control_deassert(msm_mdss->axi_reset);
++	}
++
++	return NOTIFY_OK;
++}
++
+ static void msm_mdss_destroy(struct msm_mdss *msm_mdss)
+ {
+ 	struct platform_device *pdev = to_platform_device(msm_mdss->dev);
+ 	int irq;
+ 
++	if (msm_mdss->axi_reset)
++		dev_pm_genpd_remove_notifier(msm_mdss->dev);
+ 	pm_runtime_suspend(msm_mdss->dev);
+ 	pm_runtime_disable(msm_mdss->dev);
+ 	irq_domain_remove(msm_mdss->irq_controller.domain);
+@@ -421,6 +449,16 @@
+ 	irq_set_chained_handler_and_data(irq, msm_mdss_irq,
+ 					 msm_mdss);
+ 
++	msm_mdss->axi_reset = devm_reset_control_get_optional_exclusive(&pdev->dev, "axi");
++	if (IS_ERR(msm_mdss->axi_reset))
++		return ERR_CAST(msm_mdss->axi_reset);
++	if (msm_mdss->axi_reset) {
++		msm_mdss->genpd_nb.notifier_call = msm_mdss_genpd_notify;
++		ret = dev_pm_genpd_add_notifier(&pdev->dev, &msm_mdss->genpd_nb);
++		if (ret)
++			return ERR_PTR(ret);
++	}
++
+ 	pm_runtime_enable(&pdev->dev);
+ 
+ 	return msm_mdss;

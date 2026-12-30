@@ -1,0 +1,15 @@
+// omalauncher's example app from its widgets/README.md (MIT, Copyright (c) 2026 Simon Schubert and contributors).
+app "recipes" {
+  meta { owl: 8 }
+  state open = ""
+  title: open == "" ? "recipes" : open
+  back: open != ""
+  onBack: open = ""
+  Column {
+    if open == "" {
+      for r in ["soup", "bread"] { Text { text: r; onTap: open = r } }
+    } else {
+      Text { text: "how to make ${open}" }
+    }
+  }
+}

@@ -1,86 +1,96 @@
-# OnePlus 13
+# OnePlus 13 (dodge)
 
-**Native persistent boot verified, October 12, 2026.** This is a
-development port, not a release image. The shared Arch/Hyprland desktop runs
-from an installed ext4 root with Adreno 830, native DMA scanout, touch, battery
-telemetry and core CPU idle. Accelerometer, gyroscope, compass and proximity
-streams have been sampled; the shared rotate button and touch alignment are
-physically verified, with automatic sensor startup. The installed compositor
-now presents at about 120.7 fps; the owner confirms significantly smoother
-interaction, with slight flicker during orientation changes. Native station
-Wi-Fi reconnects automatically after normal boot; 5 GHz Internet access,
-reconnect and bidirectional transfer integrity are verified. See
-[wireless bring-up](docs/wireless.md) for its remaining limitations.
-Experimental Bluetooth starts automatically; LE discovery, mobile-shell
-scanning and power cycling pass. Pairing and audio remain pending; see
-[Bluetooth bring-up](docs/bluetooth.md).
-Brightness now follows the shell's slider and the panel sleeps while the
-screen is off ([panel](docs/panel.md)); the vibration motor works through the
-shell's force-feedback path. Speakers and the main microphone work through
-PipeWire ([audio](docs/audio.md)). Cold panel initialization, suspend and the
-remaining peripherals are unfinished. Pixel 7 Pro parity is the acceptance target.
+[Camera pipeline](docs/camera.md) · [Omamobile patches](omamobile/README.md) ·
+[Hardware test results](docs/hardware-support.md) · [Source licenses](../../LICENSE.md)
 
-**Current recovery checkpoint:** the native kernel is installed in `boot_a` and
-starts the installed desktop directly. Repeated normal boot and clean fastboot
-return passed, as did clean shutdown followed by physical Power-button boot
-with Wi-Fi automatically reconnecting.
-Bootloader slot A is marked successful and independently
-confirmed by fastboot. Stock `vbmeta_a` and its verification policy are unchanged.
-Stock boot/recovery images and RAM recovery images remain saved. See
-[recovery](docs/recovery.md) before restarting or flashing.
+This is the source from an experimental Arch Linux ARM phone build. It ran
+Hyprland and Quickshell on the Adreno 830, made two-way calls and took photos
+with all four cameras. The camera work includes a Linux CAMSS/libcamera
+implementation and a second implementation that runs the OnePlus camera
+and image processing stack under Linux.
 
-The surveyed handset is **CPH2655 / OP5D55L1**, Qualcomm **SM8750** (Snapdragon
-8 Elite / Adreno 830), platform `sun`. Android projects call this model `dodge`.
-It arrived on OxygenOS `CPH2655_16.0.10.501(EX01)`, Android 16, with the
-2026-08-01 security patch and Linux 6.6.118. Stock uses slot A.
+**Target tested in October 2026** — North American CPH2655, Snapdragon 8
+Elite (SM8750, `sun`), OxygenOS `CPH2655_16.0.10.501(EX01)`, Android 16.
+The native Linux work started at 7.3-rc2. The test phone returned to
+OxygenOS on October 25. Dated descriptions of installed software refer to
+the experiment being discussed.
 
-See [status and next steps](docs/status.md) and the
-[camera reference plan](docs/camera-baseline.md). The bootloader is now verified
-unlocked; [matching stock boot/recovery images](docs/recovery.md) have been
-reconstructed and authenticated locally. Stock RAM boot is verified; an
-authorized Magisk `init_boot_a` flash booted Android and enables read-only
-calibration backups. The native root now occupies Android userdata and starts
-the desktop automatically under the installed native kernel. Remaining
-hardware support is still in development. Wall time survives reboot using the
-PMK8550 RTC counter and a native-root software offset.
+> **Source for developers.** There is no complete installer or flashable
+> image. This port used Linux in `boot_a` with an ext4 root on `userdata`.
+> The boot and recovery scripts can overwrite Android and erase data.
+> Omamobile reserves slot A for Android. Do not run these boot, partition,
+> installation or recovery scripts on an Omamobile handset. Device trees,
+> partition geometry and reserved memory also require firmware-specific
+> review. See the [recovery log](docs/recovery.md) for historical context.
 
-## Local stock capture
+## Start on a computer
 
-Put the ADB serial on one line in ignored `out/device.serial`, or set
-`PHONE_SERIAL`. Run from any directory:
+From the repository root, run the Python tests with Python 3.11 or newer.
+They use temporary files and mock hardware.
 
 ```sh
-python devices/oneplus13/scripts/capture-stock.py --camera-assets
+python3 -B -m unittest discover -s devices/oneplus13/tests
+python3 -B devices/oneplus13/scripts/audio/test-voice-bundle.py
 ```
 
-The helper checks CPH2655/SM8750 identity, reads diagnostics, copies DCIM and
-Pictures without re-encoding, and verifies their SHA256 hashes against the
-phone. `--camera-assets` additionally saves the readable stock camera tuning,
-libraries and APK. Omit it when refreshing photo samples. Each run creates a
-new timestamped directory under ignored `out/` with operation results and local
-integrity hashes. Phone-side permission failures are retained as partial probes.
-Raw logs, photos, EXIF, proprietary assets and handset identifiers stay local.
+For the Qt camera module, use the [host build and smoke test](docs/camera.md#build-on-a-computer).
+The [kernel object check](docs/camera.md#check-the-linux-drivers) can run
+independently. Neither needs a phone. Neither installs system packages.
 
-This helper never reboots, unlocks, roots, flashes, or writes to the phone.
-Its output is **not a full partition backup**. Locked production Android denies
-raw boot/firmware/calibration reads; those need a separate recovery procedure.
+## What ran on the handset
 
-## Source candidates
+| Area | Observed behavior and limits |
+| --- | --- |
+| [Display](docs/display-mainline.md) and [session](docs/user-session.md) | Touch, rotation, a 120 Hz desktop and accelerated rendering worked. The later desktop ran under an unprivileged account. Privileged hardware helpers remain part of the design. |
+| [Cameras](docs/camera.md) and [video](docs/video.md) | Four lenses, tap focus, flash, recording and stock multi-frame processing. The 120× path is digital and AI-assisted. Full parity with the Android app is unverified. |
+| [Telephony](docs/modem.md), [voice](docs/voice-calls.md) and [audio](docs/audio.md) | A physical SIM registered, mobile data and SMS worked, and calls carried audio both ways. Further work includes carrier coverage, call quality, second SIM and eSIM. |
+| [Wireless](docs/wireless.md) and [Bluetooth](docs/bluetooth.md) | Wi-Fi, hotspot, retained Bluetooth links and media controls were exercised. Firmware and resume failures were observed. |
+| [Sensors](docs/hardware-support.md), [GNSS](docs/gnss.md) and [controls](docs/controls.md) | Motion and light readings, location fixes, haptics and IR transmission worked in specific tests. NFC reached controller initialization and discovery. Tag interoperability needs work. |
+| [Fingerprint](docs/fingerprint-plan.md) | The Goodix service enrolled and matched through the secure environment. Further testing is needed for PIN recovery, lockout and suspend. |
+| [Power](docs/power.md) and [RTC](docs/rtc.md) | Regular screen-off suspend and wake worked with a conservative memory power setting. Experimental deeper DDR sleep caused resets and modem crashes. Keep it disabled while bringing up other subsystems. |
+| [Waydroid](docs/waydroid.md) and [webcam bridge](adapter/webcam/README.md) | Android and browser camera clients use adapters to share the Linux services. Application compatibility varies. |
 
-- [OnePlus SM8750 manifest](https://github.com/OnePlusOSS/kernel_manifest/blob/oneplus/sm8750/oneplus_13_b.xml):
-  Android 16 kernel, modules and device trees. This is a hardware reference;
-  its branch name alone does not prove a match to this handset's build.
-- [Original OnePlus 13 Linux work](https://github.com/sm8750-mainline/linux/tree/OnePlus-13-WIP),
-  inspected at `1f2047e8663eda76c8b172fd3e040e3b3fa17950`: board memory
-  layout, inherited framebuffer and early platform work. Its fixed carveouts
-  must be checked against this handset before use.
-- [Additional SM8750 bring-up work](https://github.com/skb8/linux-sm8750/tree/oneplus-13-sm8750-bringup-v2):
-  useful downstream mapping, but its checks include configured or expected
-  support, and its surveyed handset is PJZ110. Do not treat those checks as
-  runtime evidence for this CPH2655.
-- [LineageOS device metadata](https://github.com/LineageOS/lineage_wiki/blob/main/_data/devices/dodge.yml):
-  lists CPH2655 and `fastboot flashing unlock`; Android recovery reference,
-  not an Omarchy installation procedure.
+[Hardware support](docs/hardware-support.md) lists the tests behind each
+claim. The [development log](docs/status.md) describes earlier boot images.
+The October 19 camera and October 23 power entries cover later changes.
 
-The tested native boot image is installed in slot A. Device-specific work belongs here;
-shared shell changes belong in `overlay/mobile/`.
+## Reusing the source
+
+- [`kernel/`](kernel/) contains configurations, patch series, modules and
+  board descriptions. The [early boot notes](kernel/README.md) identify
+  the Linux commit and the constraints on stock memory reservations.
+- [`adapter/`](adapter/) contains board-specific programs and package
+  recipes. [`audio/`](audio/) holds audio topology and related definitions.
+  [`session/`](session/) and [`scripts/`](scripts/) connect those pieces.
+  The shared shell and camera engine live in [`overlay/mobile/`](../../overlay/mobile/).
+- [Omamobile patches](omamobile/README.md) cover the libcamera package,
+  kernel drivers and a disabled front camera. The [porting notes](docs/omamobile.md)
+  explain what still needs hardware testing on `dodge`.
+
+## Local inputs and privacy
+
+Stock binaries, firmware, calibration, credentials, build trees, original
+captures and backups are intentionally absent. Only use matching inputs
+from a device you control. Keep them in the ignored `devices/oneplus13/out/`
+directory. Never transfer calibration, secure storage or modem state from
+another handset. The stock capture helper can copy the entire camera roll
+and diagnostic data. Review any collection script before using it.
+
+Boot helpers use `PHONE_SERIAL` or `out/device.serial`. The USB link
+configuration lives in `out/native-probe17/arch-session/session.json`
+alongside a local SSH helper. The host can override its NetworkManager
+UUID and interface with `OP13_NM_PROFILE` and `OP13_HOST_IFACE`.
+The session account defaults to `mobile` and can be selected with
+`OP13_USER`. Wi-Fi test helpers that require a saved connection take
+`HOME_CON`. No network profile or account credentials ship with this port.
+
+## Hardware references
+
+- [OnePlus 13 SM8750 manifest](https://github.com/OnePlusOSS/kernel_manifest/blob/oneplus/sm8750/oneplus_13_b.xml)
+  for the Android 16 kernel, modules and device trees.
+- [Early OnePlus 13 Linux board work](https://github.com/sm8750-mainline/linux/tree/1f2047e8663eda76c8b172fd3e040e3b3fa17950)
+  for framebuffer and platform support.
+- [Additional SM8750 bring-up](https://github.com/skb8/linux-sm8750/tree/oneplus-13-sm8750-bringup-v2)
+  on the PJZ110 variant. Confirm every board-specific assumption on CPH2655.
+- [LineageOS device metadata](https://github.com/LineageOS/lineage_wiki/blob/main/_data/devices/dodge.yml)
+  for model identification.

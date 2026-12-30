@@ -1,0 +1,38 @@
+From ccad1186d95826c78f266119c063dbfc9f30c430 Mon Sep 17 00:00:00 2001
+From: Hangxiang Ma <hangxiang.ma@oss.qualcomm.com>
+Date: Tue, 21 Jul 2026 05:46:00 -0700
+Subject: [PATCH 32/38] dt-bindings: phy: qcom,x1e80100-csi2-phy: Add SM8750
+ CSI2 PHY
+
+The SM8750 camera subsystem exposes six CSI2 D-PHY blocks that follow the
+same programming model as Kaanapali. Describe the SM8750 CSI2 PHY using a
+"qcom,sm8750-csi2-phy" compatible with the "qcom,kaanapali-csi2-phy"
+fallback, so the CAMSS binding can instantiate the CSIPHY nodes as
+separate phy devices.
+
+Signed-off-by: Hangxiang Ma <hangxiang.ma@oss.qualcomm.com>
+
+[omarchy port: the merged binding (linux-next) now carries a Glymur
+ items: entry; add the SM8750 items: entry beside it instead of turning
+ the enum into a oneOf. No functional change.]
+---
+ .../devicetree/bindings/phy/qcom,x1e80100-csi2-phy.yaml        | 3 +++
+ 1 file changed, 3 insertions(+)
+
+diff --git a/Documentation/devicetree/bindings/phy/qcom,x1e80100-csi2-phy.yaml b/Documentation/devicetree/bindings/phy/qcom,x1e80100-csi2-phy.yaml
+index 6e9eb8e26..6a8b2cc93 100644
+--- a/Documentation/devicetree/bindings/phy/qcom,x1e80100-csi2-phy.yaml
++++ b/Documentation/devicetree/bindings/phy/qcom,x1e80100-csi2-phy.yaml
+@@ -23,6 +23,9 @@ properties:
+       - items:
+           - const: qcom,glymur-csi2-phy
+           - const: qcom,x1e80100-csi2-phy
++      - items:
++          - const: qcom,sm8750-csi2-phy
++          - const: qcom,kaanapali-csi2-phy
+ 
+   reg:
+     maxItems: 1
+-- 
+2.55.0
+

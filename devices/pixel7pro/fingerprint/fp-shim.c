@@ -64,6 +64,9 @@ static bool absent_service(const char *instance)
 	static const char *const absent[] = {
 		"android.hardware.power.IPower/",
 		"android.frameworks.sensorservice.ISensorManager/",
+#ifdef FP_SHIM_EXTRA_ABSENT	/* other phones' labs (OnePlus 13) */
+		FP_SHIM_EXTRA_ABSENT
+#endif
 	};
 
 	for (size_t i = 0; instance && i < sizeof(absent) / sizeof(*absent); i++)
@@ -99,7 +102,17 @@ bool AServiceManager_isDeclared(const char *instance)
 	bool (*real)(const char *) = (bool (*)(const char *))dlsym(RTLD_NEXT,
 								    "AServiceManager_isDeclared");
 
-	return real && !absent_service(instance) && real(instance);
+	if (absent_service(instance))
+		return false;
+	if (real && real(instance))
+		return true;
+#ifdef SHIM_REGISTERED_IS_DECLARED
+	/* vndservicemanager keeps no VINTF manifest: the OnePlus camera lab's
+	 * HALs (on vndbinder there) count as declared once registered. */
+	return lookup("AServiceManager_checkService", instance) != NULL;
+#else
+	return false;
+#endif
 }
 
 /* System properties through libc (libbase's GetProperty() and
@@ -111,15 +124,18 @@ bool AServiceManager_isDeclared(const char *instance)
 typedef void (*property_callback)(void *cookie, const char *name, const char *value,
 				  uint32_t serial);
 
+#ifndef FILE_PROPERTY_MAX	/* names served through prop_infos (the OnePlus camera lab's are more) */
+#define FILE_PROPERTY_MAX	64
+#endif
 static struct file_property {
 	char name[96];
-} file_properties[64];
+} file_properties[FILE_PROPERTY_MAX];
 static int file_property_count;
 
 static bool is_file_property(const void *pi)
 {
 	return (const char *)pi >= (const char *)file_properties &&
-	       (const char *)pi < (const char *)(file_properties + 64);
+	       (const char *)pi < (const char *)(file_properties + FILE_PROPERTY_MAX);
 }
 
 static void *real_function(void **slot, const char *name)
@@ -138,11 +154,13 @@ const void *__system_property_find(const char *name)
 
 	if (name && property_get(name, value, NULL) > 0) {
 		count = __atomic_load_n(&file_property_count, __ATOMIC_ACQUIRE);
+		if (count > FILE_PROPERTY_MAX)	/* the counter runs on once full */
+			count = FILE_PROPERTY_MAX;
 		for (i = 0; i < count; i++)
 			if (!strcmp(file_properties[i].name, name))
 				return &file_properties[i];
 		i = __atomic_fetch_add(&file_property_count, 1, __ATOMIC_ACQ_REL);
-		if (i < 64 && strlen(name) < sizeof(file_properties[i].name)) {
+		if (i < FILE_PROPERTY_MAX && strlen(name) < sizeof(file_properties[i].name)) {
 			strcpy(file_properties[i].name, name);
 			return &file_properties[i];
 		}
@@ -273,17 +291,17 @@ static int log_text(const char *format, ...)
 
 int __android_log_vprint(int priority, const char *tag, const char *format, va_list args)
 {
-	return log_message(format, args);
+	return log_wanted(priority) ? log_message(format, args) : 0;
 }
 
 int __android_log_buf_write(int buffer, int priority, const char *tag, const char *text)
 {
-	return log_text("%s: %s", tag ? tag : "?", text ? text : "");
+	return log_wanted(priority) ? log_text("%s: %s", tag ? tag : "?", text ? text : "") : 0;
 }
 
 int __android_log_write(int priority, const char *tag, const char *text)
 {
-	return log_text("%s: %s", tag ? tag : "?", text ? text : "");
+	return log_wanted(priority) ? log_text("%s: %s", tag ? tag : "?", text ? text : "") : 0;
 }
 
 /* liblog's struct __android_log_message (API 30) */
@@ -299,7 +317,7 @@ struct android_log_message {
 
 void __android_log_write_log_message(struct android_log_message *msg)
 {
-	if (msg)
+	if (msg && log_wanted(msg->priority))
 		log_text("%s: %s", msg->tag ? msg->tag : "?", msg->message ? msg->message : "");
 }
 

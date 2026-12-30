@@ -1,0 +1,26 @@
+// SPDX-License-Identifier: GPL-2.0-only
+/dts-v1/;
+/plugin/;
+
+/* Offline integration test for CPH2655. All resources live in the board
+ * DTS. This overlay changes only the five enable flags.
+ */
+&front_regulators {
+	status = "okay";
+};
+
+&i2c9 {
+	status = "okay";
+};
+
+&front_camera {
+	status = "okay";
+};
+
+&csiphy4 {
+	status = "okay";
+};
+
+&camss {
+	status = "okay";
+};

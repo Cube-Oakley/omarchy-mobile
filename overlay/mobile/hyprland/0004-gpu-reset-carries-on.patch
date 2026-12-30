@@ -1,0 +1,61 @@
+--- a/src/render/OpenGL.cpp
++++ b/src/render/OpenGL.cpp
+@@ -666,21 +666,26 @@
+     return image;
+ }
+ 
++// A GPU reset (the kernel driver recovering from a hang, usually another client's) is reported here once.
++// Freedreno's context keeps working after it, so carry on: aborting took the whole session down, every app
++// with it (Omarchy Mobile, OnePlus 13, October 20).
++static bool gpuWasReset() {
++    const GLenum RESETSTATUS = glGetGraphicsResetStatus();
++    if (RESETSTATUS == GL_NO_ERROR)
++        return false;
++    const char* what = RESETSTATUS == GL_GUILTY_CONTEXT_RESET ? "GL_GUILTY_CONTEXT_RESET" :
++        RESETSTATUS == GL_INNOCENT_CONTEXT_RESET                ? "GL_INNOCENT_CONTEXT_RESET" :
++        RESETSTATUS == GL_UNKNOWN_CONTEXT_RESET                 ? "GL_UNKNOWN_CONTEXT_RESET" :
++                                                                  "UNKNOWN??";
++    Log::logger->log(Log::ERR, "glGetGraphicsResetStatus returned {}: the GPU was reset, carrying on", what);
++    fprintf(stderr, "Hyprland: glGetGraphicsResetStatus returned %s: the GPU was reset, carrying on\n", what);
++    return true;
++}
++
+ void CHyprOpenGLImpl::beginSimple(PHLMONITOR pMonitor, const CRegion& damage, SP<IRenderbuffer> rb, SP<IFramebuffer> fb) {
+     g_pHyprRenderer->m_renderData.pMonitor = pMonitor;
+ 
+-    const GLenum RESETSTATUS = glGetGraphicsResetStatus();
+-    if (RESETSTATUS != GL_NO_ERROR) {
+-        std::string errStr = "";
+-        switch (RESETSTATUS) {
+-            case GL_GUILTY_CONTEXT_RESET: errStr = "GL_GUILTY_CONTEXT_RESET"; break;
+-            case GL_INNOCENT_CONTEXT_RESET: errStr = "GL_INNOCENT_CONTEXT_RESET"; break;
+-            case GL_UNKNOWN_CONTEXT_RESET: errStr = "GL_UNKNOWN_CONTEXT_RESET"; break;
+-            default: errStr = "UNKNOWN??"; break;
+-        }
+-        RASSERT(false, "Aborting, glGetGraphicsResetStatus returned {}. Cannot continue until proper GPU reset handling is implemented.", errStr);
+-        return;
+-    }
++    gpuWasReset();
+ 
+     TRACY_GPU_ZONE("RenderBeginSimple");
+ 
+@@ -717,18 +722,7 @@
+ void CHyprOpenGLImpl::begin(PHLMONITOR pMonitor, const CRegion& damage_, SP<IFramebuffer> fb, std::optional<CRegion> finalDamage) {
+     g_pHyprRenderer->m_renderData.pMonitor = pMonitor;
+ 
+-    const GLenum RESETSTATUS = glGetGraphicsResetStatus();
+-    if (RESETSTATUS != GL_NO_ERROR) {
+-        std::string errStr = "";
+-        switch (RESETSTATUS) {
+-            case GL_GUILTY_CONTEXT_RESET: errStr = "GL_GUILTY_CONTEXT_RESET"; break;
+-            case GL_INNOCENT_CONTEXT_RESET: errStr = "GL_INNOCENT_CONTEXT_RESET"; break;
+-            case GL_UNKNOWN_CONTEXT_RESET: errStr = "GL_UNKNOWN_CONTEXT_RESET"; break;
+-            default: errStr = "UNKNOWN??"; break;
+-        }
+-        RASSERT(false, "Aborting, glGetGraphicsResetStatus returned {}. Cannot continue until proper GPU reset handling is implemented.", errStr);
+-        return;
+-    }
++    gpuWasReset();
+ 
+     TRACY_GPU_ZONE("RenderBegin");
+ 

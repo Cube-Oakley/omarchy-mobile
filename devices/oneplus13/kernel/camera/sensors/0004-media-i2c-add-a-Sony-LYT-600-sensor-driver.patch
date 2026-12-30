@@ -1,0 +1,1985 @@
+Subject: [PATCH] media: i2c: add a Sony LYT-600 sensor driver
+
+[omarchy] The OnePlus 13 3x telephoto (chip ID 0x8202 at 0x0016, CCI1
+address 0x1a): three C-PHY trios from a 24 MHz INCK, binned 2048x1536 at
+24 fps (1440 Msps) and 4096x3072 at 30 fps (2004 Msps), RAW10 (BGGR in
+OPPO's module). Register tables from OPPO's MT6989 kernel modules
+(omegas2main_mipi_raw, GPL-2.0, which accepts 0x8202 and 0x8206): init,
+custom10 and capture. The link frequency and pixel rate follow the mode.
+Applies after 0003.
+
+---
+--- a/drivers/media/i2c/Kconfig
++++ b/drivers/media/i2c/Kconfig
+@@ -257,6 +257,18 @@
+ 	  To compile this driver as a module, choose M here: the
+ 	  module will be called imx615.
+ 
++config VIDEO_LYT600
++	tristate "Sony LYT-600 sensor support"
++	depends on GPIOLIB
++	select V4L2_CCI_I2C
++	help
++	  This is a Video4Linux2 sensor driver for the Sony LYT-600 camera
++	  (50 MP quad Bayer, binned 2048x1536 and 4096x3072 RAW10 on three
++	  C-PHY trios).
++
++	  To compile this driver as a module, choose M here: the
++	  module will be called lyt600.
++
+ config VIDEO_LYT808
+ 	tristate "Sony LYT-808 sensor support"
+ 	depends on GPIOLIB
+--- a/drivers/media/i2c/Makefile
++++ b/drivers/media/i2c/Makefile
+@@ -61,6 +61,7 @@
+ obj-$(CONFIG_VIDEO_IMX355) += imx355.o
+ obj-$(CONFIG_VIDEO_IMX412) += imx412.o
+ obj-$(CONFIG_VIDEO_IMX615) += imx615.o
++obj-$(CONFIG_VIDEO_LYT600) += lyt600.o
+ obj-$(CONFIG_VIDEO_LYT808) += lyt808.o
+ obj-$(CONFIG_VIDEO_IMX415) += imx415.o
+ obj-$(CONFIG_VIDEO_IMX678) += imx678.o
+--- a/drivers/media/i2c/lyt600.c
++++ b/drivers/media/i2c/lyt600.c
+@@ -0,0 +1,1940 @@
++// SPDX-License-Identifier: GPL-2.0
++/*
++ * Sony LYT-600 sensor driver (50 MP quad Bayer, chip ID 0x8202) on three
++ * C-PHY trios from a 24 MHz INCK: 4x4 binned 2048x1536 at 24 fps
++ * (1440 Msps) and 2x2 binned 4096x3072 at 30 fps (2004 Msps), RAW10.
++ *
++ * Register tables from OPPO's MT6989 kernel modules (omegas2main_mipi_raw,
++ * GPL-2.0, which accepts chip IDs 0x8202 and 0x8206): its init, custom10
++ * and capture modes. The driver follows the LYT-600 driver. Written for
++ * the OnePlus 13 3x telephoto.
++ */
++#include <linux/clk.h>
++#include <linux/delay.h>
++#include <linux/gpio/consumer.h>
++#include <linux/i2c.h>
++#include <linux/module.h>
++#include <linux/pm_runtime.h>
++#include <linux/regmap.h>
++#include <linux/regulator/consumer.h>
++#include <media/v4l2-cci.h>
++#include <media/v4l2-ctrls.h>
++#include <media/v4l2-fwnode.h>
++#include <media/v4l2-subdev.h>
++
++#define LYT600_REG_CHIP_ID		CCI_REG16(0x0016)
++#define LYT600_CHIP_ID			0x8202
++
++#define LYT600_REG_STREAMING		CCI_REG8(0x0100)
++#define LYT600_STREAMING_ON		0x01
++#define LYT600_STREAMING_OFF		0x00
++
++#define LYT600_REG_FRAME_COUNT		CCI_REG8(0x0005)
++#define LYT600_FRAME_COUNT_STANDBY	0xff
++#define LYT600_STANDBY_POLL_ITERS	20
++
++#define LYT600_REG_VTS			CCI_REG16(0x0340)
++#define LYT600_VTS_MAX			0xfffc
++
++#define LYT600_REG_EXPOSURE		CCI_REG16(0x0202)
++#define LYT600_EXPOSURE_MIN		6
++#define LYT600_EXPOSURE_STEP		4
++#define LYT600_EXPOSURE_DEFAULT		0x03e8
++
++/* Analogue gain: gain = 16384 / (16384 - code); 0 is 1x, 16128 is 64x. */
++#define LYT600_REG_AGAIN		CCI_REG16(0x0204)
++#define LYT600_AGAIN_MIN		0
++#define LYT600_AGAIN_MAX		16128
++#define LYT600_AGAIN_DEFAULT		0
++#define LYT600_AGAIN_STEP		1
++
++/* Digital gain: reg = real * 256 */
++#define LYT600_REG_DGAIN		CCI_REG16(0x020e)
++#define LYT600_DGAIN_MIN		0x0100
++#define LYT600_DGAIN_MAX		0x0fff
++#define LYT600_DGAIN_DEFAULT		LYT600_DGAIN_MIN
++#define LYT600_DGAIN_STEP		1
++
++#define LYT600_REG_TEST_PATTERN		CCI_REG16(0x0600)
++
++#define LYT600_XVCLK_RATE		24000000
++#define LYT600_DATA_TRIOS		3
++
++/* C-PHY symbol rates (OP PLL) */
++static const s64 lyt600_link_freqs[] = {
++	1440000000LL,
++	2004000000LL,
++};
++
++static const char * const lyt600_supply_names[] = {
++	"vio",
++	"vana",
++	"vdig",
++};
++
++#define LYT600_NUM_SUPPLIES	ARRAY_SIZE(lyt600_supply_names)
++
++struct lyt600_mode {
++	u32 width;
++	u32 height;
++	u32 hts;
++	u32 vts_min;
++	u32 exposure_margin;
++	u32 link_freq_index;
++	s64 pixel_rate;
++	const struct cci_reg_sequence *regs;
++	u32 num_regs;
++};
++
++/* omegas2main_init_setting: OPPO's MT6989 kernel modules (GPL-2.0), 24 MHz INCK */
++static const struct cci_reg_sequence lyt600_init_regs[] = {
++	{ CCI_REG8(0x0136), 0x18 },
++	{ CCI_REG8(0x0137), 0x00 },
++	{ CCI_REG8(0x961c), 0x04 },
++	{ CCI_REG8(0xf800), 0x18 },
++	{ CCI_REG8(0xf801), 0x18 },
++	{ CCI_REG8(0xf802), 0xc5 },
++	{ CCI_REG8(0xf803), 0x26 },
++	{ CCI_REG8(0xf804), 0x55 },
++	{ CCI_REG8(0xf805), 0xc4 },
++	{ CCI_REG8(0xf806), 0x3f },
++	{ CCI_REG8(0xf807), 0x00 },
++	{ CCI_REG8(0xf808), 0x17 },
++	{ CCI_REG8(0xf809), 0xfa },
++	{ CCI_REG8(0xf80a), 0x84 },
++	{ CCI_REG8(0xf80b), 0xbe },
++	{ CCI_REG8(0xf80c), 0x55 },
++	{ CCI_REG8(0xf80d), 0xc8 },
++	{ CCI_REG8(0xf80e), 0x3f },
++	{ CCI_REG8(0xf80f), 0x00 },
++	{ CCI_REG8(0xf810), 0x40 },
++	{ CCI_REG8(0xf811), 0x80 },
++	{ CCI_REG8(0xf812), 0x3a },
++	{ CCI_REG8(0xf813), 0xc4 },
++	{ CCI_REG8(0xfa00), 0x23 },
++	{ CCI_REG8(0xfa01), 0x23 },
++	{ CCI_REG8(0xfa02), 0xc5 },
++	{ CCI_REG8(0xfa03), 0x2b },
++	{ CCI_REG8(0xfa04), 0x55 },
++	{ CCI_REG8(0xfa05), 0xc4 },
++	{ CCI_REG8(0xfa06), 0x3f },
++	{ CCI_REG8(0xfa07), 0x00 },
++	{ CCI_REG8(0xfa08), 0x17 },
++	{ CCI_REG8(0xfa09), 0xfa },
++	{ CCI_REG8(0xfa0a), 0x84 },
++	{ CCI_REG8(0xfa0b), 0xbe },
++	{ CCI_REG8(0xfa0c), 0x55 },
++	{ CCI_REG8(0xfa0d), 0xc8 },
++	{ CCI_REG8(0xfa0e), 0x3f },
++	{ CCI_REG8(0xfa0f), 0x00 },
++	{ CCI_REG8(0xfa10), 0x40 },
++	{ CCI_REG8(0xfa11), 0x80 },
++	{ CCI_REG8(0xfa12), 0x3a },
++	{ CCI_REG8(0xfa13), 0xc4 },
++	{ CCI_REG8(0xfc00), 0x4f },
++	{ CCI_REG8(0xfc01), 0x06 },
++	{ CCI_REG8(0xfc02), 0xac },
++	{ CCI_REG8(0xfc03), 0x27 },
++	{ CCI_REG8(0xfc04), 0xac },
++	{ CCI_REG8(0xfc05), 0x1d },
++	{ CCI_REG8(0xfc06), 0xac },
++	{ CCI_REG8(0xfc07), 0x14 },
++	{ CCI_REG8(0xfc08), 0xfa },
++	{ CCI_REG8(0xfc09), 0xe8 },
++	{ CCI_REG8(0xfc0a), 0xeb },
++	{ CCI_REG8(0xfc0b), 0x2e },
++	{ CCI_REG8(0xfc0c), 0xd0 },
++	{ CCI_REG8(0xfc0d), 0x20 },
++	{ CCI_REG8(0xfc0e), 0x40 },
++	{ CCI_REG8(0xfc0f), 0x4f },
++	{ CCI_REG8(0xfc10), 0x1e },
++	{ CCI_REG8(0xfc11), 0x05 },
++	{ CCI_REG8(0xfc12), 0xd4 },
++	{ CCI_REG8(0xfc13), 0x18 },
++	{ CCI_REG8(0xfc14), 0x08 },
++	{ CCI_REG8(0xfc15), 0x00 },
++	{ CCI_REG8(0xfc16), 0xf6 },
++	{ CCI_REG8(0xfc17), 0x40 },
++	{ CCI_REG8(0xfc18), 0x06 },
++	{ CCI_REG8(0xfc19), 0xb7 },
++	{ CCI_REG8(0xfc1a), 0xbe },
++	{ CCI_REG8(0xfc1b), 0x06 },
++	{ CCI_REG8(0xfc1c), 0xf0 },
++	{ CCI_REG8(0xfc1d), 0x40 },
++	{ CCI_REG8(0xfc1e), 0x06 },
++	{ CCI_REG8(0xfc1f), 0xb8 },
++	{ CCI_REG8(0xfc20), 0x29 },
++	{ CCI_REG8(0xfc21), 0x25 },
++	{ CCI_REG8(0xfc22), 0x90 },
++	{ CCI_REG8(0xfc23), 0x2c },
++	{ CCI_REG8(0xfc24), 0x80 },
++	{ CCI_REG8(0xfc25), 0x22 },
++	{ CCI_REG8(0xfc26), 0xf6 },
++	{ CCI_REG8(0xfc27), 0x41 },
++	{ CCI_REG8(0xfc28), 0x05 },
++	{ CCI_REG8(0xfc29), 0x1c },
++	{ CCI_REG8(0xfc2a), 0xb8 },
++	{ CCI_REG8(0xfc2b), 0x8b },
++	{ CCI_REG8(0xfc2c), 0xd0 },
++	{ CCI_REG8(0xfc2d), 0x18 },
++	{ CCI_REG8(0xfc2e), 0x27 },
++	{ CCI_REG8(0xfc2f), 0x6c },
++	{ CCI_REG8(0xfc30), 0xf0 },
++	{ CCI_REG8(0xfc31), 0x02 },
++	{ CCI_REG8(0xfc32), 0x02 },
++	{ CCI_REG8(0xfc33), 0x74 },
++	{ CCI_REG8(0xfc34), 0xf6 },
++	{ CCI_REG8(0xfc35), 0x40 },
++	{ CCI_REG8(0xfc36), 0x07 },
++	{ CCI_REG8(0xfc37), 0x10 },
++	{ CCI_REG8(0xfc38), 0x0f },
++	{ CCI_REG8(0xfc39), 0x20 },
++	{ CCI_REG8(0xfc3a), 0xfa },
++	{ CCI_REG8(0xfc3b), 0xe8 },
++	{ CCI_REG8(0xfc3c), 0x03 },
++	{ CCI_REG8(0xfc3d), 0x8a },
++	{ CCI_REG8(0xfc3e), 0x80 },
++	{ CCI_REG8(0xfc3f), 0x04 },
++	{ CCI_REG8(0xfc40), 0x5f },
++	{ CCI_REG8(0xfc41), 0xf0 },
++	{ CCI_REG8(0xfc42), 0x29 },
++	{ CCI_REG8(0xfc43), 0x25 },
++	{ CCI_REG8(0xfc44), 0x90 },
++	{ CCI_REG8(0xfc45), 0x0a },
++	{ CCI_REG8(0xfc46), 0x50 },
++	{ CCI_REG8(0xfc47), 0x31 },
++	{ CCI_REG8(0xfc48), 0xfa },
++	{ CCI_REG8(0xfc49), 0xe8 },
++	{ CCI_REG8(0xfc4a), 0x03 },
++	{ CCI_REG8(0xfc4b), 0x7c },
++	{ CCI_REG8(0xfc4c), 0x80 },
++	{ CCI_REG8(0xfc4d), 0x04 },
++	{ CCI_REG8(0xfc4e), 0x09 },
++	{ CCI_REG8(0xfc4f), 0x50 },
++	{ CCI_REG8(0xfc50), 0xf4 },
++	{ CCI_REG8(0xfc51), 0x40 },
++	{ CCI_REG8(0xfc52), 0x06 },
++	{ CCI_REG8(0xfc53), 0xbc },
++	{ CCI_REG8(0xfc54), 0x50 },
++	{ CCI_REG8(0xfc55), 0xa1 },
++	{ CCI_REG8(0xfc56), 0xfa },
++	{ CCI_REG8(0xfc57), 0xe8 },
++	{ CCI_REG8(0xfc58), 0x03 },
++	{ CCI_REG8(0xfc59), 0x6e },
++	{ CCI_REG8(0xfc5a), 0xfa },
++	{ CCI_REG8(0xfc5b), 0xe8 },
++	{ CCI_REG8(0xfc5c), 0x02 },
++	{ CCI_REG8(0xfc5d), 0x9e },
++	{ CCI_REG8(0xfc5e), 0xa8 },
++	{ CCI_REG8(0xfc5f), 0x14 },
++	{ CCI_REG8(0xfc60), 0xa8 },
++	{ CCI_REG8(0xfc61), 0x1d },
++	{ CCI_REG8(0xfc62), 0xa8 },
++	{ CCI_REG8(0xfc63), 0x27 },
++	{ CCI_REG8(0xfc64), 0xa0 },
++	{ CCI_REG8(0xfc65), 0x09 },
++	{ CCI_REG8(0xfc66), 0x00 },
++	{ CCI_REG8(0xfc67), 0x00 },
++	{ CCI_REG8(0x4331), 0x01 },
++	{ CCI_REG8(0x3304), 0x00 },
++	{ CCI_REG8(0x33f0), 0x0a },
++	{ CCI_REG8(0x33f1), 0x06 },
++	{ CCI_REG8(0x0111), 0x03 },
++	{ CCI_REG8(0x3855), 0x01 },
++	{ CCI_REG8(0x0808), 0x02 },
++	{ CCI_REG8(0x0d06), 0x82 },
++	{ CCI_REG8(0x0d07), 0x02 },
++	{ CCI_REG8(0x0d12), 0x78 },
++	{ CCI_REG8(0x0d13), 0x01 },
++	{ CCI_REG8(0x0d0d), 0x00 },
++	{ CCI_REG8(0x0d08), 0x01 },
++	{ CCI_REG8(0x1012), 0x00 },
++	{ CCI_REG8(0x2edf), 0x07 },
++	{ CCI_REG8(0x3953), 0x01 },
++	{ CCI_REG8(0x3954), 0x01 },
++	{ CCI_REG8(0x3955), 0x01 },
++	{ CCI_REG8(0x3b30), 0x01 },
++	{ CCI_REG8(0x3b32), 0x12 },
++	{ CCI_REG8(0x3b33), 0x04 },
++	{ CCI_REG8(0x3b34), 0x0a },
++	{ CCI_REG8(0x3b36), 0xb2 },
++	{ CCI_REG8(0x3b40), 0x00 },
++	{ CCI_REG8(0x3b42), 0x0a },
++	{ CCI_REG8(0x3b43), 0x04 },
++	{ CCI_REG8(0x3b45), 0x0d },
++	{ CCI_REG8(0x3b46), 0x40 },
++	{ CCI_REG8(0x5a1d), 0x52 },
++	{ CCI_REG8(0x5a27), 0x19 },
++	{ CCI_REG8(0x5a37), 0xc8 },
++	{ CCI_REG8(0x5a39), 0x25 },
++	{ CCI_REG8(0x5a3d), 0x0e },
++	{ CCI_REG8(0x5a41), 0x19 },
++	{ CCI_REG8(0x5a47), 0x62 },
++	{ CCI_REG8(0x5a51), 0x52 },
++	{ CCI_REG8(0x5a5b), 0x19 },
++	{ CCI_REG8(0x5a69), 0xc8 },
++	{ CCI_REG8(0x5a6b), 0x25 },
++	{ CCI_REG8(0x5a6f), 0x11 },
++	{ CCI_REG8(0x5a73), 0x19 },
++	{ CCI_REG8(0x5a79), 0x8a },
++	{ CCI_REG8(0x5a83), 0x52 },
++	{ CCI_REG8(0x5a8d), 0x19 },
++	{ CCI_REG8(0x5a9b), 0xc8 },
++	{ CCI_REG8(0x5a9d), 0x25 },
++	{ CCI_REG8(0x5aa1), 0x52 },
++	{ CCI_REG8(0x5aa5), 0x19 },
++	{ CCI_REG8(0x5aab), 0x93 },
++	{ CCI_REG8(0x5ab5), 0x52 },
++	{ CCI_REG8(0x5abf), 0x19 },
++	{ CCI_REG8(0x5acd), 0xc8 },
++	{ CCI_REG8(0x5acf), 0x25 },
++	{ CCI_REG8(0x5ad3), 0x11 },
++	{ CCI_REG8(0x5ad7), 0x19 },
++	{ CCI_REG8(0x5add), 0x4b },
++	{ CCI_REG8(0x5ae7), 0x52 },
++	{ CCI_REG8(0x5af1), 0x19 },
++	{ CCI_REG8(0x5af5), 0x2d },
++	{ CCI_REG8(0x5aff), 0xc8 },
++	{ CCI_REG8(0x5b01), 0x25 },
++	{ CCI_REG8(0x5b05), 0x0e },
++	{ CCI_REG8(0x5b09), 0x19 },
++	{ CCI_REG8(0x5b0d), 0x9e },
++	{ CCI_REG8(0x5b0f), 0x34 },
++	{ CCI_REG8(0x5b21), 0x19 },
++	{ CCI_REG8(0x5b27), 0x2d },
++	{ CCI_REG8(0x5b33), 0x19 },
++	{ CCI_REG8(0x5b39), 0x9e },
++	{ CCI_REG8(0x5b3f), 0x52 },
++	{ CCI_REG8(0x5b49), 0x19 },
++	{ CCI_REG8(0x5b4d), 0x87 },
++	{ CCI_REG8(0x5b57), 0xc8 },
++	{ CCI_REG8(0x5b59), 0x25 },
++	{ CCI_REG8(0x5b5d), 0x0e },
++	{ CCI_REG8(0x5b61), 0x19 },
++	{ CCI_REG8(0x5b65), 0xda },
++	{ CCI_REG8(0x5b6d), 0x52 },
++	{ CCI_REG8(0x5b79), 0x19 },
++	{ CCI_REG8(0x5b7f), 0x2d },
++	{ CCI_REG8(0x5b8b), 0x19 },
++	{ CCI_REG8(0x5b91), 0x9e },
++	{ CCI_REG8(0x5b97), 0x52 },
++	{ CCI_REG8(0x5ba1), 0x19 },
++	{ CCI_REG8(0x5ba5), 0x2d },
++	{ CCI_REG8(0x5baf), 0xc8 },
++	{ CCI_REG8(0x5bb1), 0x25 },
++	{ CCI_REG8(0x5bb5), 0x11 },
++	{ CCI_REG8(0x5bb9), 0x19 },
++	{ CCI_REG8(0x5bbd), 0x9e },
++	{ CCI_REG8(0x5bbf), 0x5c },
++	{ CCI_REG8(0x5bd1), 0x19 },
++	{ CCI_REG8(0x5bd7), 0x2d },
++	{ CCI_REG8(0x5be3), 0x19 },
++	{ CCI_REG8(0x5be9), 0x9e },
++	{ CCI_REG8(0x5bef), 0x52 },
++	{ CCI_REG8(0x5bf9), 0x19 },
++	{ CCI_REG8(0x5bfd), 0x87 },
++	{ CCI_REG8(0x5c07), 0xc8 },
++	{ CCI_REG8(0x5c09), 0x25 },
++	{ CCI_REG8(0x5c0d), 0x11 },
++	{ CCI_REG8(0x5c11), 0x19 },
++	{ CCI_REG8(0x5c15), 0xda },
++	{ CCI_REG8(0x5c29), 0x19 },
++	{ CCI_REG8(0x5c2f), 0x2d },
++	{ CCI_REG8(0x5c3b), 0x19 },
++	{ CCI_REG8(0x5c41), 0x9e },
++	{ CCI_REG8(0x5c47), 0x52 },
++	{ CCI_REG8(0x5c51), 0x19 },
++	{ CCI_REG8(0x5c57), 0x41 },
++	{ CCI_REG8(0x5c5f), 0xc8 },
++	{ CCI_REG8(0x5c61), 0x25 },
++	{ CCI_REG8(0x5c65), 0x11 },
++	{ CCI_REG8(0x5c69), 0x19 },
++	{ CCI_REG8(0x5c6e), 0x01 },
++	{ CCI_REG8(0x5c6f), 0x13 },
++	{ CCI_REG8(0x5c85), 0xc8 },
++	{ CCI_REG8(0x5c87), 0x25 },
++	{ CCI_REG8(0x5c8b), 0x1b },
++	{ CCI_REG8(0x5c8f), 0x19 },
++	{ CCI_REG8(0x5c95), 0x41 },
++	{ CCI_REG8(0x5c9b), 0x52 },
++	{ CCI_REG8(0x5ca5), 0x19 },
++	{ CCI_REG8(0x5caa), 0x03 },
++	{ CCI_REG8(0x5cab), 0xde },
++	{ CCI_REG8(0x5cb3), 0xc8 },
++	{ CCI_REG8(0x5cb5), 0x25 },
++	{ CCI_REG8(0x5cb9), 0x11 },
++	{ CCI_REG8(0x5cbd), 0x19 },
++	{ CCI_REG8(0x5cc3), 0xb8 },
++	{ CCI_REG8(0x5cd9), 0xc8 },
++	{ CCI_REG8(0x5cdb), 0x25 },
++	{ CCI_REG8(0x5cdf), 0x1b },
++	{ CCI_REG8(0x5ce3), 0x19 },
++	{ CCI_REG8(0x5ce8), 0x03 },
++	{ CCI_REG8(0x5ce9), 0xde },
++	{ CCI_REG8(0x5cef), 0x52 },
++	{ CCI_REG8(0x5cf9), 0x19 },
++	{ CCI_REG8(0x5cff), 0x79 },
++	{ CCI_REG8(0x5d07), 0xc8 },
++	{ CCI_REG8(0x5d09), 0x25 },
++	{ CCI_REG8(0x5d0c), 0x00 },
++	{ CCI_REG8(0x5d0d), 0x52 },
++	{ CCI_REG8(0x5d11), 0x19 },
++	{ CCI_REG8(0x5d16), 0x01 },
++	{ CCI_REG8(0x5d17), 0x28 },
++	{ CCI_REG8(0x5d2d), 0xc8 },
++	{ CCI_REG8(0x5d2f), 0x25 },
++	{ CCI_REG8(0x5d33), 0x53 },
++	{ CCI_REG8(0x5d37), 0x19 },
++	{ CCI_REG8(0x5d3d), 0x79 },
++	{ CCI_REG8(0x5d43), 0x52 },
++	{ CCI_REG8(0x5d4d), 0x19 },
++	{ CCI_REG8(0x5d51), 0x2d },
++	{ CCI_REG8(0x5d53), 0x41 },
++	{ CCI_REG8(0x5d55), 0x6b },
++	{ CCI_REG8(0x5d5b), 0xc8 },
++	{ CCI_REG8(0x5d5d), 0x25 },
++	{ CCI_REG8(0x5d61), 0x11 },
++	{ CCI_REG8(0x5d65), 0x19 },
++	{ CCI_REG8(0x5d69), 0x9e },
++	{ CCI_REG8(0x5d6b), 0xd0 },
++	{ CCI_REG8(0x5d7d), 0x19 },
++	{ CCI_REG8(0x5d83), 0x2d },
++	{ CCI_REG8(0x5d95), 0xc8 },
++	{ CCI_REG8(0x5d97), 0x25 },
++	{ CCI_REG8(0x5d9b), 0x1b },
++	{ CCI_REG8(0x5d9f), 0x19 },
++	{ CCI_REG8(0x5da5), 0x41 },
++	{ CCI_REG8(0x5db1), 0x19 },
++	{ CCI_REG8(0x5db7), 0x6b },
++	{ CCI_REG8(0x5dc3), 0x19 },
++	{ CCI_REG8(0x5dc9), 0x9e },
++	{ CCI_REG8(0x5dcf), 0x52 },
++	{ CCI_REG8(0x5dd9), 0x19 },
++	{ CCI_REG8(0x5ddd), 0x87 },
++	{ CCI_REG8(0x5ddf), 0x41 },
++	{ CCI_REG8(0x5de1), 0x41 },
++	{ CCI_REG8(0x5de7), 0xc8 },
++	{ CCI_REG8(0x5de9), 0x25 },
++	{ CCI_REG8(0x5ded), 0x11 },
++	{ CCI_REG8(0x5df1), 0x19 },
++	{ CCI_REG8(0x5df5), 0xda },
++	{ CCI_REG8(0x5df7), 0x4a },
++	{ CCI_REG8(0x5e09), 0x19 },
++	{ CCI_REG8(0x5e0f), 0x2d },
++	{ CCI_REG8(0x5e21), 0xc8 },
++	{ CCI_REG8(0x5e23), 0x25 },
++	{ CCI_REG8(0x5e27), 0x1b },
++	{ CCI_REG8(0x5e2b), 0x19 },
++	{ CCI_REG8(0x5e31), 0x41 },
++	{ CCI_REG8(0x5e3d), 0x19 },
++	{ CCI_REG8(0x5e43), 0x6b },
++	{ CCI_REG8(0x5e4f), 0x19 },
++	{ CCI_REG8(0x5e55), 0x9e },
++	{ CCI_REG8(0x5e5b), 0x52 },
++	{ CCI_REG8(0x5e65), 0x19 },
++	{ CCI_REG8(0x5e69), 0x2d },
++	{ CCI_REG8(0x5e6b), 0x41 },
++	{ CCI_REG8(0x5e73), 0xc8 },
++	{ CCI_REG8(0x5e75), 0x25 },
++	{ CCI_REG8(0x5e79), 0x11 },
++	{ CCI_REG8(0x5e7d), 0x19 },
++	{ CCI_REG8(0x5e81), 0x9e },
++	{ CCI_REG8(0x5e83), 0xfb },
++	{ CCI_REG8(0x5e95), 0x19 },
++	{ CCI_REG8(0x5e9b), 0x2d },
++	{ CCI_REG8(0x5ead), 0xc8 },
++	{ CCI_REG8(0x5eaf), 0x25 },
++	{ CCI_REG8(0x5eb3), 0x1b },
++	{ CCI_REG8(0x5eb7), 0x19 },
++	{ CCI_REG8(0x5ebd), 0x41 },
++	{ CCI_REG8(0x5ec9), 0x19 },
++	{ CCI_REG8(0x5ecf), 0x9e },
++	{ CCI_REG8(0x5ed5), 0x52 },
++	{ CCI_REG8(0x5edf), 0x19 },
++	{ CCI_REG8(0x5ee3), 0x2d },
++	{ CCI_REG8(0x5ee5), 0x5a },
++	{ CCI_REG8(0x5ee7), 0x41 },
++	{ CCI_REG8(0x5eef), 0xc8 },
++	{ CCI_REG8(0x5ef1), 0x25 },
++	{ CCI_REG8(0x5ef5), 0x11 },
++	{ CCI_REG8(0x5ef9), 0x19 },
++	{ CCI_REG8(0x5efd), 0xda },
++	{ CCI_REG8(0x5eff), 0xcb },
++	{ CCI_REG8(0x5f11), 0x19 },
++	{ CCI_REG8(0x5f17), 0x2d },
++	{ CCI_REG8(0x5f23), 0x19 },
++	{ CCI_REG8(0x5f29), 0x2d },
++	{ CCI_REG8(0x5f3b), 0xc8 },
++	{ CCI_REG8(0x5f3d), 0x25 },
++	{ CCI_REG8(0x5f41), 0x1b },
++	{ CCI_REG8(0x5f45), 0x19 },
++	{ CCI_REG8(0x5f4b), 0x41 },
++	{ CCI_REG8(0x5f57), 0x19 },
++	{ CCI_REG8(0x5f5d), 0x9e },
++	{ CCI_REG8(0x5f63), 0x52 },
++	{ CCI_REG8(0x5f6d), 0x19 },
++	{ CCI_REG8(0x5f7f), 0x55 },
++	{ CCI_REG8(0x5f83), 0x0e },
++	{ CCI_REG8(0x5f87), 0x19 },
++	{ CCI_REG8(0x5f93), 0x12 },
++	{ CCI_REG8(0x6c06), 0xff },
++	{ CCI_REG8(0x6c07), 0xff },
++	{ CCI_REG8(0x6c0e), 0x00 },
++	{ CCI_REG8(0x6c0f), 0x02 },
++	{ CCI_REG8(0x6c11), 0xd9 },
++	{ CCI_REG8(0x6c12), 0xff },
++	{ CCI_REG8(0x6c13), 0xff },
++	{ CCI_REG8(0x6c1a), 0x00 },
++	{ CCI_REG8(0x6c1b), 0x02 },
++	{ CCI_REG8(0x6c1d), 0xd9 },
++	{ CCI_REG8(0x6c1e), 0xff },
++	{ CCI_REG8(0x6c1f), 0xff },
++	{ CCI_REG8(0x6c26), 0x00 },
++	{ CCI_REG8(0x6c27), 0x02 },
++	{ CCI_REG8(0x6c29), 0xd9 },
++	{ CCI_REG8(0x6c2a), 0xff },
++	{ CCI_REG8(0x6c2b), 0xff },
++	{ CCI_REG8(0x6c32), 0x00 },
++	{ CCI_REG8(0x6c33), 0x02 },
++	{ CCI_REG8(0x6c35), 0xd9 },
++	{ CCI_REG8(0x6c36), 0xff },
++	{ CCI_REG8(0x6c37), 0xff },
++	{ CCI_REG8(0x6c3e), 0x00 },
++	{ CCI_REG8(0x6c3f), 0x02 },
++	{ CCI_REG8(0x6c41), 0xd9 },
++	{ CCI_REG8(0x6c42), 0xff },
++	{ CCI_REG8(0x6c43), 0xff },
++	{ CCI_REG8(0x6c4a), 0x00 },
++	{ CCI_REG8(0x6c4b), 0x02 },
++	{ CCI_REG8(0x6c4d), 0xd9 },
++	{ CCI_REG8(0x6c4e), 0xff },
++	{ CCI_REG8(0x6c4f), 0xff },
++	{ CCI_REG8(0x6c5a), 0xff },
++	{ CCI_REG8(0x6c5b), 0xff },
++	{ CCI_REG8(0x6c66), 0xff },
++	{ CCI_REG8(0x6c67), 0xff },
++	{ CCI_REG8(0x6c72), 0xff },
++	{ CCI_REG8(0x6c73), 0xff },
++	{ CCI_REG8(0x6c7e), 0xff },
++	{ CCI_REG8(0x6c7f), 0xff },
++	{ CCI_REG8(0x6caa), 0x00 },
++	{ CCI_REG8(0x6cab), 0x02 },
++	{ CCI_REG8(0x6cad), 0xd9 },
++	{ CCI_REG8(0x6cae), 0x00 },
++	{ CCI_REG8(0x6caf), 0x02 },
++	{ CCI_REG8(0x6cb1), 0xd9 },
++	{ CCI_REG8(0x6cb2), 0x00 },
++	{ CCI_REG8(0x6cb3), 0x02 },
++	{ CCI_REG8(0x6cb5), 0xd9 },
++	{ CCI_REG8(0x6cb6), 0x00 },
++	{ CCI_REG8(0x6cb7), 0x02 },
++	{ CCI_REG8(0x6cb9), 0xd9 },
++	{ CCI_REG8(0x6cba), 0x00 },
++	{ CCI_REG8(0x6cbb), 0x02 },
++	{ CCI_REG8(0x6cbd), 0xd9 },
++	{ CCI_REG8(0x6e3f), 0xde },
++	{ CCI_REG8(0x6e47), 0xde },
++	{ CCI_REG8(0x6e4f), 0xde },
++	{ CCI_REG8(0x6e57), 0xde },
++	{ CCI_REG8(0x6e5f), 0xde },
++	{ CCI_REG8(0x6e67), 0xde },
++	{ CCI_REG8(0x6eb3), 0xde },
++	{ CCI_REG8(0x6eb7), 0xde },
++	{ CCI_REG8(0x6ebb), 0xde },
++	{ CCI_REG8(0x6ebf), 0xde },
++	{ CCI_REG8(0x6ec3), 0xde },
++	{ CCI_REG8(0x7476), 0x00 },
++	{ CCI_REG8(0x7477), 0x00 },
++	{ CCI_REG8(0x7478), 0x00 },
++	{ CCI_REG8(0x7509), 0x00 },
++	{ CCI_REG8(0x750b), 0x00 },
++	{ CCI_REG8(0x7516), 0x01 },
++	{ CCI_REG8(0x7524), 0x0c },
++	{ CCI_REG8(0x7528), 0x02 },
++	{ CCI_REG8(0x7530), 0x03 },
++	{ CCI_REG8(0x7616), 0x0c },
++	{ CCI_REG8(0x7619), 0x0c },
++	{ CCI_REG8(0x761c), 0x0c },
++	{ CCI_REG8(0x761d), 0x0c },
++	{ CCI_REG8(0x761e), 0x0c },
++	{ CCI_REG8(0x761f), 0x0c },
++	{ CCI_REG8(0x7620), 0x00 },
++	{ CCI_REG8(0x7623), 0x00 },
++	{ CCI_REG8(0x7624), 0x00 },
++	{ CCI_REG8(0x7625), 0x00 },
++	{ CCI_REG8(0x7626), 0x00 },
++	{ CCI_REG8(0x7627), 0x00 },
++	{ CCI_REG8(0x7628), 0x00 },
++	{ CCI_REG8(0x7629), 0x00 },
++	{ CCI_REG8(0x762a), 0x00 },
++	{ CCI_REG8(0x762b), 0x00 },
++	{ CCI_REG8(0x762c), 0x00 },
++	{ CCI_REG8(0x762d), 0x00 },
++	{ CCI_REG8(0x762e), 0x00 },
++	{ CCI_REG8(0x762f), 0x00 },
++	{ CCI_REG8(0x7631), 0x07 },
++	{ CCI_REG8(0x7632), 0x07 },
++	{ CCI_REG8(0x7634), 0x07 },
++	{ CCI_REG8(0x7635), 0x07 },
++	{ CCI_REG8(0x76fc), 0x44 },
++	{ CCI_REG8(0x76fd), 0x2a },
++	{ CCI_REG8(0x76fe), 0x2c },
++	{ CCI_REG8(0x76ff), 0x26 },
++	{ CCI_REG8(0x7700), 0x43 },
++	{ CCI_REG8(0x7701), 0x2a },
++	{ CCI_REG8(0x7702), 0x2a },
++	{ CCI_REG8(0x7703), 0x26 },
++	{ CCI_REG8(0x7704), 0x2c },
++	{ CCI_REG8(0x7705), 0x2a },
++	{ CCI_REG8(0x7706), 0x2a },
++	{ CCI_REG8(0x7707), 0x65 },
++	{ CCI_REG8(0x7708), 0x44 },
++	{ CCI_REG8(0x7709), 0x48 },
++	{ CCI_REG8(0x770a), 0x40 },
++	{ CCI_REG8(0x770b), 0x64 },
++	{ CCI_REG8(0x770c), 0x44 },
++	{ CCI_REG8(0x770d), 0x44 },
++	{ CCI_REG8(0x770e), 0x40 },
++	{ CCI_REG8(0x770f), 0x48 },
++	{ CCI_REG8(0x7710), 0x44 },
++	{ CCI_REG8(0x7711), 0x44 },
++	{ CCI_REG8(0x7712), 0x45 },
++	{ CCI_REG8(0x7713), 0x43 },
++	{ CCI_REG8(0x7714), 0x47 },
++	{ CCI_REG8(0x7715), 0x40 },
++	{ CCI_REG8(0x7716), 0x42 },
++	{ CCI_REG8(0x7717), 0x43 },
++	{ CCI_REG8(0x7718), 0x43 },
++	{ CCI_REG8(0x7719), 0x40 },
++	{ CCI_REG8(0x771a), 0x47 },
++	{ CCI_REG8(0x771b), 0x43 },
++	{ CCI_REG8(0x771c), 0x43 },
++	{ CCI_REG8(0x771d), 0x5d },
++	{ CCI_REG8(0x771e), 0x43 },
++	{ CCI_REG8(0x771f), 0x46 },
++	{ CCI_REG8(0x7720), 0x40 },
++	{ CCI_REG8(0x7721), 0x62 },
++	{ CCI_REG8(0x7722), 0x43 },
++	{ CCI_REG8(0x7723), 0x43 },
++	{ CCI_REG8(0x7724), 0x40 },
++	{ CCI_REG8(0x7725), 0x46 },
++	{ CCI_REG8(0x7726), 0x43 },
++	{ CCI_REG8(0x7727), 0x43 },
++	{ CCI_REG8(0x7728), 0x41 },
++	{ CCI_REG8(0x7729), 0x43 },
++	{ CCI_REG8(0x772a), 0x3f },
++	{ CCI_REG8(0x772b), 0x41 },
++	{ CCI_REG8(0x772c), 0x41 },
++	{ CCI_REG8(0x772d), 0x3f },
++	{ CCI_REG8(0x772e), 0x43 },
++	{ CCI_REG8(0x772f), 0x41 },
++	{ CCI_REG8(0x7730), 0x41 },
++	{ CCI_REG8(0x7731), 0x40 },
++	{ CCI_REG8(0x7732), 0x42 },
++	{ CCI_REG8(0x7733), 0x3f },
++	{ CCI_REG8(0x7734), 0x40 },
++	{ CCI_REG8(0x7735), 0x40 },
++	{ CCI_REG8(0x7736), 0x3f },
++	{ CCI_REG8(0x7737), 0x42 },
++	{ CCI_REG8(0x7738), 0x40 },
++	{ CCI_REG8(0x7739), 0x40 },
++	{ CCI_REG8(0x773a), 0x40 },
++	{ CCI_REG8(0x773b), 0x15 },
++	{ CCI_REG8(0x773c), 0x16 },
++	{ CCI_REG8(0x773d), 0x09 },
++	{ CCI_REG8(0x773e), 0x3b },
++	{ CCI_REG8(0x773f), 0x15 },
++	{ CCI_REG8(0x7740), 0x15 },
++	{ CCI_REG8(0x7741), 0x09 },
++	{ CCI_REG8(0x7742), 0x16 },
++	{ CCI_REG8(0x7743), 0x15 },
++	{ CCI_REG8(0x7744), 0x15 },
++	{ CCI_REG8(0x7745), 0x63 },
++	{ CCI_REG8(0x7746), 0x2f },
++	{ CCI_REG8(0x7747), 0x2f },
++	{ CCI_REG8(0x7748), 0x19 },
++	{ CCI_REG8(0x7749), 0x5d },
++	{ CCI_REG8(0x774a), 0x2f },
++	{ CCI_REG8(0x774b), 0x2f },
++	{ CCI_REG8(0x774c), 0x19 },
++	{ CCI_REG8(0x774d), 0x2f },
++	{ CCI_REG8(0x774e), 0x2f },
++	{ CCI_REG8(0x774f), 0x2f },
++	{ CCI_REG8(0x7750), 0x45 },
++	{ CCI_REG8(0x7751), 0x2f },
++	{ CCI_REG8(0x7752), 0x2f },
++	{ CCI_REG8(0x7753), 0x24 },
++	{ CCI_REG8(0x7754), 0x43 },
++	{ CCI_REG8(0x7755), 0x2f },
++	{ CCI_REG8(0x7756), 0x2f },
++	{ CCI_REG8(0x7757), 0x24 },
++	{ CCI_REG8(0x7758), 0x2f },
++	{ CCI_REG8(0x7759), 0x2f },
++	{ CCI_REG8(0x775a), 0x2f },
++	{ CCI_REG8(0x775b), 0x57 },
++	{ CCI_REG8(0x775c), 0x39 },
++	{ CCI_REG8(0x775d), 0x36 },
++	{ CCI_REG8(0x775e), 0x32 },
++	{ CCI_REG8(0x775f), 0x64 },
++	{ CCI_REG8(0x7760), 0x39 },
++	{ CCI_REG8(0x7761), 0x39 },
++	{ CCI_REG8(0x7762), 0x32 },
++	{ CCI_REG8(0x7763), 0x36 },
++	{ CCI_REG8(0x7764), 0x39 },
++	{ CCI_REG8(0x7765), 0x39 },
++	{ CCI_REG8(0x7766), 0x3b },
++	{ CCI_REG8(0x7767), 0x3b },
++	{ CCI_REG8(0x7768), 0x3b },
++	{ CCI_REG8(0x7769), 0x3b },
++	{ CCI_REG8(0x776a), 0x3b },
++	{ CCI_REG8(0x776b), 0x3b },
++	{ CCI_REG8(0x776c), 0x3b },
++	{ CCI_REG8(0x776d), 0x3b },
++	{ CCI_REG8(0x776e), 0x3b },
++	{ CCI_REG8(0x776f), 0x41 },
++	{ CCI_REG8(0x7770), 0x40 },
++	{ CCI_REG8(0x7771), 0x3f },
++	{ CCI_REG8(0x7772), 0x41 },
++	{ CCI_REG8(0x7773), 0x41 },
++	{ CCI_REG8(0x7774), 0x3f },
++	{ CCI_REG8(0x7775), 0x40 },
++	{ CCI_REG8(0x7776), 0x41 },
++	{ CCI_REG8(0x7777), 0x41 },
++	{ CCI_REG8(0x7778), 0x0f },
++	{ CCI_REG8(0x7779), 0x0a },
++	{ CCI_REG8(0x777a), 0x0a },
++	{ CCI_REG8(0x777b), 0x0a },
++	{ CCI_REG8(0x777c), 0x0f },
++	{ CCI_REG8(0x777d), 0x0a },
++	{ CCI_REG8(0x777e), 0x0a },
++	{ CCI_REG8(0x777f), 0x0a },
++	{ CCI_REG8(0x7780), 0x0a },
++	{ CCI_REG8(0x7781), 0x0a },
++	{ CCI_REG8(0x7782), 0x0a },
++	{ CCI_REG8(0x7783), 0x0f },
++	{ CCI_REG8(0x7784), 0x0a },
++	{ CCI_REG8(0x7785), 0x0a },
++	{ CCI_REG8(0x7786), 0x0a },
++	{ CCI_REG8(0x7787), 0x0f },
++	{ CCI_REG8(0x7788), 0x0a },
++	{ CCI_REG8(0x7789), 0x0a },
++	{ CCI_REG8(0x778a), 0x0a },
++	{ CCI_REG8(0x778b), 0x0a },
++	{ CCI_REG8(0x778c), 0x0a },
++	{ CCI_REG8(0x778d), 0x0a },
++	{ CCI_REG8(0x778e), 0x14 },
++	{ CCI_REG8(0x778f), 0x0a },
++	{ CCI_REG8(0x7790), 0x0a },
++	{ CCI_REG8(0x7791), 0x0a },
++	{ CCI_REG8(0x7792), 0x0f },
++	{ CCI_REG8(0x7793), 0x0a },
++	{ CCI_REG8(0x7794), 0x0a },
++	{ CCI_REG8(0x7795), 0x0a },
++	{ CCI_REG8(0x7796), 0x0a },
++	{ CCI_REG8(0x7797), 0x0a },
++	{ CCI_REG8(0x7798), 0x0a },
++	{ CCI_REG8(0x7799), 0x14 },
++	{ CCI_REG8(0x779a), 0x0a },
++	{ CCI_REG8(0x779b), 0x0a },
++	{ CCI_REG8(0x779c), 0x0a },
++	{ CCI_REG8(0x779d), 0x0f },
++	{ CCI_REG8(0x779e), 0x0a },
++	{ CCI_REG8(0x779f), 0x0a },
++	{ CCI_REG8(0x77a0), 0x0a },
++	{ CCI_REG8(0x77a1), 0x0a },
++	{ CCI_REG8(0x77a2), 0x0a },
++	{ CCI_REG8(0x77a3), 0x0a },
++	{ CCI_REG8(0x77a4), 0x0a },
++	{ CCI_REG8(0x77a5), 0x0a },
++	{ CCI_REG8(0x77a6), 0x0a },
++	{ CCI_REG8(0x77a7), 0x0a },
++	{ CCI_REG8(0x77a8), 0x0a },
++	{ CCI_REG8(0x77a9), 0x0a },
++	{ CCI_REG8(0x77aa), 0x0a },
++	{ CCI_REG8(0x77ab), 0x0a },
++	{ CCI_REG8(0x77ac), 0x0a },
++	{ CCI_REG8(0x77ad), 0x0b },
++	{ CCI_REG8(0x77ae), 0x0a },
++	{ CCI_REG8(0x77af), 0x0a },
++	{ CCI_REG8(0x77b0), 0x0b },
++	{ CCI_REG8(0x77b1), 0x0b },
++	{ CCI_REG8(0x77b2), 0x0a },
++	{ CCI_REG8(0x77b3), 0x0a },
++	{ CCI_REG8(0x77b4), 0x0b },
++	{ CCI_REG8(0x77b5), 0x0b },
++	{ CCI_REG8(0x77f4), 0x01 },
++	{ CCI_REG8(0x77f5), 0x01 },
++	{ CCI_REG8(0x77f6), 0x01 },
++	{ CCI_REG8(0x77f8), 0x01 },
++	{ CCI_REG8(0x77f9), 0x01 },
++	{ CCI_REG8(0x77fb), 0x01 },
++	{ CCI_REG8(0x77fc), 0x01 },
++	{ CCI_REG8(0x7814), 0x2a },
++	{ CCI_REG8(0x7815), 0x01 },
++	{ CCI_REG8(0x7816), 0x01 },
++	{ CCI_REG8(0x7818), 0x2a },
++	{ CCI_REG8(0x7819), 0x01 },
++	{ CCI_REG8(0x781a), 0x01 },
++	{ CCI_REG8(0x781c), 0x01 },
++	{ CCI_REG8(0x781d), 0x01 },
++	{ CCI_REG8(0x781e), 0x01 },
++	{ CCI_REG8(0x781f), 0x2a },
++	{ CCI_REG8(0x7820), 0x01 },
++	{ CCI_REG8(0x7821), 0x01 },
++	{ CCI_REG8(0x7823), 0x2a },
++	{ CCI_REG8(0x7824), 0x01 },
++	{ CCI_REG8(0x7825), 0x01 },
++	{ CCI_REG8(0x7827), 0x01 },
++	{ CCI_REG8(0x7828), 0x01 },
++	{ CCI_REG8(0x7829), 0x01 },
++	{ CCI_REG8(0x782a), 0x2a },
++	{ CCI_REG8(0x782b), 0x0a },
++	{ CCI_REG8(0x782c), 0x0a },
++	{ CCI_REG8(0x782e), 0x2a },
++	{ CCI_REG8(0x782f), 0x0a },
++	{ CCI_REG8(0x7830), 0x0a },
++	{ CCI_REG8(0x7832), 0x0a },
++	{ CCI_REG8(0x7833), 0x0a },
++	{ CCI_REG8(0x7834), 0x0a },
++	{ CCI_REG8(0x7835), 0x2a },
++	{ CCI_REG8(0x7836), 0x19 },
++	{ CCI_REG8(0x7837), 0x19 },
++	{ CCI_REG8(0x7838), 0x2a },
++	{ CCI_REG8(0x7839), 0x2a },
++	{ CCI_REG8(0x783a), 0x19 },
++	{ CCI_REG8(0x783b), 0x19 },
++	{ CCI_REG8(0x783c), 0x2a },
++	{ CCI_REG8(0x783d), 0x19 },
++	{ CCI_REG8(0x783e), 0x19 },
++	{ CCI_REG8(0x783f), 0x19 },
++	{ CCI_REG8(0x7840), 0x1d },
++	{ CCI_REG8(0x7841), 0x1d },
++	{ CCI_REG8(0x7842), 0x2a },
++	{ CCI_REG8(0x7843), 0x1d },
++	{ CCI_REG8(0x7844), 0x1d },
++	{ CCI_REG8(0x7845), 0x2a },
++	{ CCI_REG8(0x7846), 0x1d },
++	{ CCI_REG8(0x7847), 0x1d },
++	{ CCI_REG8(0x7848), 0x1d },
++	{ CCI_REG8(0x7849), 0x2a },
++	{ CCI_REG8(0x784a), 0x2a },
++	{ CCI_REG8(0x784b), 0x2a },
++	{ CCI_REG8(0x784c), 0x2a },
++	{ CCI_REG8(0x784d), 0x2a },
++	{ CCI_REG8(0x784e), 0x2a },
++	{ CCI_REG8(0x784f), 0x2a },
++	{ CCI_REG8(0x7850), 0x2a },
++	{ CCI_REG8(0x7851), 0x2a },
++	{ CCI_REG8(0x7853), 0x50 },
++	{ CCI_REG8(0x7856), 0x50 },
++	{ CCI_REG8(0x7857), 0x50 },
++	{ CCI_REG8(0x785a), 0x50 },
++	{ CCI_REG8(0x785b), 0x50 },
++	{ CCI_REG8(0x785d), 0x50 },
++	{ CCI_REG8(0x7860), 0x50 },
++	{ CCI_REG8(0x7861), 0x50 },
++	{ CCI_REG8(0x7864), 0x50 },
++	{ CCI_REG8(0x7865), 0x50 },
++	{ CCI_REG8(0x7867), 0x50 },
++	{ CCI_REG8(0x786a), 0x50 },
++	{ CCI_REG8(0x786b), 0x50 },
++	{ CCI_REG8(0x7902), 0x15 },
++	{ CCI_REG8(0x7904), 0x13 },
++	{ CCI_REG8(0x7905), 0x15 },
++	{ CCI_REG8(0x7908), 0x13 },
++	{ CCI_REG8(0x7909), 0x08 },
++	{ CCI_REG8(0x790b), 0x11 },
++	{ CCI_REG8(0x790d), 0x0c },
++	{ CCI_REG8(0x790e), 0x08 },
++	{ CCI_REG8(0x790f), 0x08 },
++	{ CCI_REG8(0x7912), 0x0b },
++	{ CCI_REG8(0x7919), 0x06 },
++	{ CCI_REG8(0x791e), 0x06 },
++	{ CCI_REG8(0x791f), 0x06 },
++	{ CCI_REG8(0x7929), 0x00 },
++	{ CCI_REG8(0x792e), 0x00 },
++	{ CCI_REG8(0x792f), 0x00 },
++	{ CCI_REG8(0x7a2a), 0x19 },
++	{ CCI_REG8(0x7a2b), 0xf1 },
++	{ CCI_REG8(0x7a2c), 0x0f },
++	{ CCI_REG8(0x7a48), 0x0f },
++	{ CCI_REG8(0x7a49), 0x01 },
++	{ CCI_REG8(0x7a4a), 0x03 },
++	{ CCI_REG8(0x7a51), 0x09 },
++	{ CCI_REG8(0x7a58), 0x0f },
++	{ CCI_REG8(0x7a5d), 0x32 },
++	{ CCI_REG8(0x7a63), 0x32 },
++	{ CCI_REG8(0x7a6b), 0x3e },
++	{ CCI_REG8(0x7a71), 0x3e },
++	{ CCI_REG8(0x7aad), 0x99 },
++	{ CCI_REG8(0x7ab3), 0x99 },
++	{ CCI_REG8(0x7abb), 0xa5 },
++	{ CCI_REG8(0x7ac1), 0xa5 },
++	{ CCI_REG8(0x7afd), 0x66 },
++	{ CCI_REG8(0x7b05), 0x72 },
++	{ CCI_REG8(0x7b26), 0x12 },
++	{ CCI_REG8(0x7b27), 0x12 },
++	{ CCI_REG8(0x7b28), 0x12 },
++	{ CCI_REG8(0x7b29), 0x12 },
++	{ CCI_REG8(0x7b2a), 0x12 },
++	{ CCI_REG8(0x7b2b), 0x12 },
++	{ CCI_REG8(0x7b2c), 0x12 },
++	{ CCI_REG8(0x7b2d), 0x12 },
++	{ CCI_REG8(0x7b2e), 0x12 },
++	{ CCI_REG8(0x7b2f), 0x12 },
++	{ CCI_REG8(0x7b30), 0x12 },
++	{ CCI_REG8(0x7b31), 0x12 },
++	{ CCI_REG8(0x7b32), 0x12 },
++	{ CCI_REG8(0x7b33), 0x12 },
++	{ CCI_REG8(0x7b34), 0x12 },
++	{ CCI_REG8(0x7b35), 0x12 },
++	{ CCI_REG8(0x7b36), 0x12 },
++	{ CCI_REG8(0x7b37), 0x12 },
++	{ CCI_REG8(0x7b38), 0x12 },
++	{ CCI_REG8(0x7b39), 0x12 },
++	{ CCI_REG8(0x7b3a), 0x12 },
++	{ CCI_REG8(0x7b3b), 0x12 },
++	{ CCI_REG8(0x7b3c), 0x12 },
++	{ CCI_REG8(0x7b3d), 0x12 },
++	{ CCI_REG8(0x7b3e), 0x12 },
++	{ CCI_REG8(0x7b3f), 0x12 },
++	{ CCI_REG8(0x7b40), 0x12 },
++	{ CCI_REG8(0x7b41), 0x12 },
++	{ CCI_REG8(0x7b42), 0x12 },
++	{ CCI_REG8(0x7b43), 0x12 },
++	{ CCI_REG8(0x7b44), 0x12 },
++	{ CCI_REG8(0x7b45), 0x12 },
++	{ CCI_REG8(0x7b46), 0x12 },
++	{ CCI_REG8(0x7b47), 0x12 },
++	{ CCI_REG8(0x7b48), 0x12 },
++	{ CCI_REG8(0x7b49), 0x12 },
++	{ CCI_REG8(0x7b4a), 0x12 },
++	{ CCI_REG8(0x7b4b), 0x12 },
++	{ CCI_REG8(0x7b4c), 0x12 },
++	{ CCI_REG8(0x7b4d), 0x12 },
++	{ CCI_REG8(0x7c73), 0x0b },
++	{ CCI_REG8(0x7c74), 0x0b },
++	{ CCI_REG8(0x7c75), 0x0b },
++	{ CCI_REG8(0x7c76), 0x0b },
++	{ CCI_REG8(0x7c77), 0x0b },
++	{ CCI_REG8(0x7c78), 0x0b },
++	{ CCI_REG8(0x7c79), 0x0b },
++	{ CCI_REG8(0x7c7c), 0x0b },
++	{ CCI_REG8(0x7c7d), 0x0b },
++	{ CCI_REG8(0x7c7e), 0x0b },
++	{ CCI_REG8(0x7c7f), 0x0b },
++	{ CCI_REG8(0x7c80), 0x0b },
++	{ CCI_REG8(0x7c81), 0x0b },
++	{ CCI_REG8(0x7c83), 0x0b },
++	{ CCI_REG8(0x7c84), 0x0b },
++	{ CCI_REG8(0x7c85), 0x0b },
++	{ CCI_REG8(0x7c86), 0x0b },
++	{ CCI_REG8(0x7c87), 0x0b },
++	{ CCI_REG8(0x7c88), 0x0b },
++	{ CCI_REG8(0x7ca5), 0x01 },
++	{ CCI_REG8(0x7caa), 0x01 },
++	{ CCI_REG8(0x7cb0), 0x01 },
++	{ CCI_REG8(0x7cb5), 0x01 },
++	{ CCI_REG8(0x7cbb), 0x01 },
++	{ CCI_REG8(0x7cc0), 0x01 },
++	{ CCI_REG8(0x7cd1), 0x01 },
++	{ CCI_REG8(0x7cd6), 0x01 },
++	{ CCI_REG8(0x7cdc), 0x01 },
++	{ CCI_REG8(0x7ce1), 0x01 },
++	{ CCI_REG8(0x7ce7), 0x01 },
++	{ CCI_REG8(0x7cec), 0x01 },
++	{ CCI_REG8(0x90b3), 0x80 },
++	{ CCI_REG8(0x974a), 0x09 },
++	{ CCI_REG8(0x974b), 0x08 },
++	{ CCI_REG8(0x9752), 0x0e },
++	{ CCI_REG8(0x9753), 0xb4 },
++	{ CCI_REG8(0x975b), 0x0c },
++	{ CCI_REG8(0x9762), 0x09 },
++	{ CCI_REG8(0x9763), 0x08 },
++	{ CCI_REG8(0x976a), 0x09 },
++	{ CCI_REG8(0x976b), 0x08 },
++	{ CCI_REG8(0x9772), 0x0f },
++	{ CCI_REG8(0x9773), 0x7c },
++	{ CCI_REG8(0x978a), 0x09 },
++	{ CCI_REG8(0x978b), 0xe8 },
++	{ CCI_REG8(0xdda9), 0x4e },
++	{ CCI_REG8(0xde8d), 0x01 },
++	{ CCI_REG8(0xe24e), 0x00 },
++	{ CCI_REG8(0x7854), 0x50 },
++	{ CCI_REG8(0x7859), 0x50 },
++	{ CCI_REG8(0x785e), 0x50 },
++	{ CCI_REG8(0x7863), 0x50 },
++	{ CCI_REG8(0x7869), 0x50 },
++	{ CCI_REG8(0x7a5e), 0x00 },
++	{ CCI_REG8(0x7a5f), 0x32 },
++	{ CCI_REG8(0x7a66), 0x00 },
++	{ CCI_REG8(0x7a67), 0x32 },
++	{ CCI_REG8(0x7a6c), 0x00 },
++	{ CCI_REG8(0x7a6d), 0x3e },
++	{ CCI_REG8(0x7a74), 0x00 },
++	{ CCI_REG8(0x7a75), 0x3e },
++	{ CCI_REG8(0x7aae), 0x00 },
++	{ CCI_REG8(0x7aaf), 0x99 },
++	{ CCI_REG8(0x7ab6), 0x00 },
++	{ CCI_REG8(0x7ab7), 0x99 },
++	{ CCI_REG8(0x7abc), 0x00 },
++	{ CCI_REG8(0x7abd), 0xa5 },
++	{ CCI_REG8(0x7ac4), 0x00 },
++	{ CCI_REG8(0x7ac5), 0xa5 },
++	{ CCI_REG8(0x7b00), 0x00 },
++	{ CCI_REG8(0x7b01), 0x66 },
++	{ CCI_REG8(0x7b08), 0x00 },
++	{ CCI_REG8(0x7b09), 0x72 },
++	{ CCI_REG8(0x7ca6), 0x01 },
++	{ CCI_REG8(0x7ca9), 0x01 },
++	{ CCI_REG8(0x7cac), 0x01 },
++	{ CCI_REG8(0x7cad), 0x01 },
++	{ CCI_REG8(0x7cae), 0x01 },
++	{ CCI_REG8(0x7cb1), 0x01 },
++	{ CCI_REG8(0x7cb4), 0x01 },
++	{ CCI_REG8(0x7cb7), 0x01 },
++	{ CCI_REG8(0x7cb8), 0x01 },
++	{ CCI_REG8(0x7cb9), 0x01 },
++	{ CCI_REG8(0x7cbc), 0x01 },
++	{ CCI_REG8(0x7cbf), 0x01 },
++	{ CCI_REG8(0x7cc2), 0x01 },
++	{ CCI_REG8(0x7cc3), 0x01 },
++	{ CCI_REG8(0x7cc4), 0x01 },
++	{ CCI_REG8(0x7cd2), 0x01 },
++	{ CCI_REG8(0x7cd5), 0x01 },
++	{ CCI_REG8(0x7cd8), 0x01 },
++	{ CCI_REG8(0x7cd9), 0x01 },
++	{ CCI_REG8(0x7cda), 0x01 },
++	{ CCI_REG8(0x7cdd), 0x01 },
++	{ CCI_REG8(0x7ce0), 0x01 },
++	{ CCI_REG8(0x7ce3), 0x01 },
++	{ CCI_REG8(0x7ce4), 0x01 },
++	{ CCI_REG8(0x7ce5), 0x01 },
++	{ CCI_REG8(0x7ce8), 0x01 },
++	{ CCI_REG8(0x7ceb), 0x01 },
++	{ CCI_REG8(0x7cee), 0x01 },
++	{ CCI_REG8(0x7cef), 0x01 },
++	{ CCI_REG8(0x7cf0), 0x01 },
++	{ CCI_REG8(0xab30), 0x00 },
++	{ CCI_REG8(0xab31), 0x3c },
++	{ CCI_REG8(0xab32), 0x00 },
++	{ CCI_REG8(0xab33), 0x3c },
++	{ CCI_REG8(0xab34), 0x00 },
++	{ CCI_REG8(0xab35), 0x3c },
++	{ CCI_REG8(0xae24), 0x01 },
++	{ CCI_REG8(0xae25), 0x61 },
++	{ CCI_REG8(0xae26), 0x01 },
++	{ CCI_REG8(0xae27), 0xdf },
++	{ CCI_REG8(0xae28), 0x02 },
++	{ CCI_REG8(0xae29), 0xd0 },
++	{ CCI_REG8(0xab55), 0x23 },
++	{ CCI_REG8(0xab57), 0x23 },
++	{ CCI_REG8(0xab59), 0x23 },
++	{ CCI_REG8(0xab5b), 0x0a },
++	{ CCI_REG8(0xab5d), 0x0a },
++	{ CCI_REG8(0xab5f), 0x0a },
++	{ CCI_REG8(0xab73), 0x23 },
++	{ CCI_REG8(0xab75), 0x23 },
++	{ CCI_REG8(0xab77), 0x23 },
++	{ CCI_REG8(0xab79), 0x0a },
++	{ CCI_REG8(0xab7b), 0x0a },
++	{ CCI_REG8(0xab7d), 0x0a },
++	{ CCI_REG8(0x0d08), 0x00 },
++};
++
++/* omegas2main_custom10_setting: 4x4 binned 2048x1536 at 24 fps, 1440 Msps */
++static const struct cci_reg_sequence lyt600_2048x1536_regs[] = {
++	{ CCI_REG8(0x0112), 0x0a },
++	{ CCI_REG8(0x0113), 0x0a },
++	{ CCI_REG8(0x0114), 0x02 },
++	{ CCI_REG8(0x0342), 0x0f },
++	{ CCI_REG8(0x0343), 0xb8 },
++	{ CCI_REG8(0x3850), 0x00 },
++	{ CCI_REG8(0x3851), 0xa6 },
++	{ CCI_REG8(0x0340), 0x17 },
++	{ CCI_REG8(0x0341), 0x88 },
++	{ CCI_REG8(0x301c), 0x00 },
++	{ CCI_REG8(0x0344), 0x00 },
++	{ CCI_REG8(0x0345), 0x00 },
++	{ CCI_REG8(0x0346), 0x00 },
++	{ CCI_REG8(0x0347), 0x00 },
++	{ CCI_REG8(0x0348), 0x1f },
++	{ CCI_REG8(0x0349), 0xff },
++	{ CCI_REG8(0x034a), 0x17 },
++	{ CCI_REG8(0x034b), 0xff },
++	{ CCI_REG8(0x0900), 0x01 },
++	{ CCI_REG8(0x0901), 0x44 },
++	{ CCI_REG8(0x0902), 0x02 },
++	{ CCI_REG8(0x3005), 0x02 },
++	{ CCI_REG8(0x3006), 0x02 },
++	{ CCI_REG8(0x3140), 0x0a },
++	{ CCI_REG8(0x3144), 0x00 },
++	{ CCI_REG8(0x3148), 0x04 },
++	{ CCI_REG8(0x31c0), 0x43 },
++	{ CCI_REG8(0x31c1), 0x43 },
++	{ CCI_REG8(0x3205), 0x00 },
++	{ CCI_REG8(0x323c), 0x01 },
++	{ CCI_REG8(0x39ac), 0x01 },
++	{ CCI_REG8(0x0408), 0x00 },
++	{ CCI_REG8(0x0409), 0x00 },
++	{ CCI_REG8(0x040a), 0x00 },
++	{ CCI_REG8(0x040b), 0x00 },
++	{ CCI_REG8(0x040c), 0x08 },
++	{ CCI_REG8(0x040d), 0x00 },
++	{ CCI_REG8(0x040e), 0x06 },
++	{ CCI_REG8(0x040f), 0x00 },
++	{ CCI_REG8(0x034c), 0x08 },
++	{ CCI_REG8(0x034d), 0x00 },
++	{ CCI_REG8(0x034e), 0x06 },
++	{ CCI_REG8(0x034f), 0x00 },
++	{ CCI_REG8(0x0301), 0x05 },
++	{ CCI_REG8(0x0303), 0x02 },
++	{ CCI_REG8(0x0305), 0x04 },
++	{ CCI_REG8(0x0306), 0x00 },
++	{ CCI_REG8(0x0307), 0xf3 },
++	{ CCI_REG8(0x030b), 0x02 },
++	{ CCI_REG8(0x030d), 0x06 },
++	{ CCI_REG8(0x030e), 0x01 },
++	{ CCI_REG8(0x030f), 0x68 },
++	{ CCI_REG8(0x3104), 0x01 },
++	{ CCI_REG8(0x38a0), 0x00 },
++	{ CCI_REG8(0x38a1), 0x00 },
++	{ CCI_REG8(0x38a2), 0x00 },
++	{ CCI_REG8(0x38a3), 0x00 },
++	{ CCI_REG8(0x38a8), 0x00 },
++	{ CCI_REG8(0x38a9), 0x00 },
++	{ CCI_REG8(0x38aa), 0x00 },
++	{ CCI_REG8(0x38ab), 0x00 },
++	{ CCI_REG8(0x38b0), 0x03 },
++	{ CCI_REG8(0x38b1), 0xff },
++	{ CCI_REG8(0x38b4), 0x03 },
++	{ CCI_REG8(0x38b5), 0xff },
++	{ CCI_REG8(0x38b8), 0x03 },
++	{ CCI_REG8(0x38b9), 0xff },
++	{ CCI_REG8(0x38bc), 0x03 },
++	{ CCI_REG8(0x38bd), 0xff },
++	{ CCI_REG8(0x38d0), 0x05 },
++	{ CCI_REG8(0x38d1), 0x14 },
++	{ CCI_REG8(0x38d2), 0x05 },
++	{ CCI_REG8(0x38d3), 0x14 },
++	{ CCI_REG8(0x38d8), 0x14 },
++	{ CCI_REG8(0x38e0), 0x00 },
++	{ CCI_REG8(0x38e1), 0x00 },
++	{ CCI_REG8(0x38e2), 0x00 },
++	{ CCI_REG8(0x38e3), 0x00 },
++	{ CCI_REG8(0x38e4), 0x00 },
++	{ CCI_REG8(0x38e5), 0x00 },
++	{ CCI_REG8(0x38e6), 0x00 },
++	{ CCI_REG8(0x38e7), 0x00 },
++	{ CCI_REG8(0x3b00), 0x00 },
++	{ CCI_REG8(0x3b01), 0x00 },
++	{ CCI_REG8(0x3b04), 0x00 },
++	{ CCI_REG8(0x3b05), 0x00 },
++	{ CCI_REG8(0x0202), 0x03 },
++	{ CCI_REG8(0x0203), 0xe8 },
++	{ CCI_REG8(0x0204), 0x13 },
++	{ CCI_REG8(0x0205), 0x34 },
++	{ CCI_REG8(0x020e), 0x01 },
++	{ CCI_REG8(0x020f), 0x00 },
++	{ CCI_REG8(0x3103), 0x00 },
++	{ CCI_REG8(0x3422), 0x01 },
++	{ CCI_REG8(0x3423), 0xfc },
++	{ CCI_REG8(0x0e00), 0x00 },
++	{ CCI_REG8(0x30a4), 0x00 },
++	{ CCI_REG8(0x30a6), 0x00 },
++	{ CCI_REG8(0x30f2), 0x01 },
++	{ CCI_REG8(0x30f3), 0x01 },
++	{ CCI_REG8(0x30a5), 0x30 },
++	{ CCI_REG8(0x30a7), 0x30 },
++	{ CCI_REG8(0x30a2), 0x00 },
++	{ CCI_REG8(0x30f1), 0x01 },
++	{ CCI_REG8(0x30a3), 0x30 },
++	{ CCI_REG8(0x084e), 0x00 },
++	{ CCI_REG8(0x084f), 0x07 },
++	{ CCI_REG8(0x0850), 0x00 },
++	{ CCI_REG8(0x0851), 0x07 },
++	{ CCI_REG8(0x0852), 0x00 },
++	{ CCI_REG8(0x0853), 0x0d },
++	{ CCI_REG8(0x0854), 0x00 },
++	{ CCI_REG8(0x0855), 0x29 },
++	{ CCI_REG8(0x0858), 0x00 },
++	{ CCI_REG8(0x0859), 0x1f },
++};
++
++/* omegas2main_capture_setting: 2x2 binned 4096x3072 at 30 fps, 2004 Msps */
++static const struct cci_reg_sequence lyt600_4096x3072_regs[] = {
++	{ CCI_REG8(0x0112), 0x0a },
++	{ CCI_REG8(0x0113), 0x0a },
++	{ CCI_REG8(0x0114), 0x02 },
++	{ CCI_REG8(0x0342), 0x1d },
++	{ CCI_REG8(0x0343), 0x4c },
++	{ CCI_REG8(0x3850), 0x00 },
++	{ CCI_REG8(0x3851), 0xcd },
++	{ CCI_REG8(0x0340), 0x0f },
++	{ CCI_REG8(0x0341), 0x3c },
++	{ CCI_REG8(0x0344), 0x00 },
++	{ CCI_REG8(0x0345), 0x00 },
++	{ CCI_REG8(0x0346), 0x00 },
++	{ CCI_REG8(0x0347), 0x00 },
++	{ CCI_REG8(0x0348), 0x1f },
++	{ CCI_REG8(0x0349), 0xff },
++	{ CCI_REG8(0x034a), 0x17 },
++	{ CCI_REG8(0x034b), 0xff },
++	{ CCI_REG8(0x0900), 0x01 },
++	{ CCI_REG8(0x0901), 0x22 },
++	{ CCI_REG8(0x0902), 0x00 },
++	{ CCI_REG8(0x3005), 0x02 },
++	{ CCI_REG8(0x3006), 0x02 },
++	{ CCI_REG8(0x3140), 0x0a },
++	{ CCI_REG8(0x3144), 0x00 },
++	{ CCI_REG8(0x3148), 0x04 },
++	{ CCI_REG8(0x31c0), 0x41 },
++	{ CCI_REG8(0x31c1), 0x41 },
++	{ CCI_REG8(0x3205), 0x00 },
++	{ CCI_REG8(0x323c), 0x01 },
++	{ CCI_REG8(0x39ac), 0x01 },
++	{ CCI_REG8(0x0408), 0x00 },
++	{ CCI_REG8(0x0409), 0x00 },
++	{ CCI_REG8(0x040a), 0x00 },
++	{ CCI_REG8(0x040b), 0x00 },
++	{ CCI_REG8(0x040c), 0x10 },
++	{ CCI_REG8(0x040d), 0x00 },
++	{ CCI_REG8(0x040e), 0x0c },
++	{ CCI_REG8(0x040f), 0x00 },
++	{ CCI_REG8(0x034c), 0x10 },
++	{ CCI_REG8(0x034d), 0x00 },
++	{ CCI_REG8(0x034e), 0x0c },
++	{ CCI_REG8(0x034f), 0x00 },
++	{ CCI_REG8(0x0301), 0x05 },
++	{ CCI_REG8(0x0303), 0x02 },
++	{ CCI_REG8(0x0305), 0x04 },
++	{ CCI_REG8(0x0306), 0x01 },
++	{ CCI_REG8(0x0307), 0x6e },
++	{ CCI_REG8(0x030b), 0x01 },
++	{ CCI_REG8(0x030d), 0x06 },
++	{ CCI_REG8(0x030e), 0x01 },
++	{ CCI_REG8(0x030f), 0xf5 },
++	{ CCI_REG8(0x3104), 0x01 },
++	{ CCI_REG8(0x38a0), 0x00 },
++	{ CCI_REG8(0x38a1), 0xb4 },
++	{ CCI_REG8(0x38a2), 0x00 },
++	{ CCI_REG8(0x38a3), 0xe8 },
++	{ CCI_REG8(0x38a8), 0x00 },
++	{ CCI_REG8(0x38a9), 0x38 },
++	{ CCI_REG8(0x38aa), 0x00 },
++	{ CCI_REG8(0x38ab), 0x6a },
++	{ CCI_REG8(0x38b0), 0x03 },
++	{ CCI_REG8(0x38b1), 0xff },
++	{ CCI_REG8(0x38b4), 0x03 },
++	{ CCI_REG8(0x38b5), 0xff },
++	{ CCI_REG8(0x38b8), 0x03 },
++	{ CCI_REG8(0x38b9), 0xff },
++	{ CCI_REG8(0x38bc), 0x03 },
++	{ CCI_REG8(0x38bd), 0xff },
++	{ CCI_REG8(0x38d0), 0x0b },
++	{ CCI_REG8(0x38d1), 0x04 },
++	{ CCI_REG8(0x38d2), 0x08 },
++	{ CCI_REG8(0x38d3), 0xb0 },
++	{ CCI_REG8(0x38d8), 0x14 },
++	{ CCI_REG8(0x38e0), 0x00 },
++	{ CCI_REG8(0x38e1), 0x00 },
++	{ CCI_REG8(0x38e2), 0x00 },
++	{ CCI_REG8(0x38e3), 0x00 },
++	{ CCI_REG8(0x38e4), 0x00 },
++	{ CCI_REG8(0x38e5), 0x00 },
++	{ CCI_REG8(0x38e6), 0x00 },
++	{ CCI_REG8(0x38e7), 0x00 },
++	{ CCI_REG8(0x3b00), 0x08 },
++	{ CCI_REG8(0x3b01), 0x8e },
++	{ CCI_REG8(0x3b04), 0x00 },
++	{ CCI_REG8(0x3b05), 0x88 },
++	{ CCI_REG8(0x0202), 0x03 },
++	{ CCI_REG8(0x0203), 0xe8 },
++	{ CCI_REG8(0x0204), 0x13 },
++	{ CCI_REG8(0x0205), 0x34 },
++	{ CCI_REG8(0x020e), 0x01 },
++	{ CCI_REG8(0x020f), 0x00 },
++	{ CCI_REG8(0x3103), 0x00 },
++	{ CCI_REG8(0x3422), 0x01 },
++	{ CCI_REG8(0x3423), 0xfc },
++	{ CCI_REG8(0x0e00), 0x00 },
++	{ CCI_REG8(0x30a4), 0x00 },
++	{ CCI_REG8(0x30a6), 0x00 },
++	{ CCI_REG8(0x30f2), 0x01 },
++	{ CCI_REG8(0x30f3), 0x01 },
++	{ CCI_REG8(0x30a5), 0x30 },
++	{ CCI_REG8(0x30a7), 0x30 },
++	{ CCI_REG8(0x30a2), 0x00 },
++	{ CCI_REG8(0x30f1), 0x01 },
++	{ CCI_REG8(0x30a3), 0x30 },
++	{ CCI_REG8(0x084e), 0x00 },
++	{ CCI_REG8(0x084f), 0x11 },
++	{ CCI_REG8(0x0850), 0x00 },
++	{ CCI_REG8(0x0851), 0x0f },
++	{ CCI_REG8(0x0852), 0x00 },
++	{ CCI_REG8(0x0853), 0x1d },
++	{ CCI_REG8(0x0854), 0x00 },
++	{ CCI_REG8(0x0855), 0x29 },
++	{ CCI_REG8(0x0858), 0x00 },
++	{ CCI_REG8(0x0859), 0x1f },
++	{ CCI_REG8(0x38a0), 0x01 },
++	{ CCI_REG8(0x38a1), 0x44 },
++	{ CCI_REG8(0x38a2), 0x00 },
++	{ CCI_REG8(0x38a3), 0xf0 },
++	{ CCI_REG8(0x38a8), 0x01 },
++	{ CCI_REG8(0x38a9), 0xfa },
++	{ CCI_REG8(0x38aa), 0x00 },
++	{ CCI_REG8(0x38ab), 0x1c },
++	{ CCI_REG8(0x38d0), 0x01 },
++	{ CCI_REG8(0x38d1), 0x1a },
++	{ CCI_REG8(0x38d2), 0x01 },
++	{ CCI_REG8(0x38d3), 0x4a },
++	{ CCI_REG8(0x3b00), 0x07 },
++	{ CCI_REG8(0x3b01), 0x34 },
++	{ CCI_REG8(0x3b04), 0x07 },
++	{ CCI_REG8(0x3b05), 0xd4 },
++	{ CCI_REG8(0x38e0), 0x02 },
++	{ CCI_REG8(0x38e1), 0x42 },
++};
++
++static const struct lyt600_mode lyt600_modes[] = {
++	{
++		.width		= 2048,
++		.height		= 1536,
++		.hts		= 4024,
++		.vts_min	= 6024,
++		.exposure_margin = 56,
++		.link_freq_index = 0,
++		.pixel_rate	= 583200000,
++		.regs		= lyt600_2048x1536_regs,
++		.num_regs	= ARRAY_SIZE(lyt600_2048x1536_regs),
++	},
++	{
++		.width		= 4096,
++		.height		= 3072,
++		.hts		= 7500,
++		.vts_min	= 3900,
++		.exposure_margin = 56,
++		.link_freq_index = 1,
++		.pixel_rate	= 878400000,
++		.regs		= lyt600_4096x3072_regs,
++		.num_regs	= ARRAY_SIZE(lyt600_4096x3072_regs),
++	},
++};
++
++struct lyt600 {
++	struct v4l2_subdev	sd;
++	struct media_pad	pad;
++	struct regmap		*regmap;
++	struct clk		*inclk;
++	struct gpio_desc	*reset_gpio;
++	struct regulator_bulk_data supplies[LYT600_NUM_SUPPLIES];
++	struct v4l2_ctrl_handler ctrl_handler;
++	struct v4l2_ctrl	*link_freq;
++	struct v4l2_ctrl	*pixel_rate;
++	struct v4l2_ctrl	*vblank;
++	struct v4l2_ctrl	*hblank;
++	struct v4l2_ctrl	*exposure;
++	const struct lyt600_mode *mode;	/* under the control handler lock */
++};
++
++static inline struct lyt600 *sd_to_lyt600(struct v4l2_subdev *sd)
++{
++	return container_of(sd, struct lyt600, sd);
++}
++
++static int lyt600_power_on(struct device *dev)
++{
++	struct v4l2_subdev *sd = dev_get_drvdata(dev);
++	struct lyt600 *lyt600 = sd_to_lyt600(sd);
++	int ret;
++
++	ret = regulator_bulk_enable(LYT600_NUM_SUPPLIES, lyt600->supplies);
++	if (ret) {
++		dev_err(dev, "failed to enable regulators: %d\n", ret);
++		return ret;
++	}
++	usleep_range(3000, 4000);
++
++	ret = clk_prepare_enable(lyt600->inclk);
++	if (ret) {
++		dev_err(dev, "failed to enable clock: %d\n", ret);
++		goto err_regulators;
++	}
++	usleep_range(1000, 1500);
++
++	/* XCLR released with INCK running, then the sensor's start-up time. */
++	gpiod_set_value_cansleep(lyt600->reset_gpio, 0);
++	usleep_range(10000, 12000);
++
++	return 0;
++
++err_regulators:
++	regulator_bulk_disable(LYT600_NUM_SUPPLIES, lyt600->supplies);
++	return ret;
++}
++
++static int lyt600_power_off(struct device *dev)
++{
++	struct v4l2_subdev *sd = dev_get_drvdata(dev);
++	struct lyt600 *lyt600 = sd_to_lyt600(sd);
++
++	gpiod_set_value_cansleep(lyt600->reset_gpio, 1);
++	clk_disable_unprepare(lyt600->inclk);
++	regulator_bulk_disable(LYT600_NUM_SUPPLIES, lyt600->supplies);
++
++	return 0;
++}
++
++static int lyt600_check_id(struct lyt600 *lyt600)
++{
++	struct device *dev = lyt600->sd.dev;
++	u64 chip_id;
++	int ret;
++
++	ret = cci_read(lyt600->regmap, LYT600_REG_CHIP_ID, &chip_id, NULL);
++	if (ret)
++		return dev_err_probe(dev, ret, "failed to read chip ID\n");
++
++	if (chip_id != LYT600_CHIP_ID)
++		return dev_err_probe(dev, -ENODEV,
++				     "unexpected chip ID 0x%04llx, expected 0x%04x\n",
++				     chip_id, LYT600_CHIP_ID);
++
++	return 0;
++}
++
++static int lyt600_check_hwcfg(struct device *dev)
++{
++	struct fwnode_handle *fwnode = dev_fwnode(dev), *ep;
++	struct v4l2_fwnode_endpoint bus_cfg = {
++		.bus_type = V4L2_MBUS_CSI2_CPHY,
++	};
++	unsigned long freq_bitmap;
++	int ret;
++
++	if (!fwnode)
++		return -ENODEV;
++
++	ep = fwnode_graph_get_next_endpoint(fwnode, NULL);
++	if (!ep)
++		return dev_err_probe(dev, -EINVAL, "no endpoint found\n");
++
++	ret = v4l2_fwnode_endpoint_alloc_parse(ep, &bus_cfg);
++	fwnode_handle_put(ep);
++	if (ret)
++		return dev_err_probe(dev, ret, "failed to parse endpoint\n");
++
++	if (bus_cfg.bus.mipi_csi2.num_data_lanes != LYT600_DATA_TRIOS) {
++		ret = dev_err_probe(dev, -EINVAL,
++				    "only %u C-PHY trios supported\n",
++				    LYT600_DATA_TRIOS);
++		goto out;
++	}
++
++	ret = v4l2_link_freq_to_bitmap(dev, bus_cfg.link_frequencies,
++				       bus_cfg.nr_of_link_frequencies,
++				       lyt600_link_freqs,
++				       ARRAY_SIZE(lyt600_link_freqs),
++				       &freq_bitmap);
++
++out:
++	v4l2_fwnode_endpoint_free(&bus_cfg);
++
++	return ret;
++}
++
++static int lyt600_init(struct lyt600 *lyt600,
++		       const struct lyt600_mode *mode)
++{
++	int ret;
++
++	ret = cci_multi_reg_write(lyt600->regmap, lyt600_init_regs,
++				  ARRAY_SIZE(lyt600_init_regs), NULL);
++	if (ret)
++		return ret;
++
++	return cci_multi_reg_write(lyt600->regmap, mode->regs,
++				   mode->num_regs, NULL);
++}
++
++static const char * const lyt600_test_pattern_menu[] = {
++	"Disabled",
++	"Solid Color",
++	"Color Bars",
++	"Fade To Grey Color Bars",
++	"PN9",
++};
++
++static void lyt600_update_exposure_range(struct lyt600 *lyt600, u32 vblank)
++{
++	const struct lyt600_mode *mode = lyt600->mode;
++	u32 exposure_max = mode->height + vblank - mode->exposure_margin;
++
++	__v4l2_ctrl_modify_range(lyt600->exposure, lyt600->exposure->minimum,
++				 exposure_max, lyt600->exposure->step,
++				 min_t(s64, lyt600->exposure->default_value, exposure_max));
++}
++
++static int lyt600_s_ctrl(struct v4l2_ctrl *ctrl)
++{
++	struct lyt600 *lyt600 =
++		container_of(ctrl->handler, struct lyt600, ctrl_handler);
++	struct device *dev = lyt600->sd.dev;
++	int ret;
++
++	if (ctrl->id == V4L2_CID_VBLANK)
++		lyt600_update_exposure_range(lyt600, ctrl->val);
++
++	/* V4L2 controls are applied when the sensor is powered up for streaming. */
++	if (!pm_runtime_get_if_active(dev))
++		return 0;
++
++	switch (ctrl->id) {
++	case V4L2_CID_EXPOSURE:
++		ret = cci_write(lyt600->regmap, LYT600_REG_EXPOSURE,
++				ctrl->val, NULL);
++		break;
++
++	case V4L2_CID_ANALOGUE_GAIN:
++		ret = cci_write(lyt600->regmap, LYT600_REG_AGAIN,
++				ctrl->val, NULL);
++		break;
++
++	case V4L2_CID_DIGITAL_GAIN:
++		ret = cci_write(lyt600->regmap, LYT600_REG_DGAIN,
++				ctrl->val, NULL);
++		break;
++
++	case V4L2_CID_VBLANK:
++		ret = cci_write(lyt600->regmap, LYT600_REG_VTS,
++				lyt600->mode->height + ctrl->val, NULL);
++		break;
++
++	case V4L2_CID_TEST_PATTERN:
++		ret = cci_write(lyt600->regmap, LYT600_REG_TEST_PATTERN,
++				ctrl->val, NULL);
++		break;
++
++	default:
++		ret = -EINVAL;
++		break;
++	}
++
++	pm_runtime_put_autosuspend(dev);
++
++	return ret;
++}
++
++static const struct v4l2_ctrl_ops lyt600_ctrl_ops = {
++	.s_ctrl = lyt600_s_ctrl,
++};
++
++/* The blanking controls and exposure range for a mode */
++static void lyt600_set_mode(struct lyt600 *lyt600, const struct lyt600_mode *mode)
++{
++	u32 vblank = mode->vts_min - mode->height;
++	u32 hblank = mode->hts - mode->width;
++
++	lyt600->mode = mode;
++	__v4l2_ctrl_s_ctrl(lyt600->link_freq, mode->link_freq_index);
++	__v4l2_ctrl_modify_range(lyt600->pixel_rate, mode->pixel_rate, mode->pixel_rate,
++				 1, mode->pixel_rate);
++	__v4l2_ctrl_modify_range(lyt600->vblank, vblank, LYT600_VTS_MAX - mode->height,
++				 1, vblank);
++	__v4l2_ctrl_s_ctrl(lyt600->vblank, vblank);
++	__v4l2_ctrl_modify_range(lyt600->hblank, hblank, hblank, 1, hblank);
++	lyt600_update_exposure_range(lyt600, vblank);
++}
++
++static int lyt600_init_controls(struct lyt600 *lyt600)
++{
++	const struct lyt600_mode *mode = &lyt600_modes[0];
++	struct v4l2_ctrl_handler *hdlr = &lyt600->ctrl_handler;
++	struct v4l2_fwnode_device_properties props;
++	u32 vblank, hblank;
++	int ret;
++
++	v4l2_ctrl_handler_init(hdlr, 10);
++
++	lyt600->link_freq =
++		v4l2_ctrl_new_int_menu(hdlr, NULL, V4L2_CID_LINK_FREQ,
++				       ARRAY_SIZE(lyt600_link_freqs) - 1,
++				       mode->link_freq_index, lyt600_link_freqs);
++
++	lyt600->pixel_rate =
++		v4l2_ctrl_new_std(hdlr, &lyt600_ctrl_ops, V4L2_CID_PIXEL_RATE,
++				  mode->pixel_rate, mode->pixel_rate, 1,
++				  mode->pixel_rate);
++
++	vblank = mode->vts_min - mode->height;
++	lyt600->vblank =
++		v4l2_ctrl_new_std(hdlr, &lyt600_ctrl_ops, V4L2_CID_VBLANK,
++				  vblank, LYT600_VTS_MAX - mode->height, 1, vblank);
++
++	hblank = mode->hts - mode->width;
++	lyt600->hblank =
++		v4l2_ctrl_new_std(hdlr, NULL, V4L2_CID_HBLANK,
++				  hblank, hblank, 1, hblank);
++
++	lyt600->exposure =
++		v4l2_ctrl_new_std(hdlr, &lyt600_ctrl_ops, V4L2_CID_EXPOSURE,
++				  LYT600_EXPOSURE_MIN,
++				  mode->vts_min - mode->exposure_margin,
++				  LYT600_EXPOSURE_STEP, LYT600_EXPOSURE_DEFAULT);
++
++	v4l2_ctrl_new_std(hdlr, &lyt600_ctrl_ops, V4L2_CID_ANALOGUE_GAIN,
++			  LYT600_AGAIN_MIN, LYT600_AGAIN_MAX,
++			  LYT600_AGAIN_STEP, LYT600_AGAIN_DEFAULT);
++
++	v4l2_ctrl_new_std(hdlr, &lyt600_ctrl_ops, V4L2_CID_DIGITAL_GAIN,
++			  LYT600_DGAIN_MIN, LYT600_DGAIN_MAX,
++			  LYT600_DGAIN_STEP, LYT600_DGAIN_DEFAULT);
++
++	v4l2_ctrl_new_std_menu_items(hdlr, &lyt600_ctrl_ops,
++				     V4L2_CID_TEST_PATTERN,
++				     ARRAY_SIZE(lyt600_test_pattern_menu) - 1,
++				     0, 0, lyt600_test_pattern_menu);
++
++	ret = v4l2_fwnode_device_parse(lyt600->sd.dev, &props);
++	if (ret) {
++		v4l2_ctrl_handler_free(hdlr);
++		return ret;
++	}
++
++	ret = v4l2_ctrl_new_fwnode_properties(hdlr, &lyt600_ctrl_ops, &props);
++	if (ret) {
++		v4l2_ctrl_handler_free(hdlr);
++		return ret;
++	}
++
++	if (hdlr->error) {
++		ret = hdlr->error;
++		v4l2_ctrl_handler_free(hdlr);
++		return ret;
++	}
++
++	lyt600->link_freq->flags |= V4L2_CTRL_FLAG_READ_ONLY;
++	lyt600->hblank->flags |= V4L2_CTRL_FLAG_READ_ONLY;
++	lyt600->mode = mode;
++
++	lyt600->sd.ctrl_handler = hdlr;
++
++	return 0;
++}
++
++static int lyt600_enable_streams(struct v4l2_subdev *sd,
++				 struct v4l2_subdev_state *state,
++				 u32 pad, u64 streams_mask)
++{
++	struct lyt600 *lyt600 = sd_to_lyt600(sd);
++	struct device *dev = sd->dev;
++	int ret;
++
++	ret = pm_runtime_resume_and_get(dev);
++	if (ret < 0)
++		return ret;
++
++	ret = lyt600_init(lyt600, lyt600->mode);
++	if (ret) {
++		dev_err(dev, "failed to write init registers: %d\n", ret);
++		goto err_pm;
++	}
++
++	ret = __v4l2_ctrl_handler_setup(&lyt600->ctrl_handler);
++	if (ret)
++		goto err_pm;
++
++	ret = cci_write(lyt600->regmap, LYT600_REG_STREAMING,
++			LYT600_STREAMING_ON, NULL);
++	if (ret) {
++		dev_err(dev, "failed to start streaming: %d\n", ret);
++		goto err_pm;
++	}
++
++	return 0;
++
++err_pm:
++	pm_runtime_put_autosuspend(dev);
++	return ret;
++}
++
++static int lyt600_disable_streams(struct v4l2_subdev *sd,
++				  struct v4l2_subdev_state *state,
++				  u32 pad, u64 streams_mask)
++{
++	struct lyt600 *lyt600 = sd_to_lyt600(sd);
++	struct device *dev = sd->dev;
++	u64 val;
++	int ret;
++	int i;
++
++	ret = cci_write(lyt600->regmap, LYT600_REG_STREAMING,
++			LYT600_STREAMING_OFF, NULL);
++	if (ret)
++		dev_warn(dev, "failed to stop streaming: %d\n", ret);
++
++	/* Poll frame count register until it reads standby */
++	for (i = 0; i < LYT600_STANDBY_POLL_ITERS; i++) {
++		usleep_range(5000, 6000);
++		ret = cci_read(lyt600->regmap, LYT600_REG_FRAME_COUNT,
++			       &val, NULL);
++		if (!ret && val == LYT600_FRAME_COUNT_STANDBY)
++			break;
++	}
++	if (i == LYT600_STANDBY_POLL_ITERS)
++		dev_warn(dev, "timed out waiting for standby\n");
++
++	pm_runtime_put_autosuspend(dev);
++
++	return 0;
++}
++
++static int lyt600_enum_mbus_code(struct v4l2_subdev *sd,
++				 struct v4l2_subdev_state *state,
++				 struct v4l2_subdev_mbus_code_enum *code)
++{
++	if (code->index != 0)
++		return -EINVAL;
++
++	code->code = MEDIA_BUS_FMT_SBGGR10_1X10;
++
++	return 0;
++}
++
++static int lyt600_enum_frame_size(struct v4l2_subdev *sd,
++				  struct v4l2_subdev_state *state,
++				  struct v4l2_subdev_frame_size_enum *fse)
++{
++	if (fse->code != MEDIA_BUS_FMT_SBGGR10_1X10 ||
++	    fse->index >= ARRAY_SIZE(lyt600_modes))
++		return -EINVAL;
++
++	fse->min_width  = lyt600_modes[fse->index].width;
++	fse->max_width  = lyt600_modes[fse->index].width;
++	fse->min_height = lyt600_modes[fse->index].height;
++	fse->max_height = lyt600_modes[fse->index].height;
++
++	return 0;
++}
++
++static void lyt600_fill_format(const struct lyt600_mode *mode,
++			       struct v4l2_mbus_framefmt *fmt)
++{
++	fmt->width	= mode->width;
++	fmt->height	= mode->height;
++	fmt->code	= MEDIA_BUS_FMT_SBGGR10_1X10;
++	fmt->field	= V4L2_FIELD_NONE;
++	fmt->colorspace	= V4L2_COLORSPACE_RAW;
++	fmt->ycbcr_enc	= V4L2_YCBCR_ENC_DEFAULT;
++	fmt->quantization = V4L2_QUANTIZATION_DEFAULT;
++	fmt->xfer_func	= V4L2_XFER_FUNC_NONE;
++}
++
++static int lyt600_set_fmt(struct v4l2_subdev *sd,
++			  struct v4l2_subdev_state *state,
++			  struct v4l2_subdev_format *fmt)
++{
++	struct lyt600 *lyt600 = sd_to_lyt600(sd);
++	const struct lyt600_mode *mode;
++
++	mode = v4l2_find_nearest_size(lyt600_modes, ARRAY_SIZE(lyt600_modes),
++				      width, height, fmt->format.width,
++				      fmt->format.height);
++	lyt600_fill_format(mode, &fmt->format);
++	*v4l2_subdev_state_get_format(state, 0) = fmt->format;
++
++	if (fmt->which == V4L2_SUBDEV_FORMAT_ACTIVE)
++		lyt600_set_mode(lyt600, mode);
++
++	return 0;
++}
++
++static int lyt600_init_state(struct v4l2_subdev *sd,
++			     struct v4l2_subdev_state *state)
++{
++	struct v4l2_mbus_framefmt *fmt =
++		v4l2_subdev_state_get_format(state, 0);
++
++	lyt600_fill_format(&lyt600_modes[0], fmt);
++
++	return 0;
++}
++
++static const struct v4l2_subdev_video_ops lyt600_video_ops = {
++	.s_stream	= v4l2_subdev_s_stream_helper,
++};
++
++static const struct v4l2_subdev_pad_ops lyt600_pad_ops = {
++	.enum_mbus_code		= lyt600_enum_mbus_code,
++	.enum_frame_size	= lyt600_enum_frame_size,
++	.get_fmt		= v4l2_subdev_get_fmt,
++	.set_fmt		= lyt600_set_fmt,
++	.enable_streams		= lyt600_enable_streams,
++	.disable_streams	= lyt600_disable_streams,
++};
++
++static const struct v4l2_subdev_ops lyt600_subdev_ops = {
++	.video	= &lyt600_video_ops,
++	.pad	= &lyt600_pad_ops,
++};
++
++static const struct v4l2_subdev_internal_ops lyt600_internal_ops = {
++	.init_state	= lyt600_init_state,
++};
++
++static const struct media_entity_operations lyt600_entity_ops = {
++	.link_validate	= v4l2_subdev_link_validate,
++};
++
++static int lyt600_probe(struct i2c_client *client)
++{
++	struct device *dev = &client->dev;
++	struct lyt600 *lyt600;
++	unsigned int i;
++	int ret;
++
++	lyt600 = devm_kzalloc(dev, sizeof(*lyt600), GFP_KERNEL);
++	if (!lyt600)
++		return -ENOMEM;
++
++	ret = lyt600_check_hwcfg(dev);
++	if (ret)
++		return ret;
++
++	v4l2_i2c_subdev_init(&lyt600->sd, client, &lyt600_subdev_ops);
++
++	lyt600->inclk = devm_v4l2_sensor_clk_get(dev, NULL);
++	if (IS_ERR(lyt600->inclk))
++		return dev_err_probe(dev, PTR_ERR(lyt600->inclk),
++				     "failed to get clock\n");
++
++	if (clk_get_rate(lyt600->inclk) != LYT600_XVCLK_RATE &&
++	    clk_set_rate(lyt600->inclk, LYT600_XVCLK_RATE))
++		return dev_err_probe(dev, -EINVAL,
++				     "unsupported clock rate %lu Hz, expected %u Hz\n",
++				     clk_get_rate(lyt600->inclk),
++				     LYT600_XVCLK_RATE);
++
++	lyt600->reset_gpio = devm_gpiod_get_optional(dev, "reset",
++						     GPIOD_OUT_HIGH);
++	if (IS_ERR(lyt600->reset_gpio))
++		return dev_err_probe(dev, PTR_ERR(lyt600->reset_gpio),
++				     "failed to get reset GPIO\n");
++
++	for (i = 0; i < LYT600_NUM_SUPPLIES; i++)
++		lyt600->supplies[i].supply = lyt600_supply_names[i];
++
++	ret = devm_regulator_bulk_get(dev, LYT600_NUM_SUPPLIES,
++				      lyt600->supplies);
++	if (ret)
++		return dev_err_probe(dev, ret,
++				     "failed to get regulators\n");
++
++	lyt600->regmap = devm_cci_regmap_init_i2c(client, 16);
++	if (IS_ERR(lyt600->regmap))
++		return dev_err_probe(dev, PTR_ERR(lyt600->regmap),
++				     "failed to init CCI regmap\n");
++
++	ret = lyt600_power_on(dev);
++	if (ret)
++		return dev_err_probe(dev, ret, "failed to power on\n");
++
++	ret = lyt600_check_id(lyt600);
++	if (ret)
++		goto err_power_off;
++
++	ret = lyt600_init_controls(lyt600);
++	if (ret)
++		goto err_power_off;
++
++	lyt600->sd.internal_ops = &lyt600_internal_ops;
++	lyt600->sd.flags |= V4L2_SUBDEV_FL_HAS_DEVNODE;
++	lyt600->sd.entity.ops = &lyt600_entity_ops;
++	lyt600->sd.entity.function = MEDIA_ENT_F_CAM_SENSOR;
++	lyt600->pad.flags = MEDIA_PAD_FL_SOURCE;
++
++	ret = media_entity_pads_init(&lyt600->sd.entity, 1, &lyt600->pad);
++	if (ret)
++		goto err_controls;
++
++	lyt600->sd.state_lock = lyt600->ctrl_handler.lock;
++
++	ret = v4l2_subdev_init_finalize(&lyt600->sd);
++	if (ret)
++		goto err_entity;
++
++	pm_runtime_set_active(dev);
++	pm_runtime_enable(dev);
++
++	ret = v4l2_async_register_subdev_sensor(&lyt600->sd);
++	if (ret) {
++		dev_err(dev, "failed to register subdev: %d\n", ret);
++		goto err_pm;
++	}
++
++	pm_runtime_set_autosuspend_delay(dev, 1000);
++	pm_runtime_use_autosuspend(dev);
++	pm_runtime_idle(dev);
++
++	dev_info(dev, "LYT-600 sensor detected (chip ID 0x%04x)\n",
++		 LYT600_CHIP_ID);
++
++	return 0;
++
++err_pm:
++	pm_runtime_disable(dev);
++	pm_runtime_set_suspended(dev);
++err_entity:
++	media_entity_cleanup(&lyt600->sd.entity);
++	v4l2_subdev_cleanup(&lyt600->sd);
++err_controls:
++	v4l2_ctrl_handler_free(&lyt600->ctrl_handler);
++err_power_off:
++	lyt600_power_off(dev);
++	return ret;
++}
++
++static void lyt600_remove(struct i2c_client *client)
++{
++	struct v4l2_subdev *sd = i2c_get_clientdata(client);
++	struct device *dev = &client->dev;
++
++	v4l2_async_unregister_subdev(sd);
++	v4l2_subdev_cleanup(sd);
++	v4l2_ctrl_handler_free(sd->ctrl_handler);
++	media_entity_cleanup(&sd->entity);
++
++	pm_runtime_dont_use_autosuspend(dev);
++	pm_runtime_disable(dev);
++
++	if (!pm_runtime_status_suspended(dev)) {
++		lyt600_power_off(dev);
++		pm_runtime_set_suspended(dev);
++	}
++}
++
++static const struct dev_pm_ops lyt600_pm_ops = {
++	SET_RUNTIME_PM_OPS(lyt600_power_off, lyt600_power_on, NULL)
++};
++
++static const struct of_device_id lyt600_of_match[] = {
++	{ .compatible = "sony,lyt600" },
++	{ }
++};
++MODULE_DEVICE_TABLE(of, lyt600_of_match);
++
++static struct i2c_driver lyt600_i2c_driver = {
++	.driver = {
++		.name		= "lyt600",
++		.pm		= pm_ptr(&lyt600_pm_ops),
++		.of_match_table	= lyt600_of_match,
++	},
++	.probe		= lyt600_probe,
++	.remove		= lyt600_remove,
++};
++
++module_i2c_driver(lyt600_i2c_driver);
++
++MODULE_DESCRIPTION("Sony LYT-600 sensor driver");
++MODULE_LICENSE("GPL");

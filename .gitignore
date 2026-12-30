@@ -34,16 +34,43 @@ pmbootstrap.cfg
 # Phone screenshots / chat media dropped in the project or a device workspace
 # during bring-up. Local scratch only; overlay/mobile/themes/** backgrounds stay
 # tracked.
-/IMG_*.jpg
-/IMG_*.jpeg
-/IMG_*.png
-/screenshot*.png
-/signal-*.jpg
-/devices/*/IMG_*.jpg
-/devices/*/IMG_*.jpeg
-/devices/*/IMG_*.png
-/devices/*/screenshot*.png
-/devices/*/signal-*.jpg
+# Additional media and file types seen during OnePlus 13 testing.
+/*.[jJ][pP][gG]
+/*.[jJ][pP][eE][gG]
+/*.[pP][nN][gG]
+/*.[mM][pP]4
+/*.[hH][eE][iI][cC]
+/devices/*/*.[jJ][pP][gG]
+/devices/*/*.[jJ][pP][eE][gG]
+/devices/*/*.[pP][nN][gG]
+/devices/*/*.[mM][pP]4
+/devices/*/*.[hH][eE][iI][cC]
+/devices/oneplus13/**/*.[jJ][pP][gG]
+/devices/oneplus13/**/*.[jJ][pP][eE][gG]
+/devices/oneplus13/**/*.[pP][nN][gG]
+/devices/oneplus13/**/*.[mM][pP]4
+/devices/oneplus13/**/*.[hH][eE][iI][cC]
+/devices/oneplus13/**/*.[wW][aA][vV]
+/devices/oneplus13/**/*.pcm
+/devices/oneplus13/**/*.flac
+/devices/oneplus13/**/*.webm
+/devices/oneplus13/**/*.mkv
+/devices/oneplus13/**/*.h264
+/devices/oneplus13/**/*.hevc
+/devices/oneplus13/**/*.rgba
+/devices/oneplus13/**/*.nv12
+/devices/oneplus13/**/s5kjn5-oneplus13-s.h
+/devices/oneplus13/**/*.dng
+/devices/oneplus13/**/*.raw
+/devices/oneplus13/**/*.yuv
+/devices/oneplus13/**/*.nv21
+/devices/oneplus13/**/*.log
+/devices/oneplus13/**/*.bin
+/devices/oneplus13/**/*.so
+/devices/oneplus13/**/*.ko
+/devices/oneplus13/**/*.jar
+/devices/oneplus13/**/*.apk
+/devices/oneplus13/**/*.apex
 
 # Pixel 7 Pro local inputs: factory images, the mainline kernel tree (pinned in
 # kernel/kernel-base.txt), ramdisk tools built from their .c sources, and the

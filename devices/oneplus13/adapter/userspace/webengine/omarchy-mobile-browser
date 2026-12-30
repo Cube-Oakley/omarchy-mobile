@@ -1,0 +1,12 @@
+#!/bin/sh
+# omarchy-mobile-browser on the OnePlus 13: the browser and its Qt WebEngine
+# live in their own prefix, /opt/omarchy-webengine (README.md here), since
+# the image's package database is older than the mirror, whose WebEngine now
+# needs Qt 6.12. Everything else the browser takes from the system.
+P=/opt/omarchy-webengine
+export LD_LIBRARY_PATH="$P/lib:$P/lib/deps${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
+export QML_IMPORT_PATH="$P/qml${QML_IMPORT_PATH:+:$QML_IMPORT_PATH}"
+export QTWEBENGINEPROCESS_PATH="$P/libexec/QtWebEngineProcess"
+export QTWEBENGINE_RESOURCES_PATH="$P/resources"
+export QTWEBENGINE_LOCALES_PATH="$P/translations/qtwebengine_locales"
+exec "$P/bin/omarchy-mobile-browser" "$@"

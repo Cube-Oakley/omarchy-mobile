@@ -1,0 +1,29 @@
+Subject: [PATCH] media: qcom: camss: require initial buffers for SM8750
+
+CSID 980 unconditionally issues CAMSS_INIT_BUF_COUNT initial AUPs. With
+min_queued_buffers left zero, libcamera can STREAMON before its first QBUF;
+VFE output then starts with zero active buffers and the two AUPs have no
+addresses. A live trace on CPH2655 observed this ordering with the first
+QBUF arriving 182 ms to over one second after hardware startup.
+
+Require both initial buffers before vb2 starts the hardware. vb2 handles
+STREAMON-before-QBUF by deferring start_streaming until the queue reaches
+this threshold. Limit this change to the tested SM8750 receiver.
+
+Live tracing verifies two active buffers at startup with this change.
+Intermittent front/ultrawide capture stalls still reproduce, so this patch
+corrects startup ordering without claiming to fix those separate failures.
+
+---
+--- a/drivers/media/platform/qcom/camss/camss-video.c
++++ b/drivers/media/platform/qcom/camss/camss-video.c
+@@ -707,6 +707,9 @@
+ 	q->buf_struct_size = sizeof(struct camss_buffer);
+ 	q->dev = video->camss->dev;
+ 	q->lock = &video->q_lock;
++	/* CSID 980 issues two initial AUPs: both addresses must exist first. */
++	if (video->camss->res->version == CAMSS_8750)
++		q->min_queued_buffers = CAMSS_INIT_BUF_COUNT;
+ 	ret = vb2_queue_init(q);
+ 	if (ret < 0) {
+ 		dev_err(v4l2_dev->dev, "Failed to init vb2 queue: %d\n", ret);

@@ -218,6 +218,24 @@ Item {
             }
             SettingsRow {
                 width: parent.width
+                label: "Home screen"
+                value: MobileTheme.framed ? "Framed" : "Classic"
+                onClicked: {
+                    cornerSet.payload = JSON.stringify({homeStyle: MobileTheme.framed ? "classic" : "framed"}) + "\n";
+                    if (!cornerSet.running) cornerSet.running = true;
+                }
+            }
+            SettingsRow {
+                width: parent.width
+                label: "Icons"
+                value: MobileTheme.monoIcons ? "Accent" : "Colour"
+                onClicked: {
+                    cornerSet.payload = JSON.stringify({homeIcons: MobileTheme.monoIcons ? "color" : "mono"}) + "\n";
+                    if (!cornerSet.running) cornerSet.running = true;
+                }
+            }
+            SettingsRow {
+                width: parent.width
                 label: "Install theme"
                 value: "Catalog"
                 onClicked: page.openPicker("install")

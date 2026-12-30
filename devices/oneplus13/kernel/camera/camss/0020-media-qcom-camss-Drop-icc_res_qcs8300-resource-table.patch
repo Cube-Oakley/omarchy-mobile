@@ -1,0 +1,60 @@
+From eafea2296d1ecd27ac369c171b02bc645f49b334 Mon Sep 17 00:00:00 2001
+From: Hans de Goede <johannes.goede@oss.qualcomm.com>
+Date: Thu, 23 Jul 2026 13:09:51 +0200
+Subject: [PATCH 20/38] media: qcom: camss: Drop icc_res_qcs8300 resource table
+
+The icc_res_qcs8300 icc resource table is identical to the icc_res_sa8775p
+icc resource table and qcs8300_resources already uses the sa8775p resources
+for most things.
+
+Reviewed-by: Bryan O'Donoghue <bryan.odonoghue@linaro.org>
+Reviewed-by: Loic Poulain <loic.poulain@oss.qualcomm.com>
+Signed-off-by: Hans de Goede <johannes.goede@oss.qualcomm.com>
+Reviewed-by: Vladimir Zapolskiy <vladimir.zapolskiy@linaro.org>
+Signed-off-by: Bryan O'Donoghue <bod@kernel.org>
+---
+ drivers/media/platform/qcom/camss/camss.c | 17 ++---------------
+ 1 file changed, 2 insertions(+), 15 deletions(-)
+
+diff --git a/drivers/media/platform/qcom/camss/camss.c b/drivers/media/platform/qcom/camss/camss.c
+index 3f8b651b9..ef0ade46a 100644
+--- a/drivers/media/platform/qcom/camss/camss.c
++++ b/drivers/media/platform/qcom/camss/camss.c
+@@ -4156,19 +4156,6 @@ static const struct camss_subdev_resources vfe_res_8775p[] = {
+ 	},
+ };
+ 
+-static const struct resources_icc icc_res_qcs8300[] = {
+-	{
+-		.name = "ahb",
+-		.icc_bw_tbl.avg = 38400,
+-		.icc_bw_tbl.peak = 76800,
+-	},
+-	{
+-		.name = "hf_0",
+-		.icc_bw_tbl.avg = 2097152,
+-		.icc_bw_tbl.peak = 2097152,
+-	},
+-};
+-
+ static const struct resources_icc icc_res_sa8775p[] = {
+ 	{
+ 		.name = "ahb",
+@@ -5722,12 +5709,12 @@ static const struct camss_resources qcs8300_resources = {
+ 	.csid_res = csid_res_8775p,
+ 	.csid_wrapper_res = &csid_wrapper_res_sm8550,
+ 	.vfe_res = vfe_res_8775p,
+-	.icc_res = icc_res_qcs8300,
++	.icc_res = icc_res_sa8775p,
+ 	.csiphy_num = ARRAY_SIZE(csiphy_res_8300),
+ 	.tpg_num = ARRAY_SIZE(tpg_res_8775p),
+ 	.csid_num = ARRAY_SIZE(csid_res_8775p),
+ 	.vfe_num = ARRAY_SIZE(vfe_res_8775p),
+-	.icc_path_num = ARRAY_SIZE(icc_res_qcs8300),
++	.icc_path_num = ARRAY_SIZE(icc_res_sa8775p),
+ };
+ 
+ static const struct camss_resources sa8775p_resources = {
+-- 
+2.55.0
+

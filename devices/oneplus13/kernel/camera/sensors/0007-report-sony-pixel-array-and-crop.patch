@@ -1,0 +1,103 @@
+--- a/drivers/media/i2c/imx615.c
++++ b/drivers/media/i2c/imx615.c
+@@ -832,9 +832,29 @@
+ 	.s_stream	= v4l2_subdev_s_stream_helper,
+ };
+ 
++static int imx615_get_selection(struct v4l2_subdev *sd,
++				 struct v4l2_subdev_state *state,
++				 struct v4l2_subdev_selection *sel)
++{
++	if (sel->pad || sel->stream)
++		return -EINVAL;
++
++	switch (sel->target) {
++	case V4L2_SEL_TGT_NATIVE_SIZE:
++	case V4L2_SEL_TGT_CROP_BOUNDS:
++	case V4L2_SEL_TGT_CROP_DEFAULT:
++	case V4L2_SEL_TGT_CROP:
++		sel->r = (struct v4l2_rect) { 0, 0, 6560, 4928 };
++		return 0;
++	default:
++		return -EINVAL;
++	}
++}
++
+ static const struct v4l2_subdev_pad_ops imx615_pad_ops = {
+ 	.enum_mbus_code		= imx615_enum_mbus_code,
+ 	.enum_frame_size	= imx615_enum_frame_size,
++	.get_selection		= imx615_get_selection,
+ 	.get_fmt		= v4l2_subdev_get_fmt,
+ 	.set_fmt		= imx615_set_fmt,
+ 	.enable_streams		= imx615_enable_streams,
+--- a/drivers/media/i2c/lyt600.c
++++ b/drivers/media/i2c/lyt600.c
+@@ -1765,9 +1765,29 @@
+ 	.s_stream	= v4l2_subdev_s_stream_helper,
+ };
+ 
++static int lyt600_get_selection(struct v4l2_subdev *sd,
++				 struct v4l2_subdev_state *state,
++				 struct v4l2_subdev_selection *sel)
++{
++	if (sel->pad || sel->stream)
++		return -EINVAL;
++
++	switch (sel->target) {
++	case V4L2_SEL_TGT_NATIVE_SIZE:
++	case V4L2_SEL_TGT_CROP_BOUNDS:
++	case V4L2_SEL_TGT_CROP_DEFAULT:
++	case V4L2_SEL_TGT_CROP:
++		sel->r = (struct v4l2_rect) { 0, 0, 8192, 6144 };
++		return 0;
++	default:
++		return -EINVAL;
++	}
++}
++
+ static const struct v4l2_subdev_pad_ops lyt600_pad_ops = {
+ 	.enum_mbus_code		= lyt600_enum_mbus_code,
+ 	.enum_frame_size	= lyt600_enum_frame_size,
++	.get_selection		= lyt600_get_selection,
+ 	.get_fmt		= v4l2_subdev_get_fmt,
+ 	.set_fmt		= lyt600_set_fmt,
+ 	.enable_streams		= lyt600_enable_streams,
+--- a/drivers/media/i2c/lyt808.c
++++ b/drivers/media/i2c/lyt808.c
+@@ -1568,9 +1568,36 @@
+ 	.s_stream	= v4l2_subdev_s_stream_helper,
+ };
+ 
++static int lyt808_get_selection(struct v4l2_subdev *sd,
++				 struct v4l2_subdev_state *state,
++				 struct v4l2_subdev_selection *sel)
++{
++	if (sel->pad || sel->stream)
++		return -EINVAL;
++
++	switch (sel->target) {
++	case V4L2_SEL_TGT_NATIVE_SIZE:
++	case V4L2_SEL_TGT_CROP_BOUNDS:
++	case V4L2_SEL_TGT_CROP_DEFAULT:
++	case V4L2_SEL_TGT_CROP:
++		sel->r = (struct v4l2_rect) { 0, 0, 8192, 6144 };
++		/* The 4x-binned 2048x1152 mode reads a centered 16:9 window.
++		 * Keep TRY selection tied to its state, not the active mode. */
++		if (sel->target == V4L2_SEL_TGT_CROP &&
++		    v4l2_subdev_state_get_format(state, 0)->height == 1152) {
++			sel->r.top = 768;
++			sel->r.height = 4608;
++		}
++		return 0;
++	default:
++		return -EINVAL;
++	}
++}
++
+ static const struct v4l2_subdev_pad_ops lyt808_pad_ops = {
+ 	.enum_mbus_code		= lyt808_enum_mbus_code,
+ 	.enum_frame_size	= lyt808_enum_frame_size,
++	.get_selection		= lyt808_get_selection,
+ 	.get_fmt		= v4l2_subdev_get_fmt,
+ 	.set_fmt		= lyt808_set_fmt,
+ 	.enable_streams		= lyt808_enable_streams,

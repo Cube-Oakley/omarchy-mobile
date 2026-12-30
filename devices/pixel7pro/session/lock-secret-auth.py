@@ -3,10 +3,12 @@
 """PAM authentication with the lock screen's PIN or password.
 
 Run by pam_exec (expose_authtok, seteuid) for sudo; installed as
-/usr/local/lib/omarchy-mobile/lock-secret-auth. The answer is checked by the
-fingerprint service (devices/pixel7pro/fingerprint), which holds the lock
-credential enrolled with Trusty's Gatekeeper: Gatekeeper throttles wrong
-guesses, and there is no password hash on the root. It succeeds only:
+/usr/local/lib/omarchy-mobile/lock-secret-auth on the Pixel and the OnePlus
+13. The answer is checked by the fingerprint service (devices/pixel7pro/
+fingerprint, shared), which holds the lock credential enrolled with the
+phone's Gatekeeper (Trusty's on the Pixel, stock's in the OnePlus 13's TEE):
+Gatekeeper throttles wrong guesses, and there is no password hash on the
+root. It succeeds only:
 - for the session's person (/etc/omarchy-mobile/session), during auth;
 - with a PIN or password set (the service accepts anything while none is);
 - from the real service: the socket in a root-owned directory nobody else can

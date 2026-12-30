@@ -1,0 +1,8 @@
+// A widget whose package isn't installed, for the harnesses: it shows "needs ..." and doesn't run.
+widget "needs" {
+  meta { owl: 4 }
+  size: 3x2
+  requires { pacman: ["omarchy-owl-test-missing-package"] }
+  source v = cmd("echo ran") every 1m
+  Text { text: v }
+}

@@ -15,11 +15,44 @@ Flickable {
     // Android apps (Waydroid): each opens as its own window, and is in the
     // app drawer once chosen here.
     property var android: []
+    // Android started with the desktop (prefs androidBackground), so its
+    // messengers get messages without an app opened first.
+    property bool androidBackground: false
     readonly property string helper: Quickshell.env("HOME") + "/.local/bin/omarchy-mobile-app"
     function refresh() {
         if (!probe.running) probe.running = true;
         if (!webProbe.running) webProbe.running = true;
         if (!androidProbe.running) androidProbe.running = true;
+        if (!prefsLoad.running) prefsLoad.running = true;
+    }
+    function applyPrefs(text) {
+        try {
+            const prefs = JSON.parse(text);
+            if (!prefs.error) page.androidBackground = prefs.androidBackground === true;
+        } catch (e) {}
+    }
+    function setAndroidBackground(on) {
+        androidBackground = on;
+        prefsSave.payload = JSON.stringify({androidBackground: on}) + "\n";
+        prefsSave.running = true;
+    }
+    Process {
+        id: prefsLoad
+        command: [Quickshell.env("HOME") + "/.local/bin/omarchy-mobile-prefs"]
+        stdout: StdioCollector {}
+        onExited: page.applyPrefs(stdout.text)
+    }
+    Process {
+        id: prefsSave
+        stdinEnabled: true
+        property string payload: ""
+        command: [Quickshell.env("HOME") + "/.local/bin/omarchy-mobile-prefs", "set"]
+        stdout: StdioCollector {}
+        onStarted: { write(prefsSave.payload); prefsSave.payload = ""; stdinEnabled = false; }
+        onExited: {
+            stdinEnabled = true;
+            page.applyPrefs(stdout.text);
+        }
     }
     Component.onCompleted: refresh()
     Process {
@@ -161,6 +194,15 @@ Flickable {
             font.pixelSize: 20
             font.bold: true
         }
+        SettingsRow {
+            visible: page.android.length > 0
+            width: body.width
+            label: "Run in the background"
+            value: page.androidBackground ? "Starts with the phone" : "Starts with an app"
+            selected: page.androidBackground
+            enabled: !prefsSave.running
+            onClicked: page.setAndroidBackground(!page.androidBackground)
+        }
         Repeater {
             model: page.android
             delegate: SettingsRow {
@@ -182,7 +224,8 @@ Flickable {
             topPadding: 8
             text: "Tap an allowed permission to revoke it. The app asks again the next time it opens. This is not a process sandbox."
                 + (page.webapps.length > 0 ? " Removing a web app also deletes its cookies and saved data." : "")
-                + (page.android.length > 0 ? " Tap an Android app to add it to the app drawer or take it out; it opens as its own window." : "")
+                + (page.android.length > 0 ? " Tap an Android app to add it to the app drawer or take it out; it opens as its own window."
+                   + " Run in the background starts Android with the phone, so WhatsApp and Signal get messages without being opened first." : "")
             color: MobileTheme.secondary
             font.family: MobileTheme.fontFamily
             font.pixelSize: 14

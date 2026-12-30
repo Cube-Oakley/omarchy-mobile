@@ -1,0 +1,9 @@
+# Omarchy Mobile on the OnePlus 13: what the desktop's account writes itself
+# (devices/oneplus13/docs/user-session.md): the panel's brightness and the torch, the
+# infrared transmitter (Remote) and the system dma-buf heap (video).
+ACTION=="add", SUBSYSTEM=="backlight", \
+    RUN+="/usr/bin/chgrp video /sys%p/brightness", RUN+="/usr/bin/chmod g+w /sys%p/brightness"
+ACTION=="add", SUBSYSTEM=="leds", KERNEL=="*:torch*|*:flash*", \
+    RUN+="/usr/bin/chgrp video /sys%p/brightness", RUN+="/usr/bin/chmod g+w /sys%p/brightness"
+SUBSYSTEM=="lirc", GROUP="video", MODE="0660"
+SUBSYSTEM=="dma_heap", KERNEL=="system", GROUP="video", MODE="0660"

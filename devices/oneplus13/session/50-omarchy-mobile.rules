@@ -1,0 +1,19 @@
+// Omarchy Mobile on the OnePlus 13: the desktop's account
+// (devices/oneplus13/docs/user-session.md). There is no logind here, so polkit never
+// sees an "active local" session; the wheel group stands for it, for the
+// network and the modem (Settings, Phone, Messages), the sensors (rotation,
+// the light sensor, the always-on clock's pocket check) and the device's root
+// entry point (oneplus13-root, which takes only the session's account and
+// checks each command's arguments).
+polkit.addRule(function(action, subject) {
+    if (!subject.isInGroup("wheel"))
+        return polkit.Result.NOT_HANDLED;
+    if (action.id.indexOf("org.freedesktop.NetworkManager.") === 0 ||
+        action.id.indexOf("org.freedesktop.ModemManager1.") === 0 ||
+        action.id.indexOf("net.hadess.SensorProxy.") === 0)
+        return polkit.Result.YES;
+    if (action.id == "org.freedesktop.policykit.exec" &&
+        action.lookup("program") == "/usr/local/sbin/oneplus13-root")
+        return polkit.Result.YES;
+    return polkit.Result.NOT_HANDLED;
+});

@@ -1,0 +1,51 @@
+Subject: [PATCH] media: qcom: camss: csid-980: log CSI-2 RX interrupts
+
+[omarchy] Bring-up: rx_debug=1 unmasks the CSI-2 receiver's interrupts and
+logs them with the top, buffer-done and RDI0 status (ratelimited). With the
+test pattern generator: rx 0xff per frame; with the ultrawide: nothing.
+
+---
+--- a/drivers/media/platform/qcom/camss/camss-csid-980.c
++++ b/drivers/media/platform/qcom/camss/camss-csid-980.c
+@@ -343,6 +343,11 @@
+ 		__csid_aup_update(csid, port_id);
+ }
+ 
++/* Bring-up: unmask and log the CSI-2 receiver's interrupts (errors, packets). */
++static bool rx_debug;
++module_param(rx_debug, bool, 0644);
++MODULE_PARM_DESC(rx_debug, "Log CSID CSI-2 RX interrupt status (bring-up)");
++
+ /**
+  * csid_isr - CSID module interrupt service routine
+  * @irq: Interrupt line
+@@ -362,6 +367,17 @@
+ 
+ 	reset_done = val & INFO_RST_DONE;
+ 
++	if (rx_debug) {
++		u32 rx = readl(csid->base + CSID_CSI2_RX_IRQ_STATUS);
++
++		writel(rx, csid->base + CSID_CSI2_RX_IRQ_CLEAR);
++		dev_info_ratelimited(csid->camss->dev,
++				     "csid%u top %08x rx %08x buf %08x rdi0 %08x\n",
++				     csid->id, val, rx,
++				     readl(csid->base + CSID_BUF_DONE_IRQ_STATUS),
++				     readl(csid->base + CSID_CSI2_RDIN_IRQ_STATUS(0)));
++	}
++
+ 	buf_done_val = readl(csid->base + CSID_BUF_DONE_IRQ_STATUS);
+ 	writel(buf_done_val, csid->base + CSID_BUF_DONE_IRQ_CLEAR);
+ 
+@@ -402,6 +418,11 @@
+ 	reinit_completion(&csid->reset_complete);
+ 
+ 	val = INFO_RST_DONE | BUF_DONE_IRQ_STATUS;
++	if (rx_debug) {
++		val |= CSI2_RX_IRQ_STATUS;
++		writel(~0u, csid->base + CSID_CSI2_RX_IRQ_CLEAR);
++		writel(~0u, csid->base + CSID_CSI2_RX_IRQ_MASK);
++	}
+ 	writel(val, csid->base + CSID_TOP_IRQ_CLEAR);
+ 	writel(val, csid->base + CSID_TOP_IRQ_MASK);
+ 

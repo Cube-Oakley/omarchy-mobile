@@ -1,0 +1,5 @@
+# The Wi-Fi firmware crashed while the phone was awake (ath12k's uevent once
+# its crash dump is saved, kernel/peach-ath12k-crash-asleep.patch): reload the
+# driver (a crash found on a wake is the suspend adapter's to start).
+ACTION=="change", SUBSYSTEM=="pci", ENV{ATH12K_PEACH_FW}=="dead", \
+    RUN+="/usr/bin/setsid -f /usr/local/lib/omarchy-mobile/oneplus13/wifi-recover.sh"

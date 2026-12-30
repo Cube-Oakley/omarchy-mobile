@@ -1,0 +1,135 @@
+From: OnePlus 13 bring-up
+Subject: [PATCH] remoteproc: qcom: pas: park the SM8750 SoCCP again after each wake and before each suspend (experimental)
+
+On top of 0011. Each CX collapse wakes the SoCCP (its D-state register
+reads 0x1 after) and it stays out of D3 (or in D1); a DDR sleep with it
+there hangs on a wake. Stock's clients (the GPU's GMU, the hardware-fence
+driver) make a vote cycle with rproc_set_state(): the SoCCP's CX and MX,
+XO and its DDR path held, the "wakeup" bit (10) of its SMP2P entry, D0/D1
+in TCSR and then 1 in the spare register (0xda0024, sun.dtsi soccp-spare),
+and later the "sleep" bit (9), D3, and the votes go. This does that cycle
+at each resume's complete and each suspend's prepare. Without the spare
+register's handshake it never got past D1 (October 23, 205 failures);
+with it, 43 parks and no failure in 10 minutes (0x1 > 0x2, spare 1 > 0x8),
+CX collapsed for 169 of 530 s asleep and no reset. If it does not park,
+the DDR vote stays for that sleep. Parameters: park (writable, default Y),
+parks, park_failures, park_states (the last cycle). Built as the
+SoCCP-only qcom_soccp_pas (out/soccp-pas) for test image 110.
+---
+--- a/drivers/remoteproc/qcom_q6v5_pas.c
++++ b/drivers/remoteproc/qcom_q6v5_pas.c
+@@ -11,6 +11,7 @@
+ #include <linux/delay.h>
+ #include <linux/firmware.h>
+ #include <linux/interconnect.h>
++#include <linux/iopoll.h>
+ #include <linux/interrupt.h>
+ #include <linux/iommu.h>
+ #include <linux/kernel.h>
+@@ -1071,11 +1072,97 @@
+ 	device_init_wakeup(pas->dev, false);
+ }
+ 
+-/* Catches an image that parks itself only after the handover */
++/*
++ * Parking the SoCCP again before a suspend (OnePlus 13, October 23). Each CX
++ * collapse wakes it (the D-state register reads 0x1 after) and it stays out
++ * of D3, and a DDR sleep with it there hangs on a wake. Stock never leaves
++ * it so: its rproc_set_state() holds the SoCCP's votes while it is up and
++ * asks for a state with the "wakeup" (10) and "sleep" (9) bits of its SMP2P
++ * entry, the one the "stop" state is in. So: out of D3 at a suspend's
++ * prepare, hold its XO and DDR path, ask for D0, then D3, and let go once it
++ * reads D3; if it does not get there, the DDR vote stays for that sleep.
++ */
++#define SOCCP_STATE_MASK	0x600
++#define SOCCP_WAKE		BIT(10)
++#define SOCCP_SLEEP		BIT(9)
++#define SOCCP_DSTATE_D0		BIT(1)
++#define SOCCP_DSTATE_D1		BIT(2)
++
++static bool park = true;
++module_param(park, bool, 0644);
++MODULE_PARM_DESC(park, "Park the SoCCP again at each suspend (default Y)");
++static unsigned int parks, park_failures;
++module_param(parks, uint, 0444);
++module_param(park_failures, uint, 0444);
++
++/* The last cycle's states, for the log: before > after the wake > after the sleep. */
++static char park_states[32] = "-";
++module_param_string(park_states, park_states, sizeof(park_states), 0444);
++
++/* Stock's "soccp-spare" (sun.dtsi): it reads 1 once the SoCCP is up in D0,
++ * and a wake request waits for it before anything else. */
++#define SOCCP_SPARE		0xda0024
++static void __iomem *soccp_spare;
++
++static bool soccp_wait(struct qcom_pas *pas, u32 states, u32 timeout_us, u32 *val)
++{
++	return !regmap_read_poll_timeout(pas->dstate, pas->dstate_reg, *val, *val & states, 200, timeout_us);
++}
++
++/* A client's vote cycle, as stock's GPU and hardware-fence drivers make one
++ * (rproc_set_state on, then off): the SoCCP's CX and MX, XO and DDR path
++ * held, the wakeup bit and up to 50 ms for D0 or D1, then the sleep bit and
++ * up to 100 ms for D3; the votes go once it is there. */
++static void soccp_park(struct qcom_pas *pas)
++{
++	u32 before = 0, woke = 0, val = 0, spare = 0;
++	bool parked, pds;
++
++	if (!park || !pas->dstate || !pas->q6v5.state || pas->rproc->state != RPROC_RUNNING ||
++	    regmap_read(pas->dstate, pas->dstate_reg, &before) || (before & SOCCP_DSTATE_D3))
++		return;
++	pds = !qcom_pas_pds_enable(pas, pas->proxy_pds, pas->proxy_pd_count);
++	if (!pds)
++		dev_warn(pas->dev, "parking: no CX/MX vote\n");
++	icc_set_bw(pas->boot_path, SOCCP_BOOT_KBPS, SOCCP_BOOT_KBPS);
++	if (clk_prepare_enable(pas->xo))
++		dev_warn(pas->dev, "parking: no XO\n");
++	if (!soccp_spare)
++		soccp_spare = ioremap(SOCCP_SPARE, 4);
++	qcom_smem_state_update_bits(pas->q6v5.state, SOCCP_STATE_MASK, SOCCP_WAKE);
++	soccp_wait(pas, SOCCP_DSTATE_D0 | SOCCP_DSTATE_D1, 50000, &woke);
++	if (soccp_spare)
++		readl_poll_timeout(soccp_spare, spare, spare == 1, 200, 50000);
++	qcom_smem_state_update_bits(pas->q6v5.state, SOCCP_STATE_MASK, SOCCP_SLEEP);
++	parked = soccp_wait(pas, SOCCP_DSTATE_D3, 100000, &val);
++	snprintf(park_states, sizeof(park_states), "0x%x>0x%x/%x>0x%x", before, woke, spare, val);
++	clk_disable_unprepare(pas->xo);
++	if (parked) {
++		icc_set_bw(pas->boot_path, 0, 0);
++		pas->boot_voted = false;
++		parks++;
++	} else {
++		pas->boot_voted = true;	/* the vote stays: no DDR sleep with it up */
++		park_failures++;
++		dev_warn_ratelimited(pas->dev, "not parked (%s): DDR held\n", park_states);
++	}
++	if (pds)
++		qcom_pas_pds_disable(pas, pas->proxy_pds, pas->proxy_pd_count);
++}
++
++/* Right after each resume: a CX collapse in the sleep woke it. */
++static void qcom_pas_pm_complete(struct device *dev)
++{
++	soccp_park(dev_get_drvdata(dev));
++}
++
++/* Catches an image that parks itself only after the handover, and one a
++ * CX collapse woke since. */
+ static int qcom_pas_pm_prepare(struct device *dev)
+ {
+ 	struct qcom_pas *pas = dev_get_drvdata(dev);
+ 
++	soccp_park(pas);
+ 	if (!qcom_pas_boot_vote_release(pas) && pas->rproc->state == RPROC_RUNNING)
+ 		dev_warn_once(dev, "not in D3, keeping the boot bus vote\n");
+ 
+@@ -1084,6 +1171,7 @@
+ 
+ static const struct dev_pm_ops qcom_pas_pm_ops = {
+ 	.prepare = pm_sleep_ptr(qcom_pas_pm_prepare),
++	.complete = pm_sleep_ptr(qcom_pas_pm_complete),
+ };
+ 
+ static const struct qcom_pas_data adsp_resource_init = {

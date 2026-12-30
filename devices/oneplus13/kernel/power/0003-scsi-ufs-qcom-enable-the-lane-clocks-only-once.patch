@@ -1,0 +1,29 @@
+Subject: [PATCH] scsi: ufs: qcom: enable the lane clocks only once
+
+[omarchy] ufs_qcom_disable_lane_clks() returns early when the clocks are
+off, but ufs_qcom_enable_lane_clks() enables them unconditionally. A
+runtime resume with the link in hibern8 enables them twice
+(ufs_qcom_setup_clocks() PRE_CHANGE, then ufs_qcom_resume()) and the next
+suspend disables them once, so every cycle leaks a reference to all of the
+host's clocks (devm_clk_bulk_get_all: core, unipro, AXI, AHB). On the
+OnePlus 13 the counts grew by one per resume (318 after an hour) and the
+UFS clocks, GPLL0 and the XO never turned off, which alone keeps the SoC
+out of XO shutdown, AOSS sleep and CX collapse.
+
+---
+--- a/drivers/ufs/host/ufs-qcom.c
++++ b/drivers/ufs/host/ufs-qcom.c
+@@ -356,6 +356,13 @@
+ {
+ 	int err;
+ 
++	/*
++	 * Resume enables them twice (setup_clocks with the link in hibern8,
++	 * then ufs_qcom_resume) while suspend disables them once.
++	 */
++	if (host->is_lane_clks_enabled)
++		return 0;
++
+ 	err = clk_bulk_prepare_enable(host->num_clks, host->clks);
+ 	if (err)
+ 		return err;

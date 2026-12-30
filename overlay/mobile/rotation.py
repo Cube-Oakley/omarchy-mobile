@@ -9,7 +9,7 @@ from iio-sensor-proxy (monitor-sensor), the screen's from Hyprland.
                       (iio-sensor-proxy's names: the edge that points up)
   watch               a JSON line per change of how the phone is held, while
                       the screen is on (the accelerometer is released while
-                      it is off), until killed
+                      it is off or shows the always-on display), until killed
 """
 import json
 import os
@@ -46,6 +46,19 @@ def status():
     names = {value: name for name, value in TRANSFORMS.items()}
     return {'available': True, 'rotation': names.get(current.get('transform', 0), 'normal'),
             'screen_on': bool(current.get('dpmsStatus', True))}
+
+
+def screen_lit():
+    """Whether the screen shows the desktop, as the display script last set
+    it (omarchy-mobile-display writes on, off or ambient): the always-on
+    display keeps the panel lit, DPMS on, with nothing to rotate. Without
+    that state, Hyprland's DPMS. A file read, where asking Hyprland was a
+    process every three seconds."""
+    runtime = os.environ.get('XDG_RUNTIME_DIR') or '/run/user/%d' % os.getuid()
+    try:
+        return (Path(runtime) / 'omarchy-mobile/screen').read_text().strip() == 'on'
+    except OSError:
+        return status().get('screen_on', False)
 
 
 def monitor_rule(name, device, transform):
@@ -102,6 +115,17 @@ def sensor_ready(has):
     return out.strip() == 'b true'
 
 
+def stop(proc):
+    """Ends a sensor monitor and reaps it: left unreaped while the screen is
+    off it stayed a zombie for hours (October 16)."""
+    proc.terminate()
+    try:
+        proc.wait(timeout=5)
+    except subprocess.TimeoutExpired:
+        proc.kill()
+        proc.wait()
+
+
 def watch():
     signal.signal(signal.SIGTERM, lambda *_: sys.exit(0))
     # End with the shell too: a killed shell leaves its children running, and
@@ -109,7 +133,7 @@ def watch():
     die_with_parent()
     last = None
     while True:
-        if not status().get('screen_on', False) or not sensor_ready('HasAccelerometer'):
+        if not screen_lit() or not sensor_ready('HasAccelerometer'):
             time.sleep(3)
             continue
         try:
@@ -126,7 +150,7 @@ def watch():
                 # but check the screen every few seconds.
                 if time.monotonic() - checked >= 3:
                     checked = time.monotonic()
-                    if not status().get('screen_on', False):
+                    if not screen_lit():
                         break  # screen off: release the accelerometer
                 if select.select([proc.stdout], [], [], 3)[0]:
                     data = os.read(proc.stdout.fileno(), 4096)
@@ -141,7 +165,7 @@ def watch():
                             last = orientation
                             print(json.dumps({'orientation': orientation}), flush=True)
         finally:
-            proc.terminate()
+            stop(proc)
         if last is not None:
             last = None
             print(json.dumps({'orientation': 'undefined'}), flush=True)

@@ -3,6 +3,8 @@
 
   run      the policy loop; the shell keeps it running
   status   JSON: whether sleep is on, the adapter, and the last wakes
+  caffeine on|off|status
+           keep the phone up with the screen dark (the shade's Caffeine)
 
 The device adapter (~/.config/omarchy-mobile/suspend) does the hardware part.
 `--check` says whether sleeping is safe now (it refuses on the charger, for
@@ -61,18 +63,48 @@ import json
 import os
 from pathlib import Path
 import re
+import socket
 import subprocess
 import sys
 import time
 
 GRACE = 10
+# Seconds the phone stays up after audio stopped with the screen dark: a
+# player between tracks, or buffering, has no stream for a moment, and the
+# phone that slept then took the VPN down with it, so a web player streaming
+# from home over the tunnel stopped (music cut out in the car, October 22).
+AUDIO_LINGER = 45
 # Seconds to stay up after each kind of wake before sleeping again. A
 # network wake is a packet for an app (on the Pixel, a push over mobile
 # data): the messenger it is for fetches its message and posts it.
-HOLD = {'power-key': 0, 'modem': 15, 'network': 15, 'alarm': 45}
+# A Bluetooth wake (mostly a link coming or going), one the kernel names no
+# source for, and an event that came as the phone went to sleep (the
+# adapter's 'event') are up only for SETTLE, as Android wakes only while
+# something works: time for the program the event is for to take it and,
+# if it has more to do, hold the phone itself with an inhibit file (the car
+# key while it answers, CarResume while a car connects). At the edge of
+# the car's range its key link came and went every 5-15 s, and 12 s awake
+# for each (a 10 s hold and the loop's 2 s steps) kept the phone up two
+# thirds of an evening (October 21); the kernel's own sleep and wake took
+# 0.3 s.
+SETTLE = 1
+# A Bluetooth wake gets longer: the car's advertisement that woke the phone
+# reaches the car key only once BlueZ has restarted its scan after the
+# resume, and the key holds the phone itself only from then on. At 1 s the
+# phone slept again first, again and again: the car woke it every 4 s for
+# ten minutes and the key never connected (October 22; it was 3 s before).
+BLUETOOTH_HOLD = 3
+HOLD = {'power-key': 0, 'modem': 15, 'network': 15, 'alarm': 45,
+        'bluetooth': BLUETOOTH_HOLD, 'unknown': SETTLE, 'event': SETTLE, 'motion': SETTLE}
 HOLD_OTHER = 10
-# Wakes that leave the screen dark.
-DARK_WAKES = ('alarm', 'modem', 'network', 'bluetooth', 'unknown')
+# Wakes that leave the screen dark (motion: the phone began to move or came
+# to rest; the motion service holds the phone a moment itself as it moves).
+DARK_WAKES = ('alarm', 'modem', 'network', 'bluetooth', 'unknown', 'event', 'motion')
+# How often the loop looks while something it cannot time holds the phone
+# (the screen, audio), and while an inhibit file does: a program lets go by
+# removing its file, and the phone should sleep within a moment of that.
+POLL = 2
+SHORT_POLL = 0.25
 # After the background alarm, this long once the network is up: time for an
 # app watching check_file() to claim the phone with an inhibit file. Each
 # second costs about 0.3 mA averaged at one check per 15 minutes.
@@ -295,12 +327,91 @@ def seconds_to_minute(now=None):
     return wait if wait >= 5 else wait + 60
 
 
+def hypr_monitors():
+    """Hyprland's monitors, asked on its socket (j/monitors): a hyprctl
+    process each time was one every few seconds while the screen was on
+    (October 21)."""
+    base = Path(os.environ.get('XDG_RUNTIME_DIR') or f'/run/user/{os.getuid()}') / 'hypr'
+    instance = os.environ.get('HYPRLAND_INSTANCE_SIGNATURE')
+    try:
+        found = [base / instance] if instance else sorted(base.iterdir(), key=lambda d: d.stat().st_mtime, reverse=True)
+    except OSError:
+        found = []
+    for folder in found:
+        try:
+            with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as sock:
+                sock.settimeout(5)
+                sock.connect(str(folder / '.socket.sock'))
+                sock.sendall(b'j/monitors')
+                reply = b''
+                while chunk := sock.recv(65536):
+                    reply += chunk
+            return json.loads(reply)
+        except (OSError, ValueError):
+            continue
+    raise OSError('Hyprland does not answer')
+
+
 def display_dark():
     try:
-        monitors = json.loads(subprocess.check_output(['hyprctl', '-j', 'monitors'], timeout=5))
-    except (OSError, subprocess.SubprocessError, ValueError):
+        monitors = hypr_monitors()
+    except OSError:
         return False
     return bool(monitors) and not any(monitor.get('dpmsStatus') for monitor in monitors)
+
+
+TUNNEL_STATE = Path('/run/omarchy-mobile-vpn/state')
+
+
+class Tunnel:
+    """The always-on VPN's own tunnel (vpn.py tunnel, through the device's
+    vpn-tunnel adapter): up while the phone is in use (the screen on, or
+    audio playing with it off), down before it sleeps, since the server's
+    keepalives would wake it every few seconds. A brief wake in the dark
+    leaves it down. The state file says what it does; the adapter is run
+    only to change it."""
+    def __init__(self):
+        self.tried = 0.0
+        self.starting = None
+
+    @staticmethod
+    def adapter():
+        return config_home() / 'omarchy-mobile/vpn-tunnel'
+
+    @staticmethod
+    def state():
+        try:
+            state = json.loads(TUNNEL_STATE.read_text())
+        except (OSError, ValueError):
+            return 'off'
+        pid = state.get('pid')
+        if state.get('state') in ('on', 'connecting') and not (pid and Path(f'/proc/{pid}').exists()):
+            return 'off'
+        return state.get('state', 'off')
+
+    # How soon to ask again after each answer: failed (a wrong password, the
+    # server away), waiting (NetworkManager not up yet, as the session
+    # starts), none (no always-on OpenVPN; Settings brings one up as it is
+    # chosen, so this only covers one that came another way).
+    RETRY = {'failed': 120, 'waiting': 10, 'none': 600}
+
+    def use(self):
+        state = self.state()
+        if state in ('on', 'connecting') or not os.access(self.adapter(), os.X_OK):
+            return
+        if self.starting is not None and self.starting.poll() is None:
+            return
+        now = time.monotonic()
+        if self.tried and now - self.tried < self.RETRY.get(state, 0):
+            return
+        self.tried = now
+        self.starting = subprocess.Popen([str(self.adapter()), 'up'], stdout=subprocess.DEVNULL,
+                                         stderr=subprocess.DEVNULL, stdin=subprocess.DEVNULL)
+
+    def before_sleep(self):
+        if self.state() in ('on', 'connecting') and os.access(self.adapter(), os.X_OK):
+            with contextlib.suppress(OSError, subprocess.SubprocessError):
+                subprocess.run([str(self.adapter()), 'down'], capture_output=True, timeout=15)
 
 
 def network_online(network='wifi'):
@@ -355,6 +466,22 @@ def playing_audio():
     return sorted(names)
 
 
+# Caffeine (the shade's toggle): an inhibit file of its own, holding the
+# phone up with the screen dark (agents, downloads and builds keep running)
+# until it is turned off or the phone restarts. Wanted, so never alerted on.
+CAFFEINE = 'caffeine'
+
+
+def caffeine(action):
+    path = runtime() / 'omarchy-mobile-sleep-inhibit' / CAFFEINE
+    if action == 'on':
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text('on\n')
+    elif action == 'off':
+        path.unlink(missing_ok=True)
+    return {'ok': True, 'caffeine': path.exists()}
+
+
 def inhibitors():
     try:
         files = sorted((runtime() / 'omarchy-mobile-sleep-inhibit').iterdir())
@@ -407,14 +534,24 @@ def notify_cellular_stopped():
         pass
 
 
+def charge(supply):
+    """A battery's charge (µAh): charge_now, or the coulomb counter where
+    the gauge has only that (the OnePlus 13's battery manager)."""
+    for name in ('charge_now', 'charge_counter'):
+        try:
+            return int((supply / name).read_text())
+        except (OSError, ValueError):
+            continue
+    raise ValueError('no charge')
+
+
 def battery():
     """The first battery's charge, for the log: sleep drain between wakes."""
     for supply in sorted(Path('/sys/class/power_supply').glob('*')):
         try:
             if (supply / 'type').read_text().strip() != 'Battery':
                 continue
-            return {'capacity': int((supply / 'capacity').read_text()),
-                    'charge': int((supply / 'charge_now').read_text())}
+            return {'capacity': int((supply / 'capacity').read_text()), 'charge': charge(supply)}
         except (OSError, ValueError):
             continue
     return {}
@@ -434,12 +571,13 @@ def battery_now(root=Path('/sys/class/power_supply')):
         except OSError:
             continue
         if kind == 'Battery' and not found:
-            for key, name in (('capacity', 'capacity'), ('charge', 'charge_now'),
-                              ('current', 'current_now'), ('voltage', 'voltage_now')):
+            for key, name in (('capacity', 'capacity'), ('current', 'current_now'), ('voltage', 'voltage_now')):
                 try:
                     found[key] = int((supply / name).read_text())
                 except (OSError, ValueError):
                     pass
+            with contextlib.suppress(ValueError):
+                found['charge'] = charge(supply)
             try:
                 found['status'] = (supply / 'status').read_text().strip()
             except OSError:
@@ -815,6 +953,18 @@ class Policy:
         self.inhibit_alerted = True
         return True
 
+    def next_check(self, now, dark, busy):
+        """Seconds until the loop should look again: when a timer here (the
+        grace, a hold, a refusal) ends, rather than up to POLL late."""
+        if not dark:
+            return POLL
+        if busy:
+            held = busy.startswith('inhibit:') and busy != 'inhibit:' + CAFFEINE
+            return SHORT_POLL if held else POLL
+        due = [t for t in (self.awake_until, self.refused_until,
+                           self.dark_since + GRACE if self.dark_since is not None else 0) if t > now]
+        return max(0.05, min([POLL] + [t - now for t in due]))
+
     def waiting(self, now):
         """Why a dark phone that nothing keeps busy is not asleep yet."""
         if self.dark_since is not None and now - self.dark_since < GRACE:
@@ -876,6 +1026,8 @@ def run():
         return 3
     policy = Policy()
     history = History()
+    tunnel = Tunnel()
+    audio_seen = None   # when audio last played with the screen dark (monotonic)
     # Each stretch awake goes to the battery history with its reason: the
     # one found at the start of the stretch.
     stretch_reason, stretch_start = None, time.monotonic()
@@ -895,6 +1047,8 @@ def run():
             dark = display_dark()
             account('sleep off' if dark else None)
             history.note('off' if dark else 'ambient' if ambient_shown() else 'on')
+            # Never asleep: its keepalives cost nothing more.
+            tunnel.use()
             time.sleep(5)
             continue
         now = time.monotonic()
@@ -912,17 +1066,27 @@ def run():
         if dark:
             calling = in_call()
             audio = [] if calling else playing_audio()
+            if audio:
+                audio_seen = now
+            elif not calling and audio_seen is not None and now - audio_seen < AUDIO_LINGER:
+                audio = ['linger']
             held = [] if calling or audio else inhibitors()
             busy = ('call' if calling else 'audio:' + ','.join(audio) if audio
                     else 'inhibit:' + ','.join(held) if held else 'clock' if soon else None)
+        else:
+            # Lit: the screen holds the phone, and audio stopped then needs no linger.
+            audio_seen = None
+        if not dark or (busy or '').startswith('audio:'):
+            tunnel.use()
         if not policy.ready(now, dark, bool(busy)):
             # The screen lit (on, or the clock while it cannot sleep) is no
             # reason to record: only a dark phone that stays up.
             account((busy or policy.waiting(now)) if dark else 'ambient' if screen == 'ambient' else None)
             held = busy[len('inhibit:'):] if busy and busy.startswith('inhibit:') else ''
+            held = ','.join(h for h in held.split(',') if h and h != CAFFEINE)
             if policy.inhibit_alert_due(now, held, bool(held) and not battery_now().get('plugged', True)):
                 notify_cannot_sleep(f'held by {held}', now - policy.inhibited_since)
-            time.sleep(2)
+            time.sleep(policy.next_check(time.monotonic(), dark, busy))
             continue
         account('checking')
         ok, reason = (True, '') if under_clock and policy.quick else check()
@@ -934,6 +1098,7 @@ def run():
             if policy.alert_due(moment, not battery_now().get('plugged', True)):
                 notify_cannot_sleep(reason, moment - policy.refusal_since)
             continue
+        tunnel.before_sleep()
         before = battery()
         emit({'sleeping': True})
         minutes = check_minutes(prefs)
@@ -981,6 +1146,9 @@ def main(args):
         return run()
     if args == ['status']:
         emit(status())
+        return 0
+    if len(args) == 2 and args[0] == 'caffeine' and args[1] in ('on', 'off', 'status'):
+        emit(caffeine(args[1]))
         return 0
     print(__doc__.strip(), file=sys.stderr)
     return 2

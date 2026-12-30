@@ -1,0 +1,19 @@
+// SPDX-License-Identifier: BSD-3-Clause
+/* Boot-only CDSP diagnostic. No FastRPC context banks are enabled yet. */
+/dts-v1/;
+/plugin/;
+
+/ {
+	fragment@0 {
+		target-path = "/soc@0/remoteproc@32300000/glink-edge/fastrpc";
+		__overlay__ { status = "disabled"; };
+	};
+	fragment@1 {
+		target-path = "/soc@0/remoteproc@32300000";
+		__overlay__ {
+			firmware-name = "qcom/oneplus13-cdsp/cdsp.mdt",
+					"qcom/oneplus13-cdsp/cdsp_dtb.mdt";
+			status = "okay";
+		};
+	};
+};

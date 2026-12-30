@@ -1,0 +1,155 @@
+Subject: [PATCH] misc: fastrpc: map a shared dma-buf through MMAP with no flags
+
+[omarchy] Qualcomm's FastRPC library (stock's libadsprpc, which the camera
+HAL's sensor direct channel uses) shares its rpcmem buffers with the DSP
+through MMAP with flags 0 and the buffer's fd, which downstream's driver
+maps (the caller's own dma-buf, at its address). Mainline accepts only
+ADD_PAGES and REMOTE_HEAP there and returned EINVAL. Map the fd's buffer
+in the session's SMMU and on the DSP (INIT_MMAP), and unmap it by its DSP
+address in MUNMAP. MEM_MAP stays the mainline way to the same end.
+
+---
+--- a/drivers/misc/fastrpc.c
++++ b/drivers/misc/fastrpc.c
+@@ -2082,11 +2082,52 @@
+ 	return err;
+ }
+ 
++/*
++ * A dma-buf the caller shares with the DSP, mapped through MMAP with no
++ * flags (fastrpc_req_mmap_fd()): unmapped on the DSP, then released here.
++ */
++static int fastrpc_req_munmap_fd(struct fastrpc_user *fl, struct fastrpc_req_munmap *req)
++{
++	struct fastrpc_invoke_args args[1] = { [0] = { 0 } };
++	struct fastrpc_munmap_req_msg req_msg;
++	struct fastrpc_map *map = NULL, *iter;
++	struct device *dev = fl->sctx->dev;
++	int err;
++
++	spin_lock(&fl->lock);
++	list_for_each_entry(iter, &fl->maps, node) {
++		if (iter->raddr == req->vaddrout && iter->len == req->size) {
++			map = iter;
++			break;
++		}
++	}
++	spin_unlock(&fl->lock);
++	if (!map) {
++		dev_err(dev, "mmap\t\tpt 0x%09llx [len 0x%08llx] not in list\n",
++			req->vaddrout, req->size);
++		return -EINVAL;
++	}
++
++	req_msg.client_id = fl->client_id;
++	req_msg.size = map->len;
++	req_msg.vaddr = map->raddr;
++	args[0].ptr = (u64) (uintptr_t) &req_msg;
++	args[0].length = sizeof(req_msg);
++	err = fastrpc_internal_invoke(fl, true, FASTRPC_INIT_HANDLE,
++				      FASTRPC_SCALARS(FASTRPC_RMID_INIT_MUNMAP, 1, 0), &args[0]);
++	if (err) {
++		dev_err(dev, "unmmap\tpt fd = %d, 0x%09llx error\n", map->fd, map->raddr);
++		return err;
++	}
++	fastrpc_map_put(map);
++
++	return 0;
++}
++
+ static int fastrpc_req_munmap(struct fastrpc_user *fl, char __user *argp)
+ {
+ 	struct fastrpc_buf *buf = NULL, *iter, *b;
+ 	struct fastrpc_req_munmap req;
+-	struct device *dev = fl->sctx->dev;
+ 	int err;
+ 
+ 	if (copy_from_user(&req, argp, sizeof(req)))
+@@ -2102,11 +2143,8 @@
+ 	}
+ 	spin_unlock(&fl->lock);
+ 
+-	if (!buf) {
+-		dev_err(dev, "mmap\t\tpt 0x%09llx [len 0x%08llx] not in list\n",
+-			req.vaddrout, req.size);
+-		return -EINVAL;
+-	}
++	if (!buf)
++		return fastrpc_req_munmap_fd(fl, &req);
+ 
+ 	err = fastrpc_req_munmap_impl(fl, buf);
+ 	if (err) {
+@@ -2118,6 +2156,63 @@
+ 	return err;
+ }
+ 
++/*
++ * MMAP with no flags maps a dma-buf the caller shares with the DSP (its own
++ * allocation, at the caller's address vaddrin), as downstream's driver does:
++ * Qualcomm's FastRPC library shares its rpcmem buffers so. MEM_MAP is the
++ * mainline way to the same end.
++ */
++static int fastrpc_req_mmap_fd(struct fastrpc_user *fl, struct fastrpc_req_mmap *req,
++			       char __user *argp)
++{
++	struct fastrpc_invoke_args args[3] = { [0 ... 2] = { 0 } };
++	struct fastrpc_mmap_req_msg req_msg;
++	struct fastrpc_mmap_rsp_msg rsp_msg;
++	struct fastrpc_req_munmap unmap;
++	struct fastrpc_phy_page pages;
++	struct device *dev = fl->sctx->dev;
++	struct fastrpc_map *map = NULL;
++	int err;
++
++	err = fastrpc_map_create(fl, req->fd, req->size, 0, &map);
++	if (err) {
++		dev_err(dev, "failed to map buffer, fd = %d\n", req->fd);
++		return err;
++	}
++
++	req_msg.client_id = fl->client_id;
++	req_msg.flags = req->flags;
++	req_msg.vaddr = req->vaddrin;
++	req_msg.num = sizeof(pages);
++	args[0].ptr = (u64) (uintptr_t) &req_msg;
++	args[0].length = sizeof(req_msg);
++	pages.addr = map->dma_addr;
++	pages.size = map->len;
++	args[1].ptr = (u64) (uintptr_t) &pages;
++	args[1].length = sizeof(pages);
++	args[2].ptr = (u64) (uintptr_t) &rsp_msg;
++	args[2].length = sizeof(rsp_msg);
++	err = fastrpc_internal_invoke(fl, true, FASTRPC_INIT_HANDLE,
++				      FASTRPC_SCALARS(FASTRPC_RMID_INIT_MMAP, 2, 1), &args[0]);
++	if (err) {
++		dev_err(dev, "mmap error, fd %d (len 0x%08llx)\n", req->fd, map->len);
++		fastrpc_map_put(map);
++		return err;
++	}
++
++	map->va = (void *) (uintptr_t) req->vaddrin;
++	map->raddr = rsp_msg.vaddr;
++	req->vaddrout = rsp_msg.vaddr;
++	if (copy_to_user(argp, req, sizeof(*req))) {
++		unmap.vaddrout = map->raddr;
++		unmap.size = map->len;
++		fastrpc_req_munmap_fd(fl, &unmap);
++		return -EFAULT;
++	}
++
++	return 0;
++}
++
+ static int fastrpc_req_mmap(struct fastrpc_user *fl, char __user *argp)
+ {
+ 	struct fastrpc_invoke_args args[3] = { [0 ... 2] = { 0 } };
+@@ -2133,6 +2228,9 @@
+ 	if (copy_from_user(&req, argp, sizeof(req)))
+ 		return -EFAULT;
+ 
++	if (!req.flags && req.fd >= 0)
++		return fastrpc_req_mmap_fd(fl, &req, argp);
++
+ 	if (req.flags != ADSP_MMAP_ADD_PAGES && req.flags != ADSP_MMAP_REMOTE_HEAP_ADDR) {
+ 		dev_err(dev, "flag not supported 0x%x\n", req.flags);
+ 

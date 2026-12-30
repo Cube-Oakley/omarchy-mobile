@@ -1,0 +1,140 @@
+// SPDX-License-Identifier: BSD-3-Clause
+/*
+ * Glue between our board's tree and stock's camera nodes, before them
+ * (kernel/camera-stock/dt/make-dts.py).
+ */
+
+/ {
+	/*
+	 * Stock's drivers take the camera GDSCs as regulators; mainline has
+	 * them as the camera clock controller's power domains. camera.ko's
+	 * bridge (compat/cam_gdsc_regulator.c) holds the domain while enabled.
+	 */
+	cam_cc_titan_top_gdsc: cam-gdsc-titan-top {
+		compatible = "omarchy,cam-gdsc-regulator";
+		power-domains = <&camcc CAM_CC_TITAN_TOP_GDSC>;
+		regulator-name = "cam_cc_titan_top_gdsc";
+	};
+
+	cam_cc_ipe_0_gdsc: cam-gdsc-ipe-0 {
+		compatible = "omarchy,cam-gdsc-regulator";
+		power-domains = <&camcc CAM_CC_IPE_0_GDSC>;
+		regulator-name = "cam_cc_ipe_0_gdsc";
+	};
+
+	cam_cc_ofe_gdsc: cam-gdsc-ofe {
+		compatible = "omarchy,cam-gdsc-regulator";
+		power-domains = <&camcc CAM_CC_OFE_GDSC>;
+		regulator-name = "cam_cc_ofe_gdsc";
+	};
+
+	cam_cc_tfe_0_gdsc: cam-gdsc-tfe-0 {
+		compatible = "omarchy,cam-gdsc-regulator";
+		power-domains = <&camcc CAM_CC_TFE_0_GDSC>;
+		regulator-name = "cam_cc_tfe_0_gdsc";
+	};
+
+	cam_cc_tfe_1_gdsc: cam-gdsc-tfe-1 {
+		compatible = "omarchy,cam-gdsc-regulator";
+		power-domains = <&camcc CAM_CC_TFE_1_GDSC>;
+		regulator-name = "cam_cc_tfe_1_gdsc";
+	};
+
+	cam_cc_tfe_2_gdsc: cam-gdsc-tfe-2 {
+		compatible = "omarchy,cam-gdsc-regulator";
+		power-domains = <&camcc CAM_CC_TFE_2_GDSC>;
+		regulator-name = "cam_cc_tfe_2_gdsc";
+	};
+
+	/*
+	 * Stock's flash nodes drive the PMIC flash through LED triggers its
+	 * flash LED driver (downstream leds-qti-flash) attaches to; here the
+	 * camera driver registers the same triggers by name (stock's names and
+	 * currents), for mainline's flash LED (leds-qcom-flash) to take from
+	 * sysfs. CamX treats each module's flash as part of it.
+	 */
+	pm8550_flash0: cam-flash-source-0 {
+		qcom,default-led-trigger = "flash0_trigger";
+		qcom,max-current-ma = <1500>;
+		qcom,duration-ms = <1280>;
+		qcom,id = <0>;
+	};
+
+	pm8550_flash1: cam-flash-source-1 {
+		qcom,default-led-trigger = "flash1_trigger";
+		qcom,max-current-ma = <1500>;
+		qcom,duration-ms = <1280>;
+		qcom,id = <1>;
+	};
+
+	pm8550_torch0: cam-torch-source-0 {
+		qcom,default-led-trigger = "torch0_trigger";
+		qcom,max-current-ma = <500>;
+		qcom,id = <0>;
+	};
+
+	pm8550_torch1: cam-torch-source-1 {
+		qcom,default-led-trigger = "torch1_trigger";
+		qcom,max-current-ma = <500>;
+		qcom,id = <1>;
+	};
+
+	pm8550_switch2: cam-flash-switch-2 {
+		qcom,default-led-trigger = "switch2_trigger";
+	};
+};
+
+/*
+ * Stock's SoC nodes (&soc downstream) use one address and one size cell;
+ * mainline's soc@0 uses two. make-dts.py puts them on this bus instead.
+ */
+&soc {
+	stockcam_soc: stockcam-bus {
+		compatible = "simple-bus";
+		#address-cells = <1>;
+		#size-cells = <1>;
+		ranges = <0x0 0x0 0x0 0xffffffff>;
+		dma-ranges;
+	};
+};
+
+/* Mainline's camera parts leave the hardware to stock's drivers. */
+&camss {
+	status = "disabled";
+};
+
+&csiphy1 {
+	status = "disabled";
+};
+
+&csiphy3 {
+	status = "disabled";
+};
+
+&csiphy4 {
+	status = "disabled";
+};
+
+&csiphy5 {
+	status = "disabled";
+};
+
+&cci0 {
+	status = "disabled";
+};
+
+&cci1 {
+	status = "disabled";
+};
+
+&vreg_cam_main_vana {
+	status = "disabled";
+};
+
+&{/soc@0/geniqup@8c0000/i2c@884000/camera@10} {
+	status = "disabled";
+};
+
+&{/tof-power} {
+	status = "disabled";
+};

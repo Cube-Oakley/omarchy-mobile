@@ -1,0 +1,51 @@
+AVRCP target: the addressed player's id in network order; no change when unchanged
+
+A car audio controller (October 21) asked for capabilities, registered for
+play status and track changes, then set the addressed player to the one
+already addressed (2). bluetoothd answered success, then completed the
+"addressed player changed" notification with the id copied in host order
+(0x0200: 512) and rejected every pending notification as "addressed
+player changed". The car registered again only for that event and never
+again for play status or the track: its screen kept a play button, no
+progress, no titles or cover art, though its buttons worked.
+
+- avrcp_player_event: the id and UID counter big-endian, as the interim
+  response already writes them.
+- SetAddressedPlayer naming the player already addressed: success, and
+  the controller keeps its notifications.
+
+--- a/profiles/audio/avrcp.c
++++ b/profiles/audio/avrcp.c
+@@ -897,8 +897,11 @@
+ 		break;
+ 	case AVRCP_EVENT_ADDRESSED_PLAYER_CHANGED:
+ 		size = 5;
+-		memcpy(&pdu->params[1], &player->id, sizeof(uint16_t));
+-		memcpy(&pdu->params[3], &player->uid_counter, sizeof(uint16_t));
++		/* Big-endian, as the interim response: copied in host order the
++		 * id 2 went out as 512 and a car lost track of the player.
++		 */
++		bt_put_be16(player->id, &pdu->params[1]);
++		bt_put_be16(player->uid_counter, &pdu->params[3]);
+ 		break;
+ 	case AVRCP_EVENT_AVAILABLE_PLAYERS_CHANGED:
+ 		size = 1;
+@@ -1953,6 +1956,18 @@
+ 	player = find_tg_player(session, player_id);
+ 	pdu->packet_type = AVRCP_PACKET_TYPE_SINGLE;
+ 
++	if (player && player == target_get_player(session)) {
++		/* Already the addressed player: nothing changes, so the
++		 * controller keeps its notifications (completing them as
++		 * changed made a car drop its play status and track ones
++		 * for good).
++		 */
++		player->addressed = true;
++		pdu->params_len = cpu_to_be16(len);
++		pdu->params[0] = AVRCP_STATUS_SUCCESS;
++		return AVC_CTYPE_ACCEPTED;
++	}
++
+ 	if (player) {
+ 		player->addressed = true;
+ 		status = AVRCP_STATUS_SUCCESS;

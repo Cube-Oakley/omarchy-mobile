@@ -23,6 +23,19 @@ class BackendTests(unittest.TestCase):
             self.assertIsNone(r['full_mah']);self.assertFalse(r['charging'])
             self.assertEqual(r['chargers'][0]['status'],'Full')
             self.assertEqual(r['chargers'][0]['input_limit_ma'],500)
+            self.assertIsNone(r['cycles'])
+            # A port with no status of its own says what it is.
+            (root/'usb/uevent').write_text('POWER_SUPPLY_TYPE=USB\nPOWER_SUPPLY_ONLINE=1\nPOWER_SUPPLY_USB_TYPE=Unknown [SDP] DCP CDP PD\n')
+            (root/'bat/uevent').write_text('POWER_SUPPLY_TYPE=Battery\nPOWER_SUPPLY_CAPACITY=84\nPOWER_SUPPLY_CYCLE_COUNT=5\nPOWER_SUPPLY_STATE_OF_HEALTH=100\n')
+            r=m.read_battery(root)
+            self.assertEqual(r['chargers'][0]['status'],'Computer USB port')
+            self.assertEqual((r['cycles'],r['health_percent']),(5,100))
+            # A gauge that counts charging as negative (OnePlus 13), per the profile.
+            (root/'bat/uevent').write_text('POWER_SUPPLY_TYPE=Battery\nPOWER_SUPPLY_CAPACITY=84\nPOWER_SUPPLY_CURRENT_NOW=-71000\n')
+            (root/'config/omarchy-mobile').mkdir(parents=True)
+            (root/'config/omarchy-mobile/device.json').write_text('{"batteryCurrentSign": -1}')
+            with patch.dict(os.environ,{"XDG_CONFIG_HOME":str(root/"config")}):
+                self.assertEqual(m.read_battery(root)['current_ma'],71)
 
     def test_battery_usage_by_screen_state_on_battery_only(self):
         m=module('battery')
@@ -236,8 +249,15 @@ class BackendTests(unittest.TestCase):
             self.assertEqual(m.main([],path=path),{'dnd':False,'fontFamily':'JetBrainsMono Nerd Font','corners':'','alwaysOn':False,
                                                    'sleep':True,'sleepCheck':15,'sleepCheckNetwork':'wifi','screenTimeout':60,
                                                    'fingerprintUnlock':True,'fingerprintHaptics':True,'fingerprintAmbient':False,
-                                                   'ambientWeather':False})
+                                                   'ambientWeather':False,'androidBackground':False,'powerCamera':True,
+                                                   'homeStyle':'classic','homeIcons':'color','animations':'normal'})
+            result=m.main(['set'],stdin=__import__('io').StringIO('{"homeStyle":"framed","homeIcons":"mono"}'),path=path)
+            self.assertEqual((result['homeStyle'], result['homeIcons']), ('framed', 'mono'))
+            self.assertEqual(json.loads(path.read_text())['homeStyle'], 'framed')
+            with self.assertRaises(ValueError):
+                m.main(['set'],stdin=__import__('io').StringIO('{"homeStyle":"glass"}'),path=path)
             result=m.main(['set'],stdin=__import__('io').StringIO('{"fingerprintAmbient":true,"ambientWeather":true}'),path=path)
+            self.assertEqual(result['homeStyle'], 'framed')
             self.assertTrue(result['fingerprintAmbient'])
             self.assertTrue(result['ambientWeather'])
             result=m.main(['set'],stdin=__import__('io').StringIO('{"dnd":false}'),path=path)

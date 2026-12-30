@@ -1,0 +1,441 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Omarchy Mobile contributors <dev@omarchy.invalid>
+Date: Wed, 30 Dec 2026 03:53:56 +0000
+Subject: [PATCH] libcamera 0.7.2-4.24: add sensor profiles for OnePlus 13
+
+The simple pipeline already accepts qcom-camss. Supply pixel pitches,
+control delays, gain models and initial IPA tuning for the four dodge
+sensors. Keep IMX615 fixed focus and map its gain code 1008 to 64x.
+
+Host-tested on 0.7.2 with the existing 57 patches and GPU processing.
+The new patch checksums, profile installation, gain round trips and
+autofocus selection passed. Camera capture on dodge and regression
+testing on a Pixel still need hardware.
+
+Co-Authored-By: OpenAI Codex <codex@omarchy.invalid>
+---
+ ...libcamera-Add-the-OnePlus-13-sensors.patch | 280 ++++++++++++++++++
+ packages/libcamera/PKGBUILD                   |  16 +-
+ packages/libcamera/README.md                  |  15 +
+ packages/libcamera/test/all                   |  38 +++
+ 4 files changed, 344 insertions(+), 5 deletions(-)
+ create mode 100644 packages/libcamera/0058-libcamera-Add-the-OnePlus-13-sensors.patch
+ create mode 100755 packages/libcamera/test/all
+
+diff --git a/packages/libcamera/0058-libcamera-Add-the-OnePlus-13-sensors.patch b/packages/libcamera/0058-libcamera-Add-the-OnePlus-13-sensors.patch
+new file mode 100644
+index 0000000..a81c588
+--- /dev/null
++++ b/packages/libcamera/0058-libcamera-Add-the-OnePlus-13-sensors.patch
+@@ -0,0 +1,280 @@
++Subject: [PATCH] libcamera: add sensor helpers and simple IPA data for OnePlus 13
++
++Match the gain registers and pixel pitch for the OnePlus 13 sensors.
++In particular, the IMX615 uses 1024 / (1024 - code) up to code 1008.
++Use the fixed-focus front camera without an AF algorithm. The three
++rear modules have lens actuators. Carry the initial identity colour
++matrices until the cameras can be calibrated on the target hardware.
++
++C++ changes follow LGPL-2.1-or-later. The tuning data and Meson changes
++are CC0-1.0, as marked in those files.
++
++---
++diff --git a/src/ipa/libipa/camera_sensor_helper.cpp b/src/ipa/libipa/camera_sensor_helper.cpp
++index aab98a1..2efd97b 100644
++--- a/src/ipa/libipa/camera_sensor_helper.cpp
+++++ b/src/ipa/libipa/camera_sensor_helper.cpp
++@@ -659,6 +659,19 @@ public:
++ };
++ REGISTER_CAMERA_SENSOR_HELPER("imx477", CameraSensorHelperImx477)
++ 
+++class CameraSensorHelperImx615 : public CameraSensorHelper
+++{
+++public:
+++	CameraSensorHelperImx615()
+++	{
+++		/* The sensor reports a 64-code pedestal in its 10-bit samples. */
+++		blackLevel_ = 4096;
+++		/* CPH2655 dodgefront: gain = 1024 / (1024 - register code). */
+++		gain_ = AnalogueGainLinear{ 0, 1024, -1, 1024 };
+++	}
+++};
+++REGISTER_CAMERA_SENSOR_HELPER("imx615", CameraSensorHelperImx615)
+++
++ class CameraSensorHelperImx678 : public CameraSensorHelper
++ {
++ public:
++@@ -682,6 +695,32 @@ public:
++ };
++ REGISTER_CAMERA_SENSOR_HELPER("imx708", CameraSensorHelperImx708)
++ 
+++class CameraSensorHelperLyt600 : public CameraSensorHelper
+++{
+++public:
+++	CameraSensorHelperLyt600()
+++	{
+++		/* The sensor reports a 64-code pedestal in its 10-bit samples. */
+++		blackLevel_ = 4096;
+++		/* Sony: gain = 16384 / (16384 - register code). */
+++		gain_ = AnalogueGainLinear{ 0, 16384, -1, 16384 };
+++	}
+++};
+++REGISTER_CAMERA_SENSOR_HELPER("lyt600", CameraSensorHelperLyt600)
+++
+++class CameraSensorHelperLyt808 : public CameraSensorHelper
+++{
+++public:
+++	CameraSensorHelperLyt808()
+++	{
+++		/* The sensor reports a 64-code pedestal in its 10-bit samples. */
+++		blackLevel_ = 4096;
+++		/* Sony: gain = 16384 / (16384 - register code). */
+++		gain_ = AnalogueGainLinear{ 0, 16384, -1, 16384 };
+++	}
+++};
+++REGISTER_CAMERA_SENSOR_HELPER("lyt808", CameraSensorHelperLyt808)
+++
++ class CameraSensorHelperOv01a10 : public CameraSensorHelper
++ {
++ public:
++@@ -896,6 +935,19 @@ public:
++ };
++ REGISTER_CAMERA_SENSOR_HELPER("s5kgn8", CameraSensorHelperS5kgn8)
++ 
+++class CameraSensorHelperS5kjn5 : public CameraSensorHelper
+++{
+++public:
+++	CameraSensorHelperS5kjn5()
+++	{
+++		/* The sensor reports a 64-code pedestal in its 10-bit samples. */
+++		blackLevel_ = 4096;
+++		/* Samsung: gain = register code / 32 (0x20 is 1x). */
+++		gain_ = AnalogueGainLinear{ 1, 0, 0, 32 };
+++	}
+++};
+++REGISTER_CAMERA_SENSOR_HELPER("s5kjn5", CameraSensorHelperS5kjn5)
+++
++ class CameraSensorHelperVd55g1 : public CameraSensorHelper
++ {
++ public:
++diff --git a/src/ipa/simple/data/imx615.yaml b/src/ipa/simple/data/imx615.yaml
++new file mode 100644
++index 0000000..fe9befa
++--- /dev/null
+++++ b/src/ipa/simple/data/imx615.yaml
++@@ -0,0 +1,20 @@
+++# SPDX-License-Identifier: CC0-1.0
+++# Sony IMX615 (OnePlus 13 front camera, fixed focus)
+++# Initial identity matrix. Colour calibration is still needed.
+++%YAML 1.1
+++---
+++version: 1
+++algorithms:
+++  - BlackLevel:
+++      blackLevel: 4096
+++  - Awb:
+++  - Ccm:
+++      ccms:
+++        - ct: 5000
+++          ccm: [ 1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0 ]
+++  # Defaults for apps that do not set these controls.
+++  - Adjust:
+++      contrast: 1.2
+++      saturation: 1.1
+++  - Agc:
+++...
++diff --git a/src/ipa/simple/data/lyt600.yaml b/src/ipa/simple/data/lyt600.yaml
++new file mode 100644
++index 0000000..ecd705a
++--- /dev/null
+++++ b/src/ipa/simple/data/lyt600.yaml
++@@ -0,0 +1,21 @@
+++# SPDX-License-Identifier: CC0-1.0
+++# Sony LYT-600 (OnePlus 13 3x telephoto)
+++# Initial identity matrix. Colour calibration is still needed.
+++%YAML 1.1
+++---
+++version: 1
+++algorithms:
+++  - BlackLevel:
+++      blackLevel: 4096
+++  - Awb:
+++  - Ccm:
+++      ccms:
+++        - ct: 5000
+++          ccm: [ 1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0 ]
+++  # Defaults for apps that do not set these controls.
+++  - Adjust:
+++      contrast: 1.2
+++      saturation: 1.1
+++  - Agc:
+++  - Af:
+++...
++diff --git a/src/ipa/simple/data/lyt808.yaml b/src/ipa/simple/data/lyt808.yaml
++new file mode 100644
++index 0000000..b32bbb3
++--- /dev/null
+++++ b/src/ipa/simple/data/lyt808.yaml
++@@ -0,0 +1,21 @@
+++# SPDX-License-Identifier: CC0-1.0
+++# Sony LYT-808 (OnePlus 13 main camera)
+++# Initial identity matrix. Colour calibration is still needed.
+++%YAML 1.1
+++---
+++version: 1
+++algorithms:
+++  - BlackLevel:
+++      blackLevel: 4096
+++  - Awb:
+++  - Ccm:
+++      ccms:
+++        - ct: 5000
+++          ccm: [ 1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0 ]
+++  # Defaults for apps that do not set these controls.
+++  - Adjust:
+++      contrast: 1.2
+++      saturation: 1.1
+++  - Agc:
+++  - Af:
+++...
++diff --git a/src/ipa/simple/data/meson.build b/src/ipa/simple/data/meson.build
++index eaef79f..f7b4d5b 100644
++--- a/src/ipa/simple/data/meson.build
+++++ b/src/ipa/simple/data/meson.build
++@@ -2,10 +2,14 @@
++ 
++ conf_files = files([
++     'imx386.yaml',
+++    'imx615.yaml',
+++    'lyt600.yaml',
+++    'lyt808.yaml',
++     's5k3j1.yaml',
++     's5kgm5.yaml',
++     's5kgn1.yaml',
++     's5kgn8.yaml',
+++    's5kjn5.yaml',
++     'uncalibrated.yaml',
++ ])
++ 
++diff --git a/src/ipa/simple/data/s5kjn5.yaml b/src/ipa/simple/data/s5kjn5.yaml
++new file mode 100644
++index 0000000..eaf76fa
++--- /dev/null
+++++ b/src/ipa/simple/data/s5kjn5.yaml
++@@ -0,0 +1,21 @@
+++# SPDX-License-Identifier: CC0-1.0
+++# Samsung S5KJN5 (OnePlus 13 ultrawide)
+++# Initial identity matrix. Colour calibration is still needed.
+++%YAML 1.1
+++---
+++version: 1
+++algorithms:
+++  - BlackLevel:
+++      blackLevel: 4096
+++  - Awb:
+++  - Ccm:
+++      ccms:
+++        - ct: 5000
+++          ccm: [ 1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0 ]
+++  # Defaults for apps that do not set these controls.
+++  - Adjust:
+++      contrast: 1.2
+++      saturation: 1.1
+++  - Agc:
+++  - Af:
+++...
++diff --git a/src/libcamera/sensor/camera_sensor_properties.cpp b/src/libcamera/sensor/camera_sensor_properties.cpp
++index a2502a2..6210011 100644
++--- a/src/libcamera/sensor/camera_sensor_properties.cpp
+++++ b/src/libcamera/sensor/camera_sensor_properties.cpp
++@@ -325,6 +325,16 @@ const CameraSensorProperties *CameraSensorProperties::get(const std::string &sen
++ 				.hblankDelay = 3
++ 			},
++ 		} },
+++		{ "imx615", {
+++			.unitCellSize = { 800, 800 },
+++			.testPatternModes = {},
+++			.sensorDelays = {
+++				.exposureDelay = 2,
+++				.gainDelay = 2,
+++				.vblankDelay = 2,
+++				.hblankDelay = 2
+++			},
+++		} },
++ 		{ "imx678", {
++ 			.unitCellSize = { 2000, 2000 },
++ 			.testPatternModes = {},
++@@ -351,6 +361,26 @@ const CameraSensorProperties *CameraSensorProperties::get(const std::string &sen
++ 				.hblankDelay = 3
++ 			},
++ 		} },
+++		{ "lyt600", {
+++			.unitCellSize = { 800, 800 },
+++			.testPatternModes = {},
+++			.sensorDelays = {
+++				.exposureDelay = 2,
+++				.gainDelay = 2,
+++				.vblankDelay = 2,
+++				.hblankDelay = 2
+++			},
+++		} },
+++		{ "lyt808", {
+++			.unitCellSize = { 1120, 1120 },
+++			.testPatternModes = {},
+++			.sensorDelays = {
+++				.exposureDelay = 2,
+++				.gainDelay = 2,
+++				.vblankDelay = 2,
+++				.hblankDelay = 2
+++			},
+++		} },
++ 		{ "ov2685", {
++ 			.unitCellSize = { 1750, 1750 },
++ 			.testPatternModes = {
++@@ -559,6 +589,16 @@ const CameraSensorProperties *CameraSensorProperties::get(const std::string &sen
++ 				.hblankDelay = 2
++ 			},
++ 		} },
+++		{ "s5kjn5", {
+++			.unitCellSize = { 640, 640 },
+++			.testPatternModes = {},
+++			.sensorDelays = {
+++				.exposureDelay = 2,
+++				.gainDelay = 2,
+++				.vblankDelay = 2,
+++				.hblankDelay = 2
+++			},
+++		} },
++ 		{ "vd55g1", {
++ 			.unitCellSize = { 2160, 2160 },
++ 			.testPatternModes = {
+diff --git a/packages/libcamera/PKGBUILD b/packages/libcamera/PKGBUILD
+index 5b9fe63..f1c629a 100644
+--- a/packages/libcamera/PKGBUILD
++++ b/packages/libcamera/PKGBUILD
+@@ -184,7 +184,9 @@
+ #    uncalibrated tuning file (it ran with no helper before).
+ #  - 0057-ipa-simple-Autofocus-on-the-Pixel-9a-s-main-camera.patch: contrast
+ #    autofocus on the Pixel 9a's main camera, through its LC898129 lens driver.
+-#  - pkgrel 4.23, so it sorts above Arch Linux ARM's 0.7.2-4.
++#  - 0058-libcamera-Add-the-OnePlus-13-sensors.patch: sensor properties,
++#    gain models and initial simple IPA profiles for the OnePlus 13.
++#  - pkgrel 4.24, so it sorts above Arch Linux ARM's 0.7.2-4.
+ #
+ # Maintainers of the original: David Runge, Carl Smedstad.
+ 
+@@ -197,8 +199,8 @@ pkgname=(
+   python-libcamera
+ )
+ pkgver=0.7.2
+-pkgrel=4.23
+-pkgdesc="A complex camera support library for Linux, Android, and ChromeOS (Omamobile: gs201 CSIS)"
++pkgrel=4.24
++pkgdesc="A complex camera support library for Linux, Android, and ChromeOS (Omamobile: gs201 CSIS and OnePlus 13 sensors)"
+ arch=(aarch64)
+ url="https://libcamera.org/"
+ _url=https://git.libcamera.org/libcamera/libcamera.git
+@@ -287,6 +289,7 @@ source=(
+   0055-software_isp-debayer_egl-Correct-defective-pixels-be.patch
+   0056-libcamera-Add-the-Samsung-S5KGN8-sensor.patch
+   0057-ipa-simple-Autofocus-on-the-Pixel-9a-s-main-camera.patch
++  0058-libcamera-Add-the-OnePlus-13-sensors.patch
+ )
+ sha512sums=('a5656356617a01a7e8feb535380869d38b7c58139c7f99385af355629d3e1927bbd8847f7bec755c753c72f6b065df76de53c15f9af2e5901e83e7a144a2ddcd'
+             '8b54cbdf6ed767ae8d52a14480a4653f4f3a1c2187c4ccf7ceb65eaa60c819cce514122591d6e0c2dfc39d7482739f8fdd4090dbaf63701445510eefc88fb19f'
+@@ -346,7 +349,8 @@ sha512sums=('a5656356617a01a7e8feb535380869d38b7c58139c7f99385af355629d3e1927bbd
+             '8a80d2c8aa85f15c2fde64cbcb1fb9a55f257bb4414007672583e3602dc3897cce82e829ede22de928245b2f142e4aad09deeb06b9d2b6990a45c840e948e898'
+             '4f618bd8f45eb5499dce75be70f62f7091fa61f3121a8067fcb38fcdb9eb778cc1d8f2c94daed0f5f9815bb8da1712f0515e2332544273595df18b1a422a0706'
+             '9bdbac40cf508f2068e4570da62d736509f0ef0617e60723ddcfdfb7f42d04c0d9f856faae52756b74b4d5971e6ada5ac61109f7b411c45a40ccb830b4249ade'
+-            'ce713ca43e1a10001d1a433af097d7720448e6bcda7f6ccce6855bf6ac0fae87df0b0507cceab34d39af62cafb2b4861c790b4f156d4e6ec05b070f80f451f4a')
++            'ce713ca43e1a10001d1a433af097d7720448e6bcda7f6ccce6855bf6ac0fae87df0b0507cceab34d39af62cafb2b4861c790b4f156d4e6ec05b070f80f451f4a'
++            'f087334b3e750c50e4a56550d4c2f5c84dddc2969e635fd00aee2d87a09892fe669fdded3d6336562485dd51e6c054a0909f14286c624c9812bdb954d7b121df')
+ b2sums=('1dbd3f78f8d9a2484331798b18b871d7585b5928988e91d586366049d85e3f126e7cfc58494400e69feeec99a77894252d582f0d8f183508e5d1b8220e70f3d5'
+         '4a0e24feed22d32b83b0ec49c9a7616b77deb26cae82c17a38b54a81a0468e982852147bc2d5e3b611ba014ddbd7647acfe2e68591542420da73945ba1c0d6c2'
+         'cba8b638543a16bf80c2ae7dc0737f3874476fd1ff694639b459184725848e193518778d0336eef3d55ba4329d9bc63981d0aa8d8d9b5507c9ade4f17f7f407d'
+@@ -405,7 +409,8 @@ b2sums=('1dbd3f78f8d9a2484331798b18b871d7585b5928988e91d586366049d85e3f126e7cfc5
+         '63c4bc9556ee28ea34f246ebe2c87a59f5dd50e56218ed5a9e2bb95af16d06672561b0981e3e0475cd885a7b7b8c4112cf203710e7e126cbf9de62e28b6a567f'
+         'd58a82be4991c6b4d46be10d0c2c21e7c4a5898c0f997bf64bc2b21702c5071e8e04020faf1389e7091b2f9060a71f41f3f15d8d7b491a167fef650588ecf889'
+         '82d09fef3abf67f5c3c6905d056faba7ba6b20edc3d9f6aa887d50c4372a2af770517e8974a53c3fd460fd0eec045804a3cf64191cfe966ec7fc11d23a61426a'
+-        '1269473d5f4c8b327560312d1793f9f559bf82e178ecb35bb811d40ecdc5768ee803b27387951cfe62b070f6e60920f84ad669d246dcd0ad1732e3ba6b7f7e7b')
++        '1269473d5f4c8b327560312d1793f9f559bf82e178ecb35bb811d40ecdc5768ee803b27387951cfe62b070f6e60920f84ad669d246dcd0ad1732e3ba6b7f7e7b'
++        'ea0e460804c4fb2e53a4c4eb27e54b985d9f5337dfa130659a7d6c11b62e08434598083ee3dd19588865b92374387073c0fedc221636ad4caa0c1d78776d28b2')
+ 
+ _pick() {
+   local p="$1" f d; shift
+@@ -477,6 +482,7 @@ prepare() {
+   patch -Np1 < ../0055-software_isp-debayer_egl-Correct-defective-pixels-be.patch
+   patch -Np1 < ../0056-libcamera-Add-the-Samsung-S5KGN8-sensor.patch
+   patch -Np1 < ../0057-ipa-simple-Autofocus-on-the-Pixel-9a-s-main-camera.patch
++  patch -Np1 < ../0058-libcamera-Add-the-OnePlus-13-sensors.patch
+ 
+   # add version, so that utils/gen-version.sh may rely on it
+   printf "%s\n" "$pkgver" > .tarball-version
+diff --git a/packages/libcamera/README.md b/packages/libcamera/README.md
+index 4d3c9de..a308ccf 100644
+--- a/packages/libcamera/README.md
++++ b/packages/libcamera/README.md
+@@ -262,3 +262,18 @@ debayer runs on llvmpipe. To compare it with the CPU path, set
+ Rebase on each new ALARM libcamera release, and drop the patch once
+ upstream ships the entry. Send it upstream together with the kernel driver;
+ the human adds `Signed-off-by:`.
++
++## OnePlus 13 sensors (dodge)
++
++Patch 0058 adds the IMX615 front camera, LYT808 main, LYT600 telephoto
++and S5KJN5 ultrawide to the sensor property and gain tables. Each has a
++simple IPA profile in `/usr/share/libcamera/ipa/simple/`. Only the rear
++sensors request autofocus. The colour matrices are initial identity
++matrices. No Pixel profile or global algorithm setting changes.
++
++This is a host-tested preparation for the camera drivers. It enables
++no hardware on its own. On a board with an independently verified
++kernel media graph, check `cam -l`, the selected IPA profile, correct
++exposure from dark to bright, focus on the three rear cameras and
++repeated capture after closing the device. Compare a known working
++Pixel capture on the same package before proposing a release.
+diff --git a/packages/libcamera/test/all b/packages/libcamera/test/all
+new file mode 100755
+index 0000000..51bfcaf
+--- /dev/null
++++ b/packages/libcamera/test/all
+@@ -0,0 +1,38 @@
++#!/bin/bash
++# SPDX-License-Identifier: MIT
++# Check the local patch set without fetching the libcamera Git source.
++set -eo pipefail
++cd "$(dirname "$0")/.."
++# shellcheck source=../PKGBUILD
++source ./PKGBUILD
++[[ ${#source[@]} == ${#sha512sums[@]} && ${#source[@]} == ${#b2sums[@]} ]]
++for i in "${!source[@]}"; do
++    file=${source[i]}
++    [[ $file == git+* ]] && continue
++    printf '%s  %s\n' "${sha512sums[i]}" "$file" | sha512sum --check --quiet
++    printf '%s  %s\n' "${b2sums[i]}" "$file" | b2sum --check --quiet
++done
++echo "ok local libcamera patch checksums"
++
++# Extract only the new profiles into a disposable directory. The build uses
++# the same patch after the existing simple ISP changes.
++profiles=$PWD/0058-libcamera-Add-the-OnePlus-13-sensors.patch
++tmp=$(mktemp -d)
++trap 'rm -rf -- "$tmp"' EXIT
++git -C "$tmp" apply --include='src/ipa/simple/data/*.yaml' "$profiles"
++for sensor in imx615 lyt600 lyt808 s5kjn5; do
++    yaml=$tmp/src/ipa/simple/data/$sensor.yaml
++    grep -Fxq "+    '$sensor.yaml'," "$profiles"
++    grep -Fq "+REGISTER_CAMERA_SENSOR_HELPER(\"$sensor\"," "$profiles"
++    grep -Fxq '  - Agc:' "$yaml"
++    grep -Fxq '  - Awb:' "$yaml"
++    if [[ $sensor == imx615 ]]; then
++        if grep -q '  - Af:' "$yaml"; then
++            echo "IMX615 is fixed-focus" >&2
++            exit 1
++        fi
++    else
++        grep -Fxq '  - Af:' "$yaml"
++    fi
++done
++echo "ok OnePlus 13 profiles and lens selection"
+
+base-commit: 076dd8cf4b34422b65f761f1c19601bff4c16c7d

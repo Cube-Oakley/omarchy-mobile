@@ -242,7 +242,7 @@ ShellRoot {
         if (view === "edit") { view = draft && draft.uid && event ? "event" : ""; draft = null; return; }
         if (view === "event") { view = ""; event = null; return; }
         if (newCalendar) { newCalendar = false; return; }
-        Qt.quit();
+        AppExit.quit();
     }
     function begin() {
         const arg = Quickshell.env("OMARCHY_MOBILE_APP_ARG") || "";
@@ -326,7 +326,7 @@ ShellRoot {
                 for (let i = 0; i < root.requests.length; i++)
                     root.run("grant", [root.bin("omarchy-mobile-app"), "grant", "calendar", root.requests[i].id]);
             }
-            onDenied: Qt.quit()
+            onDenied: AppExit.quit()
         }
 
         ColumnLayout {

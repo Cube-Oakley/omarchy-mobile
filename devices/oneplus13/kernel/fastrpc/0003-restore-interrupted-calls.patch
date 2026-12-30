@@ -1,0 +1,98 @@
+Subject: [PATCH] misc: fastrpc: restore a call interrupted by suspend
+
+[omarchy] A user call that the freezer (suspend) or a signal interrupts
+returns -ERESTARTSYS while the DSP still runs it; mainline keeps the
+context on the pending list but, when the system call restarts, sends the
+call again with a new context. FastRPC's listener protocol does not
+survive that: after suspend, the OnePlus 13's camera HAL (whose sensor
+direct channel listens on the ADSP's sensor process) made the ADSP fail
+"listener_hexagon.c: Assertion prevCtx == notify" in qsh_process, and the
+ADSP's crash reset the SoC.
+
+Downstream's driver restores the interrupted context for its thread
+instead (context_restore_interrupted()). Do the same: an interrupted user
+context is marked, and the thread's next call with the same scalars waits
+for it, with that call's copy of the arguments. Any other call from the
+thread abandons it (it stays pending until the file closes, as before).
+---
+--- a/drivers/misc/fastrpc.c
++++ b/drivers/misc/fastrpc.c
+@@ -273,6 +273,8 @@
+ 	bool is_work_done;
+ 	/* process updates poll memory instead of glink response */
+ 	bool is_polled;
++	/* a user call interrupted while the DSP runs it (-ERESTARTSYS) */
++	bool interrupted;
+ 	struct kref refcount;
+ 	struct list_head node; /* list of ctxs */
+ 	struct completion work;
+@@ -1352,6 +1354,39 @@
+ 	return fastrpc_wait_for_response(ctx, kernel);
+ }
+ 
++/*
++ * A user call that the freezer (suspend) or a signal interrupted is still
++ * running on the DSP. When its thread makes the call again, as a restarted
++ * system call does, the caller waits for that one instead of sending it a
++ * second time: the DSP's listeners take a second copy as a protocol error
++ * and fail fatally (the sensor process's "Assertion prevCtx == notify",
++ * which takes the ADSP down). Downstream's driver restores the context
++ * the same way. Any other call from the thread abandons the old one.
++ */
++static struct fastrpc_invoke_ctx *
++fastrpc_context_restore_interrupted(struct fastrpc_user *fl, u32 sc,
++				    struct fastrpc_invoke_args *args)
++{
++	struct fastrpc_invoke_ctx *ctx = NULL, *ictx;
++
++	spin_lock(&fl->lock);
++	list_for_each_entry(ictx, &fl->pending, node) {
++		if (!ictx->interrupted || ictx->pid != current->pid)
++			continue;
++		ictx->interrupted = false;
++		if (ictx->sc == sc) {
++			/* The restarted call's copy of the same arguments:
++			 * the first copy went with the interrupted call. */
++			if (ictx->nscalars)
++				ictx->args = args;
++			ctx = ictx;
++		}
++		break;
++	}
++	spin_unlock(&fl->lock);
++	return ctx;
++}
++
+ static int fastrpc_internal_invoke(struct fastrpc_user *fl,  u32 kernel,
+ 				   u32 handle, u32 sc,
+ 				   struct fastrpc_invoke_args *args)
+@@ -1372,6 +1407,12 @@
+ 		return -EPERM;
+ 	}
+ 
++	if (!kernel) {
++		ctx = fastrpc_context_restore_interrupted(fl, sc, args);
++		if (ctx)
++			goto wait;
++	}
++
+ 	ctx = fastrpc_context_alloc(fl, kernel, sc, args);
+ 	if (IS_ERR(ctx))
+ 		return PTR_ERR(ctx);
+@@ -1394,6 +1435,7 @@
+ 	if (handle > FASTRPC_MAX_STATIC_HANDLE && fl->pd == USER_PD && fl->poll_mode)
+ 		ctx->is_polled = true;
+ 
++wait:
+ 	err = fastrpc_wait_for_completion(ctx, kernel);
+ 	if (err)
+ 		goto bail;
+@@ -1421,6 +1463,8 @@
+ 
+ 	if (err == -ERESTARTSYS) {
+ 		spin_lock(&fl->lock);
++		if (!kernel)
++			ctx->interrupted = true;
+ 		list_for_each_entry_safe(buf, b, &fl->mmaps, node) {
+ 			list_del(&buf->node);
+ 			list_add_tail(&buf->node, &fl->cctx->invoke_interrupted_mmaps);

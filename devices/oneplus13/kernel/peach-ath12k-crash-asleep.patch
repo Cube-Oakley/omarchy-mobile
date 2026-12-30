@@ -1,0 +1,503 @@
+--- a/drivers/net/wireless/ath/ath12k/Makefile
++++ b/drivers/net/wireless/ath/ath12k/Makefile
+@@ -31,6 +31,10 @@
+ ath12k-$(CONFIG_ATH12K_TRACING) += trace.o
+ ath12k-$(CONFIG_PM) += wow.o
+ ath12k-$(CONFIG_ATH12K_COREDUMP) += coredump.o
++
++# CPH2655: the firmware's crash dumps (devcoredump), for wifi-recover.sh.
++ath12k-y += coredump.o
++ccflags-y += -DCONFIG_ATH12K_COREDUMP=1
+ ath12k-$(CONFIG_NL80211_TESTMODE) += testmode.o
+ ath12k-$(CONFIG_THERMAL) += thermal.o
+ 
+--- a/drivers/net/wireless/ath/ath12k/core.c
++++ b/drivers/net/wireless/ath/ath12k/core.c
+@@ -102,6 +102,138 @@
+  *	0:  no error but don't continue.
+  *	positive value: no error and do continue.
+  */
++/* The CPH2655 firmware crashed (RAM dump mode: MHI_CB_EE_RDDM, or a resume
++ * that found it so). Restarting it in place failed and left freed rings
++ * behind for the next FW_READY (an oops, then a reset, October 20), so the
++ * chip is left alone until the driver is reloaded: 1 while its dump is
++ * saved (devcoredump), 2 once that is done and userspace has been told
++ * (uevent ATH12K_PEACH_FW=dead; wifi-recover.sh).
++ */
++int ath12k_peach_fw_dead;
++module_param_named(peach_fw_dead, ath12k_peach_fw_dead, int, 0444);
++MODULE_PARM_DESC(peach_fw_dead, "CPH2655 firmware crashed: 1 saving its dump, 2 reload the driver to recover");
++
++static void ath12k_core_peach_dump(struct work_struct *work)
++{
++	struct ath12k_base *ab = container_of(work, struct ath12k_base, peach_dump_work);
++	char *envp[] = { "ATH12K_PEACH_FW=dead", NULL };
++
++	ath12k_coredump_collect(ab);
++	flush_work(&ab->dump_work);
++	WRITE_ONCE(ath12k_peach_fw_dead, 2);
++	kobject_uevent_env(&ab->dev->kobj, KOBJ_CHANGE, envp);
++}
++
++void ath12k_core_peach_fw_died(struct ath12k_base *ab)
++{
++	/* Its commands fail at once from here (no WMI or WoW timeouts). */
++	set_bit(ATH12K_FLAG_CRASH_FLUSH, &ab->dev_flags);
++	if (cmpxchg(&ath12k_peach_fw_dead, 0, 1))
++		return;
++	ath12k_warn(ab, "firmware crashed; saving its dump, then reload the driver to recover\n");
++	queue_work(ab->workqueue_aux, &ab->peach_dump_work);
++}
++
++/* CPH2655 off a network: userspace parks the chip (Wi-Fi soft-blocked, its
++ * interface down) and it is powered fully off while the phone is awake, the
++ * boot's own power cycle; suspend and resume then leave it alone: no
++ * firmware runs through the sleep (the crash of October 20 came in WoW off a
++ * network) and no boot holds the wake (a boot on each wake took 1.1 s).
++ * Writing 0 boots it again (about 1.1 s; a boot that fails marks the
++ * firmware dead, wifi-recover.sh reloads the driver). Starting the
++ * interface while parked is refused (ath12k_mac_op_start).
++ */
++static DEFINE_MUTEX(ath12k_peach_park_lock);
++static struct ath12k_base *ath12k_peach_ab;
++bool ath12k_peach_parked;
++
++static int ath12k_core_peach_park(struct ath12k_base *ab)
++{
++	struct ath12k *ar = ab->pdevs[0].ar;
++	struct wiphy *wiphy;
++
++	if (READ_ONCE(ath12k_peach_fw_dead))
++		return -EIO;
++	if (!ar || !ar->ah || !test_bit(ATH12K_FLAG_QMI_FW_READY_COMPLETE, &ab->dev_flags))
++		return -ENODEV;
++
++	wiphy = ath12k_ar_to_hw(ar)->wiphy;
++	wiphy_lock(wiphy);
++	if (ar->ah->state != ATH12K_HW_STATE_OFF) {
++		wiphy_unlock(wiphy);
++		return -EBUSY;
++	}
++	WRITE_ONCE(ath12k_peach_parked, true);
++	wiphy_unlock(wiphy);
++
++	ath12k_hif_irq_disable(ab);
++	ath12k_hif_ce_irq_disable(ab);
++	ath12k_hif_power_down(ab, false);
++	ath12k_info(ab, "CPH2655 parked: powered off until Wi-Fi is wanted again\n");
++	return 0;
++}
++
++static int ath12k_core_peach_unpark(struct ath12k_base *ab)
++{
++	long left;
++	int ret;
++
++	reinit_completion(&ab->restart_completed);
++	ret = ath12k_hif_power_up(ab);
++	if (!ret) {
++		left = wait_for_completion_timeout(&ab->restart_completed,
++						   ATH12K_RESET_TIMEOUT_HZ);
++		if (!left)
++			ret = -ETIMEDOUT;
++	}
++	if (ret) {
++		ath12k_warn(ab, "CPH2655 failed to boot again after parking: %d\n", ret);
++		ath12k_core_peach_fw_died(ab);
++		return ret;
++	}
++	WRITE_ONCE(ath12k_peach_parked, false);
++	ath12k_info(ab, "CPH2655 unparked\n");
++	return 0;
++}
++
++static int ath12k_core_peach_park_set(const char *val, const struct kernel_param *kp)
++{
++	bool park;
++	int ret;
++
++	ret = kstrtobool(val, &park);
++	if (ret)
++		return ret;
++
++	mutex_lock(&ath12k_peach_park_lock);
++	if (!ath12k_peach_ab)
++		ret = -ENODEV;
++	else if (park == READ_ONCE(ath12k_peach_parked))
++		ret = 0;
++	else if (park)
++		ret = ath12k_core_peach_park(ath12k_peach_ab);
++	else
++		ret = ath12k_core_peach_unpark(ath12k_peach_ab);
++	mutex_unlock(&ath12k_peach_park_lock);
++
++	return ret;
++}
++
++static const struct kernel_param_ops ath12k_peach_park_ops = {
++	.set = ath12k_core_peach_park_set,
++	.get = param_get_bool,
++};
++module_param_cb(peach_park, &ath12k_peach_park_ops, &ath12k_peach_parked, 0644);
++MODULE_PARM_DESC(peach_park, "CPH2655: 1 powers the chip off (Wi-Fi blocked), 0 boots it again");
++
++void ath12k_core_peach_attach(struct ath12k_base *ab, bool attach)
++{
++	mutex_lock(&ath12k_peach_park_lock);
++	ath12k_peach_ab = attach ? ab : NULL;
++	mutex_unlock(&ath12k_peach_park_lock);
++}
++EXPORT_SYMBOL(ath12k_core_peach_attach);
++
+ static int ath12k_core_continue_suspend_resume(struct ath12k_base *ab)
+ {
+ 	struct ath12k *ar;
+@@ -109,6 +241,10 @@
+ 	if (!ab->hw_params->supports_suspend)
+ 		return -EOPNOTSUPP;
+ 
++	/* No power cycle (and no wait for a restart) of a dead firmware. */
++	if (READ_ONCE(ath12k_peach_fw_dead) || READ_ONCE(ath12k_peach_parked))
++		return 0;
++
+ 	/* so far single_pdev_only chips have supports_suspend as true
+ 	 * so pass 0 as a dummy pdev_id here.
+ 	 */
+@@ -191,8 +327,14 @@
+ 
+ 	reinit_completion(&ab->restart_completed);
+ 	ret = ath12k_hif_power_up(ab);
+-	if (ret)
++	if (ret) {
+ 		ath12k_warn(ab, "failed to power up hif during resume: %d\n", ret);
++		/* No firmware is coming up to complete the restart: let
++		 * ath12k_core_resume() return now instead of holding the
++		 * whole system resume for ATH12K_RESET_TIMEOUT_HZ.
++		 */
++		complete(&ab->restart_completed);
++	}
+ 
+ 	return ret;
+ }
+@@ -2304,6 +2446,7 @@
+ 	INIT_WORK(&ab->reset_work, ath12k_core_reset);
+ 	INIT_WORK(&ab->rfkill_work, ath12k_rfkill_work);
+ 	INIT_WORK(&ab->dump_work, ath12k_coredump_upload);
++	INIT_WORK(&ab->peach_dump_work, ath12k_core_peach_dump);
+ 	INIT_WORK(&ab->update_11d_work, ath12k_update_11d);
+ 
+ 	timer_setup(&ab->rx_replenish_retry, ath12k_ce_rx_replenish_retry, 0);
+--- a/drivers/net/wireless/ath/ath12k/core.h
++++ b/drivers/net/wireless/ath/ath12k/core.h
+@@ -968,6 +968,7 @@
+ 	struct ath12k_dump_file_data *dump_data;
+ 	size_t ath12k_coredump_len;
+ 	struct work_struct dump_work;
++	struct work_struct peach_dump_work;
+ 
+ 	struct ath12k_htc htc;
+ 
+@@ -1281,6 +1282,10 @@
+ void ath12k_core_halt(struct ath12k *ar);
+ int ath12k_core_resume_early(struct ath12k_base *ab);
+ int ath12k_core_resume(struct ath12k_base *ab);
++extern int ath12k_peach_fw_dead;
++void ath12k_core_peach_fw_died(struct ath12k_base *ab);
++extern bool ath12k_peach_parked;
++void ath12k_core_peach_attach(struct ath12k_base *ab, bool attach);
+ int ath12k_core_suspend(struct ath12k_base *ab);
+ int ath12k_core_suspend_late(struct ath12k_base *ab);
+ void ath12k_core_hw_group_unassign(struct ath12k_base *ab);
+--- a/drivers/net/wireless/ath/ath12k/mac.c
++++ b/drivers/net/wireless/ath/ath12k/mac.c
+@@ -9886,6 +9886,10 @@
+ 	if (ath12k_ftm_mode)
+ 		return -EPERM;
+ 
++	/* Powered off (peach_park): userspace boots it before unblocking. */
++	if (READ_ONCE(ath12k_peach_parked))
++		return -ENETDOWN;
++
+ 	lockdep_assert_wiphy(hw->wiphy);
+ 
+ 	ath12k_drain_tx(ah);
+@@ -12656,14 +12660,14 @@
+ }
+ EXPORT_SYMBOL(ath12k_mac_op_set_frag_threshold);
+ 
+-static int ath12k_mac_flush(struct ath12k *ar)
++static int ath12k_mac_flush_timeout(struct ath12k *ar, unsigned long timeout)
+ {
+ 	long time_left;
+ 	int ret = 0;
+ 
+ 	time_left = wait_event_timeout(ar->dp.tx_empty_waitq,
+ 				       (atomic_read(&ar->dp.num_tx_pending) == 0),
+-				       ATH12K_FLUSH_TIMEOUT);
++				       timeout);
+ 	if (time_left == 0) {
+ 		ath12k_warn(ar->ab,
+ 			    "failed to flush transmit queue, data pkts pending %d\n",
+@@ -12673,7 +12677,7 @@
+ 
+ 	time_left = wait_event_timeout(ar->txmgmt_empty_waitq,
+ 				       (atomic_read(&ar->num_pending_mgmt_tx) == 0),
+-				       ATH12K_FLUSH_TIMEOUT);
++				       timeout);
+ 	if (time_left == 0) {
+ 		ath12k_warn(ar->ab,
+ 			    "failed to flush mgmt transmit queue, mgmt pkts pending %d\n",
+@@ -12684,6 +12688,17 @@
+ 	return ret;
+ }
+ 
++static int ath12k_mac_flush(struct ath12k *ar)
++{
++	return ath12k_mac_flush_timeout(ar, ATH12K_FLUSH_TIMEOUT);
++}
++
++int ath12k_mac_wait_tx_complete_timeout(struct ath12k *ar, unsigned long timeout)
++{
++	ath12k_mac_drain_tx(ar);
++	return ath12k_mac_flush_timeout(ar, timeout);
++}
++
+ int ath12k_mac_wait_tx_complete(struct ath12k *ar)
+ {
+ 	lockdep_assert_wiphy(ath12k_ar_to_hw(ar)->wiphy);
+--- a/drivers/net/wireless/ath/ath12k/mac.h
++++ b/drivers/net/wireless/ath/ath12k/mac.h
+@@ -180,6 +180,7 @@
+ int ath12k_mac_rfkill_enable_radio(struct ath12k *ar, bool enable);
+ int ath12k_mac_rfkill_config(struct ath12k *ar);
+ int ath12k_mac_wait_tx_complete(struct ath12k *ar);
++int ath12k_mac_wait_tx_complete_timeout(struct ath12k *ar, unsigned long timeout);
+ void ath12k_mac_handle_beacon(struct ath12k *ar, struct sk_buff *skb);
+ void ath12k_mac_handle_beacon_miss(struct ath12k *ar,
+ 				   struct ath12k_link_vif *arvif);
+--- a/drivers/net/wireless/ath/ath12k/mhi.c
++++ b/drivers/net/wireless/ath/ath12k/mhi.c
+@@ -148,6 +148,8 @@
+ 		ath12k_info(ab, "CPH2655 firmware probe MHI status %s (automatic recovery disabled)\n",
+ 			    ath12k_mhi_op_callback_to_str(cb));
+ 		ab_pci->mhi_pre_cb = cb;
++		if (cb == MHI_CB_EE_RDDM)
++			ath12k_core_peach_fw_died(ab);
+ 		return;
+ 	}
+ 
+@@ -526,6 +528,27 @@
+ 
+ void ath12k_mhi_stop(struct ath12k_pci *ab_pci, bool is_suspend)
+ {
++	/* A resume that never brought MHI back (the firmware crashed while
++	 * the chip slept in M3: SYS_ERR on M3 exit) leaves the SUSPEND bit
++	 * set, and that refuses every later power-off, DEINIT and INIT:
++	 * Wi-Fi stayed dead and each system resume waited out
++	 * ATH12K_RESET_TIMEOUT_HZ (CPH2655, October 20). The device is not
++	 * answering, so power it down without the handshake; the next power
++	 * up resets the SoC and boots the firmware afresh.
++	 */
++	if (test_bit(ATH12K_MHI_SUSPEND, &ab_pci->mhi_state) &&
++	    test_bit(ATH12K_MHI_POWER_ON, &ab_pci->mhi_state)) {
++		ath12k_warn(ab_pci->ab, "MHI never resumed, forcing power off\n");
++		if (is_suspend)
++			mhi_power_down_keep_dev(ab_pci->mhi_ctrl, false);
++		else
++			mhi_power_down(ab_pci->mhi_ctrl, false);
++		clear_bit(ATH12K_MHI_SUSPEND, &ab_pci->mhi_state);
++		ath12k_mhi_set_state_bit(ab_pci, ATH12K_MHI_FORCE_POWER_OFF);
++		ath12k_mhi_set_state(ab_pci, ATH12K_MHI_DEINIT);
++		return;
++	}
++
+ 	/* During suspend we need to use mhi_power_down_keep_dev()
+ 	 * workaround, otherwise ath12k_core_resume() will timeout
+ 	 * during resume.
+@@ -543,9 +566,9 @@
+ 	ath12k_mhi_set_state(ab_pci, ATH12K_MHI_SUSPEND);
+ }
+ 
+-void ath12k_mhi_resume(struct ath12k_pci *ab_pci)
++int ath12k_mhi_resume(struct ath12k_pci *ab_pci)
+ {
+-	ath12k_mhi_set_state(ab_pci, ATH12K_MHI_RESUME);
++	return ath12k_mhi_set_state(ab_pci, ATH12K_MHI_RESUME);
+ }
+ 
+ void ath12k_mhi_coredump(struct mhi_controller *mhi_ctrl, bool in_panic)
+--- a/drivers/net/wireless/ath/ath12k/mhi.h
++++ b/drivers/net/wireless/ath/ath12k/mhi.h
+@@ -39,6 +39,6 @@
+ void ath12k_mhi_clear_vector(struct ath12k_base *ab);
+ 
+ void ath12k_mhi_suspend(struct ath12k_pci *ar_pci);
+-void ath12k_mhi_resume(struct ath12k_pci *ar_pci);
++int ath12k_mhi_resume(struct ath12k_pci *ar_pci);
+ void ath12k_mhi_coredump(struct mhi_controller *mhi_ctrl, bool in_panic);
+ #endif
+--- a/drivers/net/wireless/ath/ath12k/pci.c
++++ b/drivers/net/wireless/ath/ath12k/pci.c
+@@ -1128,8 +1128,19 @@
+ int ath12k_pci_hif_resume(struct ath12k_base *ab)
+ {
+ 	struct ath12k_pci *ar_pci = ath12k_pci_priv(ab);
++	int ret;
+ 
+-	ath12k_mhi_resume(ar_pci);
++	ret = ath12k_mhi_resume(ar_pci);
++	if (ret) {
++		/* The firmware crashed while the chip slept. Fail its
++		 * commands at once (no WoW wakeup or WMI timeouts holding
++		 * the system resume) and leave the chip alone until the
++		 * driver is reloaded (core.c, ath12k_peach_fw_dead).
++		 */
++		ath12k_warn(ab, "MHI did not resume: the firmware crashed asleep\n");
++		ath12k_core_peach_fw_died(ab);
++		return ret;
++	}
+ 
+ 	return 0;
+ }
+@@ -1676,6 +1687,9 @@
+ 		ath12k_err(ab, "failed to init core: %d\n", ret);
+ 		goto err_deinit_arch;
+ 	}
++	if (ab->hw_rev == ATH12K_HW_PEACH_HW20)
++		ath12k_core_peach_attach(ab, true);
++
+ 	return 0;
+ 
+ err_deinit_arch:
+@@ -1717,6 +1731,13 @@
+ 
+ 	ath12k_pci_set_irq_affinity_hint(ab_pci, NULL);
+ 
++	if (ab->hw_rev == ATH12K_HW_PEACH_HW20)
++		ath12k_core_peach_attach(ab, false);
++
++	/* A crash dump being saved finishes first (it reads MHI's buffers). */
++	flush_work(&ab->peach_dump_work);
++	flush_work(&ab->dump_work);
++
+ 	if (test_bit(ATH12K_FLAG_QMI_FAIL, &ab->dev_flags) ||
+ 	    (ab->hw_rev == ATH12K_HW_PEACH_HW20 &&
+ 	     !test_bit(ATH12K_FLAG_REGISTERED, &ab->dev_flags))) {
+--- a/drivers/net/wireless/ath/ath12k/wow.c
++++ b/drivers/net/wireless/ath/ath12k/wow.c
+@@ -19,6 +19,11 @@
+ #include "wmi.h"
+ #include "wow.h"
+ 
++static unsigned int peach_test_crash_in_wow_ms;
++module_param(peach_test_crash_in_wow_ms, uint, 0600);
++MODULE_PARM_DESC(peach_test_crash_in_wow_ms,
++		 "Test only, one shot: the next WoW suspend asks the firmware to assert this many ms later");
++
+ static const struct wiphy_wowlan_support ath12k_wowlan_support = {
+ 	.flags = WIPHY_WOWLAN_DISCONNECT |
+ 		 WIPHY_WOWLAN_MAGIC_PKT |
+@@ -863,6 +868,8 @@
+ {
+ 	struct ath12k_hw *ah = ath12k_hw_to_ah(hw);
+ 	struct ath12k *ar = ath12k_ah_to_ar(ah, 0);
++	ktime_t start = ktime_get(), flushed = 0, enabled = 0;
++	s64 total;
+ 	int ret;
+ 
+ 	lockdep_assert_wiphy(hw->wiphy);
+@@ -888,11 +895,15 @@
+ 		goto cleanup;
+ 	}
+ 
+-	ret = ath12k_mac_wait_tx_complete(ar);
+-	if (ret) {
+-		ath12k_warn(ar->ab, "failed to wait tx complete: %d\n", ret);
+-		goto cleanup;
+-	}
++	/* Frames for a network that is going away (mac80211 probing an
++	 * access point that just vanished) can take seconds to complete,
++	 * which held a suspend 5 s (CPH2655, October 20). Half a second per
++	 * queue, then suspend anyway: they complete or drop after resume.
++	 */
++	ret = ath12k_mac_wait_tx_complete_timeout(ar, HZ / 2);
++	if (ret)
++		ath12k_warn(ar->ab, "WoW suspend with frames still queued\n");
++	flushed = ktime_get();
+ 
+ 	ret = ath12k_wow_set_hw_filter(ar);
+ 	if (ret) {
+@@ -909,11 +920,23 @@
+ 		goto cleanup;
+ 	}
+ 
++	if (peach_test_crash_in_wow_ms) {
++		/* One-shot test: the firmware asserts this long after the
++		 * command, while the chip sleeps in M3 (a crash in WoW).
++		 */
++		ath12k_warn(ar->ab, "test: firmware assert in %u ms\n",
++			    peach_test_crash_in_wow_ms);
++		ath12k_wmi_force_fw_hang_cmd(ar, ATH12K_WMI_FW_HANG_ASSERT_TYPE,
++					     peach_test_crash_in_wow_ms);
++		peach_test_crash_in_wow_ms = 0;
++	}
++
+ 	ret = ath12k_wow_enable(ar);
+ 	if (ret) {
+ 		ath12k_warn(ar->ab, "failed to start wow: %d\n", ret);
+ 		goto cleanup;
+ 	}
++	enabled = ktime_get();
+ 
+ 	ath12k_hif_irq_disable(ar->ab);
+ 	ath12k_hif_ce_irq_disable(ar->ab);
+@@ -933,6 +956,13 @@
+ 	ath12k_wow_cleanup(ar);
+ 
+ exit:
++	/* A slow one shows which step held it (the kmsg keeper keeps it). */
++	total = ktime_ms_delta(ktime_get(), start);
++	if (total > 1000)
++		ath12k_warn(ar->ab, "WoW suspend took %lld ms: flush %lld, WoW enable %lld, MHI suspend %lld\n",
++			    total, flushed ? ktime_ms_delta(flushed, start) : -1,
++			    enabled && flushed ? ktime_ms_delta(enabled, flushed) : -1,
++			    enabled ? ktime_ms_delta(ktime_get(), enabled) : -1);
+ 	return ret ? 1 : 0;
+ }
+ EXPORT_SYMBOL(ath12k_wow_op_suspend);
+@@ -952,11 +982,14 @@
+ {
+ 	struct ath12k_hw *ah = ath12k_hw_to_ah(hw);
+ 	struct ath12k *ar = ath12k_ah_to_ar(ah, 0);
++	ktime_t start = ktime_get(), resumed = 0, woken = 0;
++	s64 total;
+ 	int ret;
+ 
+ 	lockdep_assert_wiphy(hw->wiphy);
+ 
+ 	ret = ath12k_hif_resume(ar->ab);
++	resumed = ktime_get();
+ 	if (ret) {
+ 		ath12k_warn(ar->ab, "failed to resume hif: %d\n", ret);
+ 		goto exit;
+@@ -970,6 +1003,7 @@
+ 		ath12k_warn(ar->ab, "failed to wakeup from wow: %d\n", ret);
+ 		goto exit;
+ 	}
++	woken = ktime_get();
+ 
+ 	ret = ath12k_wow_nlo_cleanup(ar);
+ 	if (ret) {
+@@ -1017,6 +1051,12 @@
+ 		}
+ 	}
+ 
++	total = ktime_ms_delta(ktime_get(), start);
++	if (total > 1000)
++		ath12k_warn(ar->ab, "WoW resume took %lld ms: MHI resume %lld, WoW wakeup %lld, rest %lld\n",
++			    total, ktime_ms_delta(resumed, start),
++			    woken ? ktime_ms_delta(woken, resumed) : -1,
++			    woken ? ktime_ms_delta(ktime_get(), woken) : -1);
+ 	return ret;
+ }
+ EXPORT_SYMBOL(ath12k_wow_op_resume);

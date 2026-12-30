@@ -103,13 +103,17 @@ PAGE_SOFTWARE = {
           ref: "devices/oneplus7pro/docs/settings-clipboard-20260919.md" },
         { n: "Touch window resize / move", s: "no", note: "Not implemented." },
         { n: "Auto-rotate", s: "ok",
-          on: { pixel7pro: { s: "ok", note: "The same rotate button on the AoC's accelerometer through pixel-sensor-proxy; the screen turns upright both ways, checked by hand.",
+          on: { oneplus13: { s: "ok", note: "The sensor hub delivered accelerometer readings and the screen rotated on the handset.",
+                           ref: "devices/oneplus13/docs/hardware-support.md" },
+                pixel7pro: { s: "ok", note: "The same rotate button on the AoC's accelerometer through pixel-sensor-proxy; the screen turns upright both ways, checked by hand.",
                              ref: "devices/pixel7pro/sensors/README.md" } },
           note: "Android's rotate button, by choice: the screen keeps its orientation, and when the phone is "
               + "held another way a button offers to follow it. Both landscape directions checked by hand, touch "
               + "rotating with the picture; upside-down portrait not tried. The accelerometer is released while "
               + "the screen is off.", ref: "devices/oneplus7pro/docs/sensors-20260924.md" },
         { n: "Lock screen, PIN / biometric unlock", s: "no", note: "Not implemented.",
+          on: { oneplus13: { s: "partial", note: "The ultrasonic reader matched a finger after wake from the always-on display. Lockout, fallback and recovery need testing.",
+                           ref: "devices/oneplus13/docs/fingerprint-plan.md" } },
           ref: "docs/mobile-architecture.md" }
       ]
     },
@@ -157,7 +161,9 @@ PAGE_SOFTWARE = {
           note: "Settings exists as a themed app. Rows below are remaining panels.",
           items: [
             { n: "Settings application", s: "partial",
-              on: { pixel7pro: { s: "partial", note: "Opens and renders on the Pixel, and Wi-Fi, battery, brightness, audio and Bluetooth now have hardware behind it; its panels have not been checked one by one there.",
+              on: { oneplus13: { s: "partial", note: "The build included charging, Wi-Fi, fingerprint and display controls. Panel coverage varies.",
+                           ref: "devices/oneplus13/docs/hardware-support.md" },
+                    pixel7pro: { s: "partial", note: "Opens and renders on the Pixel, and Wi-Fi, battery, brightness, audio and Bluetooth now have hardware behind it; its panels have not been checked one by one there.",
                                  ref: "devices/pixel7pro/docs/status.md" } },
               note: "Appearance, Network/Wi-Fi, Display, Sound, Battery, Bluetooth, Weather, About, clipboard and "
                   + "DND. Shade still has the quick toggles. Searchable panels are still ahead.",
@@ -176,7 +182,9 @@ PAGE_SOFTWARE = {
                   + "are not in Settings yet; no device picker or per-app routing.",
               ref: "devices/oneplus7pro/docs/settings-panels-20260919.md" },
             { n: "Panel — Battery & charging", s: "ok",
-              on: { pixel7pro: { s: "ok", note: "The charge limit works on the Pixel: at the limit the phone runs from USB and the battery rests.",
+              on: { oneplus13: { s: "partial", note: "The panel reported dual-cell telemetry. Charging limits were exercised. Wireless charging still needs testing.",
+                           ref: "devices/oneplus13/docs/hardware-support.md" },
+                    pixel7pro: { s: "ok", note: "The charge limit works on the Pixel: at the limit the phone runs from USB and the battery rests.",
                                  ref: "devices/pixel7pro/kernel/battery/README.md" } },
               note: "Settings Battery shows the shade's metrics, holds charging at a chosen limit (80 % held and "
                   + "resumed on the phone), and sets sleep, the background check and the last sleep's summary.",
@@ -196,6 +204,8 @@ PAGE_SOFTWARE = {
               ref: "devices/oneplus7pro/docs/cellular-sim-20260926.md" },
             { n: "Panel — Security, lock screen & fingerprint", s: "no",
               note: "Covers credential enrollment and the fingerprint reader, neither of which is enabled.",
+              on: { oneplus13: { s: "partial", note: "Goodix enrollment and matching survived a reboot. The Security panel enabled fingerprint wake on the always-on display.",
+                           ref: "devices/oneplus13/docs/fingerprint-plan.md" } },
               ref: "docs/mobile-roadmap.md" },
             { n: "Panel — Apps & permissions", s: "partial",
               note: "Settings Apps lists installed mobile apps and can revoke a granted permission. There is "
@@ -272,7 +282,9 @@ PAGE_SOFTWARE = {
               + "device adapter: ModemManager on the OnePlus, the Pixel's own modem service there.",
           items: [
             { n: "Phone / dialer", s: "ok",
-              on: { pixel7pro: { s: "ok", note: "Drives the Pixel's modem service: outgoing and incoming calls with two-way audio and mute, user-confirmed, also after reboot. Speaker is unavailable on this backend.",
+              on: { oneplus13: { s: "partial", note: "A physical SIM made VoLTE calls with two-way earpiece audio. More work is needed on routing and call quality.",
+                           ref: "devices/oneplus13/docs/voice-calls.md" },
+                    pixel7pro: { s: "ok", note: "Drives the Pixel's modem service: outgoing and incoming calls with two-way audio and mute, user-confirmed, also after reboot. Speaker is unavailable on this backend.",
                                  ref: "devices/pixel7pro/modem/README.md" } },
               note: "Keypad, recents with missed calls, a contacts tab and the call screen (mute, touch tones, "
                   + "speaker, end). VoLTE calls with audio both ways, user-confirmed. Call volume on the "
@@ -286,13 +298,17 @@ PAGE_SOFTWARE = {
                   + "to the call. Answered from it, user-confirmed.",
               ref: "devices/oneplus7pro/docs/calling-20260927.md" },
             { n: "In-call proximity screen cover", s: "ok",
-              on: { pixel7pro: { s: "partial", note: "The shell helper is the same, and the Pixel's proximity chip converts again since September 30; the cover has not been tried in a call yet.",
+              on: { oneplus13: { s: "partial", note: "The shell can read the proximity sensor. In-call behavior still needs testing at the ear.",
+                           ref: "devices/oneplus13/docs/hardware-support.md" },
+                    pixel7pro: { s: "partial", note: "The shell helper is the same, and the Pixel's proximity chip converts again since September 30; the cover has not been tried in a call yet.",
                                  ref: "devices/pixel7pro/sensors/README.md" } },
               note: "During an earpiece call the shell blanks the screen and swallows touches while proximity reads "
                   + "near, so a cheek cannot end the call; user-confirmed at the ear.",
               ref: "devices/oneplus7pro/docs/calling-20260927.md" },
             { n: "Messaging (SMS/MMS)", s: "partial",
-              on: { pixel7pro: { s: "partial", note: "Sending and receiving texts user-confirmed on the Pixel's modem service; an incoming text woke the phone and appeared in Messages. No MMS.",
+              on: { oneplus13: { s: "partial", note: "SMS worked in both directions. An incoming MMS picture downloaded over cellular. Group messaging and more carriers need testing.",
+                           ref: "devices/oneplus13/docs/modem.md" },
+                    pixel7pro: { s: "partial", note: "Sending and receiving texts user-confirmed on the Pixel's modem service; an incoming text woke the phone and appeared in Messages. No MMS.",
                                  ref: "devices/pixel7pro/modem/README.md" } },
               note: "Messages: conversations, search, delivery state, part counts, notifications and an unread count "
                   + "even with the app closed; texts both ways, user-confirmed. MMS (pictures, group texts) is not "
@@ -332,9 +348,13 @@ PAGE_SOFTWARE = {
                 + "a Photo/Video switch records 1080p H.264 with Opus sound into MP4 through GStreamer, the "
                 + "viewfinder showing the 16:9 frame. x264 on the CPU for now, about 28 fps on the Pixel's main "
                 + "camera and 17 on its telephoto.",
+              on: { oneplus13: { s: "partial", note: "All four cameras delivered frames. The stock pipeline added focus, flash, HDR, Night and AI-assisted zoom. Slow motion reached 480 fps at 720p. The 2–3× preview workaround costs some detail in photos.",
+                           ref: "devices/oneplus13/docs/camera.md" } },
               ref: "devices/oneplus7pro/docs/camera-20260922.md" },
             { n: "Settings application", s: "partial",
-              on: { pixel7pro: { s: "partial", note: "Opens and renders on the Pixel; its panels have not been checked one by one there.",
+              on: { oneplus13: { s: "partial", note: "The build included charging, Wi-Fi, fingerprint and display controls. Panel coverage varies.",
+                           ref: "devices/oneplus13/docs/hardware-support.md" },
+                    pixel7pro: { s: "partial", note: "Opens and renders on the Pixel; its panels have not been checked one by one there.",
                                  ref: "devices/pixel7pro/docs/status.md" } },
               note: "See the Settings & configuration section.",
               ref: "devices/oneplus7pro/docs/settings-clipboard-20260919.md" },

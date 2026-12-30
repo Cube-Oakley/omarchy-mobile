@@ -118,6 +118,59 @@ the theme's background, text, surfaces and accent.
   too).
 - `css`: more CSS, with `{{colour}}` for a theme colour.
 
+**Cameras.** Pages get the phone's cameras as the webcams "Front camera" and
+"Back camera" (the camera bridge's v4l2loopback nodes). Chromium on Linux
+says nothing of which way a webcam faces, so a page script (`cameraScript`,
+in every frame) reports `facingMode` from the name (`user`, `environment`)
+in a track's settings and capabilities, and a page asking for a facing mode
+gets that camera once it may see the cameras' names. Snapchat's web client
+flips every camera itself (Camera Kit's `MirrorX`: a desktop's webcam faces
+its user); its web app gets the back camera flipped already, frame by frame
+(`snapchatBackCamera`), so preview and snap are the right way round.
+
+**Media.** What a page plays is an MPRIS player on the session bus,
+`org.mpris.MediaPlayer2.omarchy_browser.instancePID`, while a page has
+media. The shell's media card shows it, and BlueZ's `mpris-proxy` passes it
+to a car or headset over AVRCP (title, artist, album, length, position,
+state; play, pause, next, previous, seek from its buttons).
+- A page script (`mediaScript`), in the page's own world in every frame
+  before the page's scripts, follows the page's Media Session (the metadata,
+  `playbackState`, action handlers and position state it sets) and its media
+  elements that play with sound. A muted autoplaying video is not media, nor
+  a sound under 5 s, nor a live stream (a camera, microphone or call), and
+  the Snapchat web app reports none (`mediaReported`: its camera preview and
+  snaps showed as a player). Without a Media Session the title is the page's. A
+  `playbackState` the page sets wins over its elements: the test dashboard plays through
+  Web Audio and keeps a silent loop going in an `<audio>` beside it.
+- It reports through the console (`omarchy-media:` and JSON) when something
+  changes or the position jumps; the host runs the position on between
+  reports. A page with no media left, a page that goes and a new document in
+  the tab take the player off the bus.
+- The buttons call the page's own action handlers, else play, pause or seek
+  its media element. With several pages playing, the player follows the one
+  that started last.
+- The identity is the web app's name (the test dashboard, X), else Browser; the desktop
+  entry is the window's app ID, so the card's tap brings it forward.
+- Chromium's own MPRIS player (its system media controls, which Qt WebEngine
+  keeps) is off (`--disable-features=HardwareMediaKeyHandling`): it showed
+  each page a second time, without a desktop entry, and never showed Web
+  Audio pages such as the test dashboard.
+- Artwork: the page draws its picture (its cookies and `blob:` addresses
+  work), else the host downloads it (another site's picture). Either way it
+  becomes a 200x200 JPEG in `~/.cache/omarchy-mobile/browser-media`, a file
+  for each picture with the last eight kept: AVRCP's cover-art thumbnail,
+  which BlueZ's cover-art responder (obexd's `bip-avrcp`, not yet in a
+  release) serves to a car as the file `mpris:artUrl` names.
+
+`test-media.py run BUILD` checks it all on a laptop: the browser offscreen on
+a bus of its own, playing `media-test.html` (three silent generated tracks
+with metadata, artwork and handlers; `?plain` without a Media Session,
+`?webaudio` as the test dashboard). `test-media.py check` runs the same checks against a
+player already on the session bus. On the OnePlus 13 (October 20) they pass
+for the element and Web Audio pages, and Quickshell's Mpris, which the media
+card reads, sees the player's title, artist, album, artwork, length,
+position and buttons.
+
 **One process each.** The browser and every web app listen on a socket in
 the runtime directory (`omarchy-mobile-browser.sock`,
 `omarchy-mobile-webapp-SITE.sock`). A second start hands its address to the

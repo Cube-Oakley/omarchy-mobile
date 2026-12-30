@@ -1,0 +1,30 @@
+ath12k: no scan vdev clean-up for a link with no radio
+
+[omarchy] After peach-ath12k-crash-asleep.patch. On October 22 a resume
+found the firmware gone ("resume with hardware scan still in progress",
+then key removals failing with -EIO); mac80211's reconfig failed and
+cfg80211 stopped the interfaces from inside the resume. The scan vdev's
+clean-up work then ran on a link vif never given a radio and dereferenced
+arvif->ar (NULL) in ath12k_mac_remove_link_interface: an oops in the async
+resume worker, the resume never finished, and the phone stayed asleep with
+every CPU idle (the watchdog counts busy time only) until a forced reset.
+Such a vif has nothing to delete: the clean-up completes the scan only.
+
+---
+--- a/drivers/net/wireless/ath/ath12k/mac.c
++++ b/drivers/net/wireless/ath/ath12k/mac.c
+@@ -5367,8 +5367,13 @@
+ 	 * another. Or, scan was abrupted and via remove interface, the
+ 	 * arvif is already deleted. Alternatively, if the scan vdev is not
+ 	 * being used as an actual vdev, then do not delete it.
++	 *
++	 * (Omarchy Mobile) Nor when it has no radio: after a resume that
++	 * failed (the firmware gone), mac80211 stops the interfaces from the
++	 * resume, and a scan vdev never given a radio oopsed here (arvif->ar
++	 * NULL), which left the resume, and the phone, hung (October 22).
+ 	 */
+-	if (!arvif || arvif->is_started)
++	if (!arvif || arvif->is_started || !arvif->ar)
+ 		goto work_complete;
+ 
+ 	ath12k_dbg(ar->ab, ATH12K_DBG_MAC, "mac clean scan vdev (link id %u)",

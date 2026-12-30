@@ -1,0 +1,58 @@
+--- a/net/qrtr/mhi.c
++++ b/net/qrtr/mhi.c
+@@ -151,7 +151,8 @@
+ {
+ 	struct qrtr_mhi_dev *qdev = dev_get_drvdata(&mhi_dev->dev);
+ 
+-	qrtr_endpoint_unregister(&qdev->ep);
++	if (qdev->ep.node)
++		qrtr_endpoint_unregister(&qdev->ep);
+ 	mhi_unprepare_from_transfer(mhi_dev);
+ 	dev_set_drvdata(&mhi_dev->dev, NULL);
+ }
+@@ -165,6 +166,7 @@
+ static int __maybe_unused qcom_mhi_qrtr_pm_suspend_late(struct device *dev)
+ {
+ 	struct mhi_device *mhi_dev = container_of(dev, struct mhi_device, dev);
++	struct qrtr_mhi_dev *qdev = dev_get_drvdata(dev);
+ 	enum mhi_state state;
+ 
+ 	state = mhi_get_mhi_state(mhi_dev->mhi_cntrl);
+@@ -175,6 +177,14 @@
+ 	if (state == MHI_STATE_M3)
+ 		return 0;
+ 
++	/*
++	 * Resetting the channels restarts the link, and the device is
++	 * usually powered off after this: its router starts over with a
++	 * HELLO, which the core only answers for a new endpoint. Drop the
++	 * node as remove() does and register a new one on resume.
++	 */
++	if (qdev->ep.node)
++		qrtr_endpoint_unregister(&qdev->ep);
+ 	mhi_unprepare_from_transfer(mhi_dev);
+ 
+ 	return 0;
+@@ -183,6 +193,7 @@
+ static int __maybe_unused qcom_mhi_qrtr_pm_resume_early(struct device *dev)
+ {
+ 	struct mhi_device *mhi_dev = container_of(dev, struct mhi_device, dev);
++	struct qrtr_mhi_dev *qdev = dev_get_drvdata(dev);
+ 	enum mhi_state state;
+ 	int rc;
+ 
+@@ -201,6 +212,14 @@
+ 		return rc;
+ 	}
+ 
++	if (!qdev->ep.node) {
++		rc = qrtr_endpoint_register(&qdev->ep, QRTR_EP_NID_AUTO);
++		if (rc) {
++			mhi_unprepare_from_transfer(mhi_dev);
++			return rc;
++		}
++	}
++
+ 	return qcom_mhi_qrtr_queue_dl_buffers(mhi_dev);
+ }
+ 

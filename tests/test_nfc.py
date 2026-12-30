@@ -4,6 +4,7 @@ import json
 import os
 from pathlib import Path
 import tempfile
+from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
 
@@ -38,6 +39,35 @@ class NfcTests(unittest.TestCase):
         result = nfc.switch(True, self.root / 'missing' / 'nfc_ven')
         self.assertIn('error', result)
         self.assertTrue(nfc.saved())
+
+    def test_native_adapter_reports_discovery_and_saved_choice(self):
+        adapter = self.root / 'nfc-adapter'
+        adapter.touch()
+        reply = SimpleNamespace(returncode=0, stdout=json.dumps(
+            {'supported': True, 'on': True, 'polling': True}))
+        with patch.object(nfc, 'ADAPTER', adapter), patch.object(nfc.subprocess, 'run', return_value=reply) as run:
+            result = nfc.switch(True)
+        self.assertEqual(result, {'supported': True, 'on': True, 'polling': True, 'saved': True})
+        self.assertEqual(run.call_args.args[0], [str(adapter), 'on'])
+
+    def test_failed_adapter_does_not_report_success(self):
+        adapter = self.root / 'nfc-adapter'
+        adapter.touch()
+        reply = SimpleNamespace(returncode=1, stdout='{"supported":true,"on":false}')
+        with patch.object(nfc, 'ADAPTER', adapter), patch.object(nfc.subprocess, 'run', return_value=reply):
+            result = nfc.switch(True)
+        self.assertIn('error', result)
+        self.assertFalse(result['on'])
+        self.assertTrue(result['saved'])
+
+    def test_invalid_adapter_schema_is_rejected(self):
+        adapter = self.root / 'nfc-adapter'
+        adapter.touch()
+        reply = SimpleNamespace(returncode=0, stdout='{"supported":"yes","on":true}')
+        with patch.object(nfc, 'ADAPTER', adapter), patch.object(nfc.subprocess, 'run', return_value=reply):
+            result = nfc.status()
+        self.assertFalse(result['supported'])
+        self.assertIn('error', result)
 
 
 if __name__ == '__main__':

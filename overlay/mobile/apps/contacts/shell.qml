@@ -115,7 +115,7 @@ ShellRoot {
         if (view === "photo") { view = "detail"; return; }
         if (view === "edit") { view = draft && draft.uid ? "detail" : "list"; draft = null; keyboard("hide"); return; }
         if (view === "detail" || view === "import") { view = "list"; person = null; refresh(); return; }
-        Qt.quit();
+        AppExit.quit();
     }
     function keyboard(action) {
         keyboardTool.command = [bin("omarchy-mobile-keyboard"), action];
@@ -316,7 +316,7 @@ ShellRoot {
                 for (let i = 0; i < root.requests.length; i++)
                     root.run("grant", [root.bin("omarchy-mobile-app"), "grant", "contacts", root.requests[i].id]);
             }
-            onDenied: Qt.quit()
+            onDenied: AppExit.quit()
         }
 
         // The list.

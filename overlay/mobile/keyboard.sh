@@ -9,7 +9,10 @@ pidfile="$XDG_RUNTIME_DIR/omarchy-mobile-keyboard.pid"
 exec 9>"$XDG_RUNTIME_DIR/omarchy-mobile-keyboard.lock"
 flock 9
 action=${1:-toggle}
-case $action in start|show|hide|toggle) ;; *) echo 'Usage: keyboard.sh start|show|hide|toggle' >&2; exit 2 ;; esac
+# show-terminal: with the terminal keys above (a terminal tile on home);
+# show-text: without them (another field there). wvkbd shows either alike.
+case $action in start|show|show-terminal|show-text|hide|toggle) ;;
+    *) echo 'Usage: keyboard.sh start|show|show-terminal|show-text|hide|toggle' >&2; exit 2 ;; esac
 
 # The keyboard (keyboard/shell.qml, a Quickshell window in the theme's
 # colours, with swipe typing). It watches a command file; each line carries
@@ -63,7 +66,7 @@ PY
 fi
 case ${1:-toggle} in
     start) ;;
-    show) kill -USR2 "$pid" ;;
+    show|show-terminal|show-text) kill -USR2 "$pid" ;;
     hide) kill -USR1 "$pid" ;;
     toggle) kill -RTMIN "$pid" ;;
     *) echo 'Usage: keyboard.sh start|show|hide|toggle' >&2; exit 2 ;;

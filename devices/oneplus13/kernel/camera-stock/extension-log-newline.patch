@@ -1,0 +1,34 @@
+--- a/cam_utils/cam_debug.h
++++ b/cam_utils/cam_debug.h
+@@ -112,7 +112,7 @@
+ 	CAM_EXT_PRINT_BOTH  = 0x3,
+ };
+ 
+-#define __CAM_EXT_LOG_FMT KERN_INFO "%s: %s: %s: %d: %s "
++#define __CAM_EXT_LOG_FMT KERN_INFO "%s: %s: %s: %d: %s\n"
+ 
+ /**
+  * cam_ext_print_log() - function to print logs (internal use only, use macros instead)
+--- a/cam_utils/cam_debug.c
++++ b/cam_utils/cam_debug.c
+@@ -141,12 +141,19 @@
+ {
+ 	char buf[CAM_EXT_LOG_BUF_LEN] = {0,};
+ 	va_list args;
++	int len;
+ 
+ 	if (!type)
+ 		return;
+ 
+ 	va_start(args, fmt);
+-	vscnprintf(buf, CAM_EXT_LOG_BUF_LEN, fmt, args);
++	len = vscnprintf(buf, CAM_EXT_LOG_BUF_LEN, fmt, args);
++	/* One whole line each: the messages end in "\n" and the format used to
++	 * add a space after it, which left every record open for a continuation
++	 * (and the console flush at resume waited its full second for it).
++	 */
++	while (len && (buf[len - 1] == '\n' || buf[len - 1] == ' '))
++		buf[--len] = '\0';
+ 	__cam_ext_print_log(type, __CAM_EXT_LOG_FMT,
+ 		CAM_EXT_LOG_TAG_NAME(tag), CAM_EXT_DBG_MOD_NAME(module), func,
+ 		line, buf);

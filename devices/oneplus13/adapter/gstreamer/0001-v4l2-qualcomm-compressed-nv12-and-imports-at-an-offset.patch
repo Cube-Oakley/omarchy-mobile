@@ -1,0 +1,42 @@
+From: Omarchy Mobile <noreply@omarchy.invalid>
+Subject: [PATCH] v4l2: Qualcomm compressed NV12 (Q08C), and imports at an offset
+
+Map V4L2_PIX_FMT_QC08C (Qualcomm's UBWC NV12, which Iris's encoder takes)
+to DRM NV12 with the QCOM_COMPRESSED modifier, so DMA_DRM caps can carry it.
+
+Queueing an imported dma-buf plane at an offset (data_offset) failed with
+EINVAL: the import sets bytesused to size + offset, as V4L2 counts it, but
+qbuf then overwrote it with the size alone, below data_offset. Keep the
+offset in bytesused.
+
+Used by the OnePlus 13's camera for slow motion: the HAL writes a batch of
+compressed frames into one buffer, each queued to the encoder at its offset.
+
+--- a/sys/v4l2/gstv4l2object.c
++++ b/sys/v4l2/gstv4l2object.c
+@@ -233,6 +233,7 @@
+   {MAP_FMT (NV24, NV24),                        KNOWN_DRM_MAP,                      GST_V4L2_RAW},
+   {MAP_FMT (NV42, UNKNOWN),                     MAP_DRM (NV42, LINEAR),             GST_V4L2_RAW},
+   {MAP_FMT (MM21, NV12_16L32S),                 KNOWN_DRM_MAP,                      GST_V4L2_RAW | GST_V4L2_MPLANE},
++  {MAP_FMT (QC08C, UNKNOWN),                    MAP_DRM (NV12, QCOM_COMPRESSED),    GST_V4L2_RAW},
+   {MAP_FMT (P010, P010_10LE),                   KNOWN_DRM_MAP,                      GST_V4L2_RAW},
+ 
+   /* Bayer formats - see http://www.siliconimaging.com/RGB%20Bayer.htm */
+--- a/sys/v4l2/gstv4l2allocator.c
++++ b/sys/v4l2/gstv4l2allocator.c
+@@ -1263,11 +1263,13 @@
+ 
+   g_return_val_if_fail (g_atomic_int_get (&allocator->active), FALSE);
+ 
+-  /* update sizes */
++  /* update sizes; V4L2's bytesused counts an imported plane's data_offset
++   * too (an import at an offset into its dma-buf) */
+   if (V4L2_TYPE_IS_MULTIPLANAR (obj->type)) {
+     for (i = 0; i < group->n_mem; i++)
+       group->planes[i].bytesused =
+-          gst_memory_get_sizes (group->mem[i], NULL, NULL);
++          gst_memory_get_sizes (group->mem[i], NULL, NULL) +
++          group->planes[i].data_offset;
+   } else {
+     group->buffer.bytesused = gst_memory_get_sizes (group->mem[0], NULL, NULL);
+   }

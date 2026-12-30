@@ -5,6 +5,9 @@
   "keyboardLandscapeHeight": 200,
   "workspaceCount": 8,
   "terminalShortcut": "SUPER + Q",
-  "panelLux": 0,
-  "ambientSleep": false
+  "panelLux": 82,
+  "panelLuxExponent": 1.45,
+  "batteryCurrentSign": -1,
+  "ambientSleep": true,
+  "launchGpuPulse": "/usr/local/lib/omarchy-mobile/oneplus13/gpu-pulse"
 }

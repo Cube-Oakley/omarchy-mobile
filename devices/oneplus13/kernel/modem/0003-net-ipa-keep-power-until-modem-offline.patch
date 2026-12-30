@@ -1,0 +1,51 @@
+Subject: [PATCH] net: ipa: keep IPA powered until the modem is offline
+
+ipa_modem_crashed() runs when the modem is about to shut down (or has
+crashed), cleans up the AP's side, and drops its power reference.  But
+the modem is still shutting down at that point, and on SM8750 it keeps
+using IPA: once runtime PM turns the IPA clock off, requests to the
+ADSP and over PCIe time out and the SoC resets a few seconds later.
+
+Vendor drivers hold an IPA clock vote from before the modem shuts down
+until after (the "SSR" active client).  Do the same: keep the reference
+taken in ipa_modem_crashed() and drop it on the AFTER_SHUTDOWN event.
+---
+--- a/drivers/net/ipa/ipa.h
++++ b/drivers/net/ipa/ipa.h
+@@ -131,6 +131,7 @@
+ 	bool setup_complete;
+ 
+ 	atomic_t modem_state;		/* enum ipa_modem_state */
++	bool modem_shutdown_power;	/* power held until modem offline */
+ 	struct net_device *modem_netdev;
+ 	struct ipa_qmi qmi;
+ };
+--- a/drivers/net/ipa/ipa_modem.c
++++ b/drivers/net/ipa/ipa_modem.c
+@@ -444,6 +444,15 @@
+ 	if (ret)
+ 		dev_err(dev, "error %d zeroing modem memory regions\n", ret);
+ 
++	/* The modem itself is still shutting down, and may touch IPA
++	 * registers until it is offline.  Keep IPA powered until then, as
++	 * vendor drivers do: on SM8750 the modem otherwise hangs the bus
++	 * once the IPA clock is turned off, and the SoC resets.
++	 */
++	ipa->modem_shutdown_power = true;
++
++	return;
++
+ out_power_put:
+ 	(void)pm_runtime_put_autosuspend(dev);
+ }
+@@ -475,6 +484,10 @@
+ 
+ 	case QCOM_SSR_AFTER_SHUTDOWN:
+ 		dev_info(dev, "received modem offline event\n");
++		if (ipa->modem_shutdown_power) {
++			ipa->modem_shutdown_power = false;
++			(void)pm_runtime_put_autosuspend(dev);
++		}
+ 		break;
+ 
+ 	default:

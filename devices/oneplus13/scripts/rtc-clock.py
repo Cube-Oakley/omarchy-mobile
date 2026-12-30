@@ -62,8 +62,12 @@ def main():
     before, monotonic = time.time(), time.monotonic()
     try:
         if not RTC.exists():
-            manifest = json.loads((BASE / 'manifest.json').read_text())
-            module = BASE / 'rtc-pm8xxx.ko'
+            # A release's own folder when there is one (probe21 and later).
+            base = BASE / os.uname().release
+            if not (base / 'manifest.json').exists():
+                base = BASE
+            manifest = json.loads((base / 'manifest.json').read_text())
+            module = base / 'rtc-pm8xxx.ko'
             if (manifest['kernel_release'] != os.uname().release
                     or hashlib.sha256(module.read_bytes()).hexdigest() != manifest['sha256']):
                 raise ValueError('RTC module differs from the verified kernel build')

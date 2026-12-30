@@ -1,0 +1,20 @@
+Subject: [PATCH] libcamera: correct IMX615 analogue gain for the OnePlus 13
+
+The captured CPH2655 dodgefront library calculates 1024/(1024-code),
+clamped at code 1008 (64x). Match the sensor driver's corrected range.
+The former 4096 model caused unsupported high bits and gain wraparound.
+
+---
+--- a/src/ipa/libipa/camera_sensor_helper.cpp
++++ b/src/ipa/libipa/camera_sensor_helper.cpp
+@@ -741,8 +741,8 @@
+ 	{
+ 		/* The sensor reports a 64-code pedestal in its 10-bit samples. */
+ 		blackLevel_ = 4096;
+-		/* Sony: gain = 4096 / (4096 - register code). */
+-		gain_ = AnalogueGainLinear{ 0, 4096, -1, 4096 };
++		/* CPH2655 dodgefront: gain = 1024 / (1024 - register code). */
++		gain_ = AnalogueGainLinear{ 0, 1024, -1, 1024 };
+ 	}
+ };
+ REGISTER_CAMERA_SENSOR_HELPER("imx615", CameraSensorHelperImx615)

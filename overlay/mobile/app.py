@@ -15,7 +15,15 @@ Web apps (sites the browser added to the home screen) are desktop entries
 omarchy-mobile-webapp-SITE.desktop; `webapps` lists them and `webapp-remove
 ID` removes one with its icon and its own browser profile (cookies, storage,
 cache).
+
+OWL apps (omalauncher's `app "name" { }` files, owl/README.md) are desktop
+entries owl-FILE.desktop that launch the one OWL app window ("owl") with the
+file as its argument; several can be open at once. `owl-sync` writes them from
+what the home screen read of the files (JSON on stdin) and removes the ones
+whose file is gone.
 """
+import base64
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -278,6 +286,128 @@ def android_show(package, shown):
     return android_apps()
 
 
+# OWL apps. The files live in the two folders the home screen reads: the
+# shell's own and omalauncher's (a file there wins over a shipped one of the
+# same name). An app opens only from one of them.
+OWL_ENTRY = re.compile(r'^owl-[a-z0-9]+(?:-[a-z0-9]+)*$')
+OWL_KEY = 'X-Omarchy-Mobile-Owl'
+
+
+def owl_dirs():
+    return [data_root() / 'omarchy-mobile/owl-widgets', config_root() / 'omalauncher/widgets']
+
+
+def owl_file(path):
+    """The .owl file an OWL app entry names, if it sits in one of the folders."""
+    if not path or len(path) > 200 or not path.isprintable() or not path.endswith('.owl'):
+        raise ValueError('Invalid OWL file')
+    file = Path(path)
+    if not file.is_absolute() or file.parent.resolve() not in [d.resolve() for d in owl_dirs()]:
+        raise ValueError('An OWL app opens only from its folders')
+    if not file.is_file():
+        raise FileNotFoundError(file)
+    return str(file)
+
+
+def owl_slug(path):
+    stem = re.sub(r'[^a-z0-9]+', '-', Path(path).stem.lower()).strip('-')
+    return stem or 'app'
+
+
+def desktop_quote(text):
+    # The Exec key's quoting (Desktop Entry Specification): inside double
+    # quotes, these four are escaped with a backslash.
+    return '"' + re.sub(r'(["`$\\])', r'\\\1', text) + '"'
+
+
+def owl_sync(listing):
+    """Writes owl-*.desktop for each app the home screen found, with its icon
+    (an SVG, its currentColor already the theme's accent, or an image), and
+    removes the entries and icons of apps that are gone. A file whose content
+    did not change is left alone, so the drawer does not reload for nothing."""
+    apps_dir = data_root() / 'applications'
+    icons = data_root() / 'omarchy-mobile/owl-icons'
+    launcher = Path.home() / '.local/bin/omarchy-mobile-app'
+    wanted, used, written = {}, set(), []
+    for app in listing.get('apps', []) if isinstance(listing, dict) else []:
+        try:
+            path = owl_file(app.get('file', ''))
+        except (OSError, ValueError, AttributeError):
+            continue
+        slug = owl_slug(path)
+        n = 2
+        while slug in used:
+            slug = f'{owl_slug(path)}-{n}'
+            n += 1
+        used.add(slug)
+        entry_id = 'owl-' + slug
+        name = ' '.join(str(app.get('name') or slug).split())[:80] or slug
+        icon_text, icon_name = None, ''
+        svg, image = app.get('icon'), app.get('iconImage')
+        if isinstance(svg, str) and svg.startswith('<svg') and len(svg) <= 65536:
+            icon_text = svg.encode()
+            # Named after its content: a new accent is a new file, so no
+            # cached picture of the old one is shown.
+            icon_name = f'{entry_id}-{digest(icon_text)}.svg'
+        elif isinstance(image, str) and image:
+            try:
+                icon_text = base64.b64decode(image, validate=False)
+            except ValueError:
+                icon_text = None
+            if icon_text:
+                kind = 'webp' if icon_text[8:12] == b'WEBP' else 'png'
+                icon_name = f'{entry_id}-{digest(icon_text)}.{kind}'
+        lines = ['[Desktop Entry]', 'Type=Application', f'Name={name}',
+                 f'Comment=An omalauncher app ({Path(path).name})',
+                 f'Exec={desktop_quote(str(launcher))} launch owl {desktop_quote(path)}',
+                 'Terminal=false', 'Categories=Utility;', f'{OWL_KEY}={path}']
+        if icon_name:
+            lines.insert(4, f'Icon={icons / icon_name}')
+        wanted[entry_id] = ('\n'.join(lines) + '\n', icon_name, icon_text)
+    apps_dir.mkdir(parents=True, exist_ok=True)
+    for entry_id, (text, icon_name, icon_bytes) in wanted.items():
+        if icon_name:
+            icon = icons / icon_name
+            if not icon.is_file() or icon.read_bytes() != icon_bytes:
+                icons.mkdir(parents=True, exist_ok=True)
+                write_atomic(icon, icon_bytes)
+        entry = apps_dir / (entry_id + '.desktop')
+        try:
+            same = entry.read_text() == text
+        except OSError:
+            same = False
+        if not same:
+            write_atomic(entry, text.encode())
+        written.append(entry_id)
+    # Gone: entries of ours (they carry the key) without a file now, and
+    # icons no entry uses.
+    for entry in apps_dir.glob('owl-*.desktop'):
+        if entry.stem in wanted or not OWL_ENTRY.match(entry.stem):
+            continue
+        try:
+            ours = OWL_KEY in desktop_values(entry)
+        except (OSError, UnicodeDecodeError):
+            ours = False
+        if ours:
+            entry.unlink(missing_ok=True)
+    keep = {icon_name for _, icon_name, _ in wanted.values() if icon_name}
+    if icons.is_dir():
+        for icon in icons.iterdir():
+            if icon.name not in keep:
+                icon.unlink(missing_ok=True)
+    return {'ok': True, 'apps': sorted(written)}
+
+
+def digest(data):
+    return hashlib.sha1(data).hexdigest()[:10]
+
+
+def write_atomic(path, data):
+    temporary = path.with_name(path.name + '.new')
+    temporary.write_bytes(data)
+    temporary.replace(path)
+
+
 def has_grant(app_id, permission):
     return read_grants(app_id).get(permission, False)
 
@@ -286,19 +416,28 @@ def qml_path(app_id):
     return config_root() / 'quickshell/omarchy-mobile-apps' / app_id / 'shell.qml'
 
 
-def stop_previous(qml):
+def stop_previous(qml, argument=None):
+    """Stops the app's running window. With an argument (an OWL app's file),
+    only the one started with that argument: each OWL app is its own window
+    of the same QML."""
     needle = str(qml)
+    wanted = None if argument is None else b'OMARCHY_MOBILE_APP_ARG=' + argument.encode()
     stopped = []
     for entry in Path('/proc').iterdir():
         if not entry.name.isdigit():
             continue
         try:
-            command = (entry / 'cmdline').read_bytes().replace(b'\0', b' ').decode()
-        except OSError:
-            continue
-        if 'quickshell' in command and needle in command:
+            words = (entry / 'cmdline').read_bytes().decode(errors='replace').split('\0')
+            # The app's own quickshell, not anything naming its path (an IPC
+            # call, a shell command with it).
+            if Path(words[0]).name != 'quickshell' or needle not in words:
+                continue
+            if wanted is not None and wanted not in (entry / 'environ').read_bytes().split(b'\0'):
+                continue
             os.kill(int(entry.name), 15)
-            stopped.append(entry)
+        except (OSError, IndexError):
+            continue
+        stopped.append(entry)
     # The new instance starts with -n (no duplicate): while the old one is
     # still closing (the camera releasing its sensor) it would exit at once
     # and nothing would open. Wait for the old ones, four seconds at most.
@@ -309,16 +448,34 @@ def stop_previous(qml):
             time.sleep(0.05)
 
 
+def start_launch_helper():
+    """The device's helper to run beside each app it starts (device.json
+    "launchGpuPulse": the OnePlus 13's gpu-pulse, without which an app's first
+    frame can wait a second on the GPU), detached, if it is installed."""
+    try:
+        helper = json.loads((config_root() / 'omarchy-mobile/device.json').read_text()).get('launchGpuPulse')
+    except (OSError, ValueError, AttributeError):
+        return None
+    if not isinstance(helper, str) or not os.access(helper, os.X_OK):
+        return None
+    return subprocess.Popen([helper], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                            stderr=subprocess.DEVNULL, start_new_session=True)
+
+
 def launch(app_id, argument=''):
     load_manifest(app_id)
     if len(argument) > 200 or not argument.isprintable():
         raise ValueError('Invalid app argument')
+    owl = app_id == 'owl'
+    if owl:
+        argument = owl_file(argument)
     qml = qml_path(app_id)
     if not qml.is_file():
         raise FileNotFoundError(qml)
     runtime = os.environ.get('XDG_RUNTIME_DIR') or f'/run/user/{os.getuid()}'
     os.environ['XDG_RUNTIME_DIR'] = runtime
-    os.environ.setdefault('QT_IM_MODULE', 'none')
+    # Qt's Wayland input method stays on: through text-input-v3 the keyboard
+    # learns the focused field (keyboard/README.md, capitals and corrections).
     imports = str(data_root() / 'omarchy-mobile/qml')
     previous = os.environ.get('QML_IMPORT_PATH', '')
     os.environ['QML_IMPORT_PATH'] = imports + (':' + previous if previous else '')
@@ -331,8 +488,10 @@ def launch(app_id, argument=''):
         for socket in Path(runtime).glob('hypr/*/.socket.sock'):
             os.environ['HYPRLAND_INSTANCE_SIGNATURE'] = socket.parent.name
             break
-    stop_previous(qml)
-    os.execvp('quickshell', ['quickshell', '-n', '-d', '-p', str(qml)])
+    stop_previous(qml, argument if owl else None)
+    start_launch_helper()
+    # -n would refuse a second OWL app: they share the one window's QML.
+    os.execvp('quickshell', ['quickshell'] + ([] if owl else ['-n']) + ['-d', '-p', str(qml)])
 
 
 def main(argv):
@@ -362,10 +521,13 @@ def main(argv):
         if action in ('android-show', 'android-hide') and len(argv) == 3:
             print(json.dumps(android_show(argv[2], action == 'android-show')))
             return 0
+        if action == 'owl-sync' and len(argv) == 2:
+            print(json.dumps(owl_sync(json.loads(sys.stdin.read() or '{}'))))
+            return 0
         if action == 'launch' and len(argv) in (3, 4):
             launch(argv[2], argv[3] if len(argv) == 4 else '')
         print('Usage: omarchy-mobile-app status|grant|revoke|apps|webapps|webapp-remove|'
-              'android|android-show|android-hide|launch ...', file=sys.stderr)
+              'android|android-show|android-hide|owl-sync|launch ...', file=sys.stderr)
         return 2
     except (OSError, ValueError, RuntimeError, subprocess.SubprocessError, json.JSONDecodeError) as error:
         print(json.dumps({'ok': False, 'error': str(error)}))

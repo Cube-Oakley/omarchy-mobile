@@ -1,0 +1,66 @@
+Subject: [PATCH] clk: qcom: camcc-sm8750: ask NOMINAL of MMCX and MXC while in use
+
+[omarchy] Mainline sets no voltage per clock rate, and the device tree asks
+only LOW_SVS of MMCX and MXC while the camera clock controller is in use.
+Stock's camcc tables put IPE, OFE and TFE at up to NOMINAL (IPE: 475 MHz
+LOW_SVS, 575 SVS, 675 SVS_L1, 825 NOMINAL). With the display on, its own
+vote held MMCX at NOM_L1 and hid this; with the display off, IPE ran at
+about 665 MHz on LOW_SVS and failed most multi-frame blends (MMF_PLUS
+MFSR), with SMMU fault storms and sometimes a SoC reset. Screen-off camera
+use after a suspend looked like a suspend bug for a whole evening.
+
+Ask NOMINAL of MMCX's and MXC's virtual genpd devices at probe; genpd
+applies it only while the controller is runtime active. A vote per clock
+rate would save power later.
+---
+--- a/drivers/clk/qcom/camcc-sm8750.c
++++ b/drivers/clk/qcom/camcc-sm8750.c
+@@ -6,6 +6,7 @@
+ #include <linux/clk-provider.h>
+ #include <linux/module.h>
+ #include <linux/platform_device.h>
++#include <linux/pm_domain.h>
+ #include <linux/pm_runtime.h>
+ #include <linux/regmap.h>
+ 
+@@ -2691,9 +2692,39 @@
+ };
+ MODULE_DEVICE_TABLE(of, cam_cc_sm8750_match_table);
+ 
++/*
++ * Mainline sets no voltage per clock rate, and the device tree asks only
++ * LOW_SVS of MMCX and MXC. Stock's tables put IPE, OFE and TFE at up to
++ * NOMINAL; on LOW_SVS (the display off, so not holding MMCX higher) IPE
++ * failed its multi-frame blends at about 665 MHz, with SMMU faults and SoC
++ * resets. While the camera's clocks are in use, ask NOMINAL of both.
++ */
++static void cam_cc_sm8750_vote_nominal(struct device *dev)
++{
++	struct device_link *link;
++
++	list_for_each_entry(link, &dev->links.suppliers, c_node) {
++		struct device *pd_dev = link->supplier;
++
++		/* "genpd:N:<this device>": MMCX's and MXC's virtual devices */
++		const char *name = strchr(dev_name(pd_dev), ':');
++
++		if (strncmp(dev_name(pd_dev), "genpd:", 6) || !name ||
++		    !(name = strchr(name + 1, ':')) || strcmp(name + 1, dev_name(dev)))
++			continue;
++		if (dev_pm_genpd_set_performance_state(pd_dev, 256))	/* NOM */
++			dev_warn(dev, "%s: NOMINAL not set\n", dev_name(pd_dev));
++	}
++}
++
+ static int cam_cc_sm8750_probe(struct platform_device *pdev)
+ {
+-	return qcom_cc_probe(pdev, &cam_cc_sm8750_desc);
++	int ret;
++
++	ret = qcom_cc_probe(pdev, &cam_cc_sm8750_desc);
++	if (!ret)
++		cam_cc_sm8750_vote_nominal(&pdev->dev);
++	return ret;
+ }
+ 
+ /*

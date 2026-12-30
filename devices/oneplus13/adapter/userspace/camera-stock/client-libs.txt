@@ -1,0 +1,11 @@
+system/system/lib64/libbinder_ndk.so
+system/system/lib64/libc++.so
+system/system/lib64/liblog.so
+vendor/lib64/libcamera_metadata.so
+vendor/lib64/android.hardware.camera.provider-V2-ndk.so
+vendor/lib64/android.hardware.camera.device-V2-ndk.so
+vendor/lib64/android.hardware.camera.common-V1-ndk.so
+vendor/lib64/android.hardware.common-V2-ndk.so
+vendor/lib64/android.hardware.common.fmq-V1-ndk.so
+vendor/lib64/android.hardware.graphics.common-V5-ndk.so
+vendor/lib64/android.hardware.graphics.allocator-V2-ndk.so

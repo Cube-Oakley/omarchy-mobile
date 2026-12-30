@@ -59,6 +59,17 @@ Flickable {
         DetailRow { width: parent.width; label: "Kernel"; value: page.about.kernel || "—" }
         DetailRow { width: parent.width; label: "Slot"; value: page.about.slot || "—" }
         DetailRow { width: parent.width; visible: !!page.about.model; label: "Model"; value: page.about.model || "—" }
+        Repeater {
+            model: page.about.imei || []
+            delegate: DetailRow {
+                required property var modelData
+                required property int index
+                width: body.width
+                label: (page.about.imei || []).length > 1 ? "IMEI " + (index + 1) : "IMEI"
+                value: modelData
+            }
+        }
+        DetailRow { width: parent.width; visible: !!page.about.serial; label: "Serial"; value: page.about.serial || "—" }
         DetailRow { width: parent.width; label: "Backups"; value: page.about.backups ? String(page.about.backups) : "—" }
         Text {
             width: parent.width
@@ -85,7 +96,7 @@ Flickable {
         Text {
             width: parent.width
             wrapMode: Text.WordWrap
-            text: "The report is hostname, OS, kernel, slot and backup path. It does not include serial numbers or USB addresses."
+            text: "The report is hostname, OS, kernel, slot and backup path. It does not include the IMEI, serial numbers or USB addresses."
             color: MobileTheme.secondary
             font.family: MobileTheme.fontFamily
             font.pixelSize: 12

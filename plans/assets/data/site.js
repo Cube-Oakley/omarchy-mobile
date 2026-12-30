@@ -1,6 +1,6 @@
 /* Site-wide copy shared by all pages. Device facts live in devices.js. */
 SITE = {
-  meta: ["updated 2026-09-30", "shared shell · overlay/mobile"],
+  meta: ["OnePlus 13 updated 2026-12-30", "shared shell · overlay/mobile"],
 
   /* Where `ref` paths open when the pages are served from GitHub Pages.
      Opened from a checkout (file://), refs open the local file instead. */
@@ -13,7 +13,7 @@ SITE = {
          + "mobile shell and one OS, brought up handset by handset. Each device has its own hardware page; the "
          + "software you touch and the link to a desktop are shared, and every row says which phones it has "
          + "been verified on.",
-    meta: ["updated 2026-09-30"]
+    meta: ["OnePlus 13 updated 2026-12-30"]
   },
 
   howTo: [

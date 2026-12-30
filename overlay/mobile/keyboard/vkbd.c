@@ -12,8 +12,25 @@
  *   swipe X,Y X,Y ...   a finger path in the same units; answers on stdout
  *                       "words W1 W2 W3" (best first, maybe fewer, maybe none)
  *   learn WORD          the user typed WORD (kept by the user's word list)
+ *   keep WORD           the user insisted on WORD (learned at once)
+ *   hint WORD           the strip for a word being tapped; answers
+ *                       "hints FIX W1 W2 W3": what a space would make of it
+ *                       ("-" for nothing) and up to three words
+ *   space WORD          a space after the tapped WORD, corrected first when
+ *                       correction() says so; answers "fixed WORD [NEW]"
+ *   unfix NEW WORD      Backspace right after a correction: NEW and its
+ *                       space go, WORD comes back and is kept
  * Keys go through zwp_virtual_keyboard_v1 with an evdev/pc105/us keymap,
  * as wvkbd sends them.
+ *
+ * The text field: with zwp_input_method_v2 the compositor tells the input
+ * method which field has focus (a client's zwp_text_input_v3: Qt, GTK,
+ * foot), its purpose and hints (text-input-v3's enums) and the text around
+ * the cursor. Each change goes to stdout as
+ *   field {"on":true,"purpose":0,"hint":0,"before":"text before the cursor"}
+ * ("before" null when the client sends none), so the keyboard capitalises
+ * from what is really there. Keys still go through the virtual keyboard
+ * (no keyboard grab), so a field without text-input works as before.
  *
  * The swipe decoder compares the path, resampled to 40 points, with each
  * candidate word's path through the key centres (words whose first and last
@@ -49,6 +66,7 @@
 #include <wayland-client.h>
 #include <xkbcommon/xkbcommon.h>
 
+#include "input-method-unstable-v2-client-protocol.h"
 #include "virtual-keyboard-unstable-v1-client-protocol.h"
 
 #define POINTS 40
@@ -61,6 +79,8 @@ static struct wl_display *display;
 static struct wl_seat *seat;
 static struct zwp_virtual_keyboard_manager_v1 *manager;
 static struct zwp_virtual_keyboard_v1 *vkbd;
+static struct zwp_input_method_manager_v2 *im_manager;
+static struct zwp_input_method_v2 *im;
 static uint32_t pending_mods;	/* one-shot Ctrl (4) and Alt (8), from "mods" */
 
 static uint32_t now_ms(void)
@@ -77,11 +97,98 @@ static void global(void *data, struct wl_registry *registry, uint32_t name, cons
 		seat = wl_registry_bind(registry, name, &wl_seat_interface, 1);
 	else if (!strcmp(interface, zwp_virtual_keyboard_manager_v1_interface.name))
 		manager = wl_registry_bind(registry, name, &zwp_virtual_keyboard_manager_v1_interface, 1);
+	else if (!strcmp(interface, zwp_input_method_manager_v2_interface.name))
+		im_manager = wl_registry_bind(registry, name, &zwp_input_method_manager_v2_interface, 1);
 }
 
 static void global_remove(void *data, struct wl_registry *registry, uint32_t name) {}
 
 static const struct wl_registry_listener registry_listener = { global, global_remove };
+
+/* ---- the focused text field (zwp_input_method_v2) ---- */
+
+struct field { bool on, have_text; char text[4096]; uint32_t cursor, hint, purpose; };
+static struct field field_pending, field_now;
+
+/* The field's state on stdout, with up to 300 bytes before the cursor. */
+static void field_print(void)
+{
+	printf("field {\"on\":%s,\"purpose\":%u,\"hint\":%u,\"before\":", field_now.on ? "true" : "false",
+	       field_now.purpose, field_now.hint);
+	if (!field_now.on || !field_now.have_text) {
+		printf("null}\n");
+		fflush(stdout);
+		return;
+	}
+	size_t end = strlen(field_now.text);
+	if (field_now.cursor < end)
+		end = field_now.cursor;
+	size_t start = end > 300 ? end - 300 : 0;
+	while (start < end && ((unsigned char)field_now.text[start] & 0xc0) == 0x80)
+		start++;	/* not in the middle of a UTF-8 character */
+	putchar('"');
+	for (size_t i = start; i < end; i++) {
+		unsigned char c = field_now.text[i];
+		if (c == '"' || c == '\\')
+			printf("\\%c", c);
+		else if (c < 0x20)
+			printf("\\u%04x", c);
+		else
+			putchar(c);
+	}
+	printf("\"}\n");
+	fflush(stdout);
+}
+
+static void im_activate(void *data, struct zwp_input_method_v2 *m)
+{
+	field_pending = (struct field){ .on = true };
+}
+
+static void im_deactivate(void *data, struct zwp_input_method_v2 *m)
+{
+	field_pending.on = false;
+}
+
+static void im_surrounding_text(void *data, struct zwp_input_method_v2 *m, const char *text,
+				uint32_t cursor, uint32_t anchor)
+{
+	snprintf(field_pending.text, sizeof(field_pending.text), "%s", text);
+	field_pending.cursor = cursor;
+	field_pending.have_text = true;
+}
+
+static void im_text_change_cause(void *data, struct zwp_input_method_v2 *m, uint32_t cause) {}
+
+static void im_content_type(void *data, struct zwp_input_method_v2 *m, uint32_t hint, uint32_t purpose)
+{
+	field_pending.hint = hint;
+	field_pending.purpose = purpose;
+}
+
+static void im_done(void *data, struct zwp_input_method_v2 *m)
+{
+	if (field_pending.on != field_now.on)
+		fprintf(stderr, field_pending.on ? "vkbd: field focused (purpose %u, hint %u, %s)\n" : "vkbd: field left\n",
+			field_pending.purpose, field_pending.hint, field_pending.have_text ? "text" : "no text");
+	field_now = field_pending;
+	field_print();
+}
+
+/* Another input method has the seat: no field context, keys as before. */
+static void im_unavailable(void *data, struct zwp_input_method_v2 *m)
+{
+	fprintf(stderr, "vkbd: another input method has the seat\n");
+	zwp_input_method_v2_destroy(im);
+	im = NULL;
+	field_now.on = false;
+	field_print();
+}
+
+static const struct zwp_input_method_v2_listener im_listener = {
+	im_activate, im_deactivate, im_surrounding_text, im_text_change_cause, im_content_type, im_done,
+	im_unavailable,
+};
 
 static int upload_keymap(void)
 {
@@ -110,19 +217,40 @@ static int upload_keymap(void)
 
 static void key(uint32_t code, bool pressed)
 {
+	if (!vkbd)
+		return;	/* --test: no display */
 	zwp_virtual_keyboard_v1_key(vkbd, now_ms(), code,
 				    pressed ? WL_KEYBOARD_KEY_STATE_PRESSED : WL_KEYBOARD_KEY_STATE_RELEASED);
 }
 
+/* The modifier keys behind the masks tap() takes: Shift 1, Control 4, Alt 8. */
+static const struct { uint32_t mask, code; } modifier_keys[] = {
+	{ 1, KEY_LEFTSHIFT }, { 4, KEY_LEFTCTRL }, { 8, KEY_LEFTALT },
+};
+
+/*
+ * A key with its modifiers both ways: the modifiers request, which Wayland
+ * clients read, and the modifier keys pressed around it, since Android in
+ * Waydroid builds its meta state from key events alone and ignores the
+ * request ("@", Shift+2, arrived as "2" and capitals as small letters;
+ * October 20, X's login).
+ */
 static void tap(uint32_t code, bool shift)
 {
 	uint32_t mods = (shift ? 1 : 0) | pending_mods;
-	if (mods)
+	size_t n = sizeof(modifier_keys) / sizeof(modifier_keys[0]);
+	for (size_t i = 0; i < n; i++)
+		if (mods & modifier_keys[i].mask)
+			key(modifier_keys[i].code, true);
+	if (mods && vkbd)
 		zwp_virtual_keyboard_v1_modifiers(vkbd, mods, 0, 0, 0);
 	key(code, true);
 	key(code, false);
-	if (mods)
+	if (mods && vkbd)
 		zwp_virtual_keyboard_v1_modifiers(vkbd, 0, 0, 0, 0);
+	for (size_t i = n; i-- > 0;)
+		if (mods & modifier_keys[i].mask)
+			key(modifier_keys[i].code, false);
 	pending_mods = 0;
 }
 
@@ -286,11 +414,15 @@ static void learn(const char *text, int uses)
 	struct word *w = find_word(text);
 	if (!w) {
 		if (nwords == capacity) {
-			struct word *more = realloc(words, (capacity * 2) * sizeof(*words));
+			/* Without a word list nothing was allocated: doubling 0 left a
+			 * zero-size block that the first learned word overran (the
+			 * keyboard's sender died on start, October 20). */
+			size_t grown = capacity ? capacity * 2 : 1024;
+			struct word *more = realloc(words, grown * sizeof(*words));
 			if (!more)
 				return;
 			words = more;
-			capacity *= 2;
+			capacity = grown;
 		}
 		w = &words[nwords++];
 		*w = (struct word){ .text = strdup(text), .p = 0, .uses = 0, .listed = false };
@@ -432,6 +564,235 @@ static void parse_points(char *s, struct point *pts, size_t *n, size_t max)
 			(*n)++;
 }
 
+/* ---- corrections and hints for tapped words ---- */
+
+/* A correction is a word at least this common (about the 20 000th of the
+ * list) or one the user has typed; an edit costs FIX_COST of log
+ * probability; the best must beat the next by FIX_MARGIN. */
+#define FIX_MIN_P 2e-6
+#define FIX_COST 3.0
+#define FIX_MARGIN 1.0
+/* A typed word this common in the list stays; a rarer one there (the
+ * subtitles behind it carry "seperate", "untill") is corrected only to a
+ * word FIX_RATIO times as common. */
+#define KNOWN_P 2e-6
+#define FIX_RATIO 30
+
+/* A word's letters in lower case, without apostrophes ("don't" is "dont"). */
+static void plain(const char *s, char *out, size_t size)
+{
+	size_t n = 0;
+	for (; *s && n + 1 < size; s++)
+		if (isalpha((unsigned char)*s))
+			out[n++] = tolower((unsigned char)*s);
+	out[n] = 0;
+}
+
+/* A neighbouring key is the commonest slip: half a substitution (within
+ * 1.6 key widths: the diagonal ones too, with keys taller than wide). */
+static double sub_cost(char a, char b)
+{
+	int i = a - 'a', j = b - 'a';
+	if (i >= 0 && i < 26 && j >= 0 && j < 26 && have_centre[i] && have_centre[j] &&
+	    hypot(centre[i].x - centre[j].x, centre[i].y - centre[j].y) < 1.6)
+		return 0.5;
+	return 1.0;
+}
+
+/* Weighted Damerau-Levenshtein from what was typed (A) to a word (B): a
+ * neighbouring key 0.5, another letter 1, two letters swapped 0.6, a letter
+ * dropped or added 0.8 (0.5 when it doubles the one before; a missed key is
+ * a commoner slip than a far one). Infinity once every way costs more than
+ * LIMIT. */
+static double edit_cost(const char *a, const char *b, double limit)
+{
+	size_t n = strlen(a), m = strlen(b);
+	if (n > 40 || m > 40)
+		return INFINITY;
+	double d[41][41];
+	for (size_t i = 0; i <= n; i++)
+		d[i][0] = 0.8 * i;
+	for (size_t j = 0; j <= m; j++)
+		d[0][j] = 0.8 * j;
+	for (size_t i = 1; i <= n; i++) {
+		double row = d[i][0];
+		for (size_t j = 1; j <= m; j++) {
+			double best = d[i - 1][j - 1] + (a[i - 1] == b[j - 1] ? 0 : sub_cost(a[i - 1], b[j - 1]));
+			best = fmin(best, d[i - 1][j] + (i > 1 && a[i - 1] == a[i - 2] ? 0.5 : 0.8));
+			best = fmin(best, d[i][j - 1] + (j > 1 && b[j - 1] == b[j - 2] ? 0.5 : 0.8));
+			if (i > 1 && j > 1 && a[i - 1] == b[j - 2] && a[i - 2] == b[j - 1])
+				best = fmin(best, d[i - 2][j - 2] + 0.6);
+			d[i][j] = best;
+			row = fmin(row, best);
+		}
+		if (row > limit + 1.0)
+			return INFINITY;	/* slack: a swap finishes a row later */
+	}
+	return d[n][m];
+}
+
+/* WORD in TYPED's case: all capitals, a capital first, or as the word has
+ * it ("I'm" keeps its capital). */
+static void with_case(const char *typed, const char *word, char *out, size_t size)
+{
+	size_t letters = 0, upper = 0;
+	for (const char *c = typed; *c; c++)
+		if (isalpha((unsigned char)*c)) {
+			letters++;
+			upper += isupper((unsigned char)*c) != 0;
+		}
+	snprintf(out, size, "%s", word);
+	if (letters > 1 && upper == letters)
+		for (char *c = out; *c; c++)
+			*c = toupper((unsigned char)*c);
+	else if (isupper((unsigned char)typed[0]))
+		out[0] = toupper((unsigned char)out[0]);
+}
+
+/* What the tapped word TYPED should become, or NULL to leave it. A known
+ * word (the list's or the user's) stays as typed: the owner hates an eager
+ * autocorrect. A contraction typed without its apostrophe gets it ("dont",
+ * "im"), and "i" is "I" (a word only the list's long tail knows is not
+ * known, see KNOWN_P). Otherwise only a close, common word that is
+ * clearly the best replaces it: one edit (a neighbouring key or a swap in
+ * three letters), two from six letters on. */
+static const char *correction(const char *typed)
+{
+	static char out[128];
+	char key[64], wkey[64];
+	if (strchr(typed, '\'') || strlen(typed) > 40)
+		return NULL;
+	plain(typed, key, sizeof(key));
+	size_t len = strlen(key);
+	if (!len)
+		return NULL;
+	if (!strcmp(key, "i"))
+		return strcmp(typed, "I") ? "I" : NULL;
+	struct word *exact = NULL;
+	for (size_t i = 0; i < nwords; i++) {
+		if (!isfinite(words[i].logp))
+			continue;
+		plain(words[i].text, wkey, sizeof(wkey));
+		if (!strcmp(wkey, key) && (!exact || words[i].logp > exact->logp))
+			exact = &words[i];
+	}
+	double typed_p = 0;
+	if (exact) {
+		if (strcasecmp(exact->text, typed)) {
+			with_case(typed, exact->text, out, sizeof(out));
+			return out;
+		}
+		if (exact->uses > 0 || exact->p >= KNOWN_P)
+			return NULL;
+		typed_p = exact->p;
+	}
+	if (len < 2)
+		return NULL;
+	/* Short words change most from one edit: two letters take only a
+	 * neighbouring key, towards a very common word ("kf" is "of"); three a
+	 * neighbouring key or a swap ("teh", "thw"), not "thx" to "the". */
+	double limit = len == 2 ? 0.5 : len == 3 ? 0.6 : len < 6 ? 1.0 : 2.0;
+	struct { double score; size_t i; } best = { -INFINITY, 0 }, next = { -INFINITY, 0 };
+	for (size_t i = 0; i < nwords; i++) {
+		if (!isfinite(words[i].logp) || (words[i].p < FIX_MIN_P && !words[i].uses) ||
+		    (typed_p && words[i].p < FIX_RATIO * typed_p))
+			continue;
+		plain(words[i].text, wkey, sizeof(wkey));
+		size_t wl = strlen(wkey);
+		/* Short words: only towards common ones (two letters 1e-4, three
+		 * 2e-5: "thx" is not "tux"). */
+		if (wl + 2 < len || wl > len + 2 || !strcmp(wkey, key) || (len <= 3 && wl != len) ||
+		    (len == 2 && words[i].p < 1e-4) || (len == 3 && words[i].p < 2e-5))
+			continue;
+		double cost = edit_cost(key, wkey, limit);
+		if (cost > limit)
+			continue;
+		/* The first letter changes only by a neighbouring key or a swap
+		 * ("rhe", "hte"; not "alot" to "lot", "omarchy" to "march"), and
+		 * two edits keep the last letter ("probly" is "probably", not
+		 * "problem"). */
+		if ((wkey[0] != key[0] && cost > 0.6) || (cost > 1.0 && wkey[wl - 1] != key[len - 1]))
+			continue;
+		double score = words[i].logp - FIX_COST * cost;
+		if (score > best.score) {
+			next = best;
+			best.score = score;
+			best.i = i;
+		} else if (score > next.score) {
+			next.score = score;
+			next.i = i;
+		}
+	}
+	if (!isfinite(best.score) || best.score - next.score < FIX_MARGIN)
+		return NULL;
+	with_case(typed, words[best.i].text, out, sizeof(out));
+	return out;
+}
+
+/* The strip for a word being tapped: the correction a space would make,
+ * then the likeliest words that start with it and close ones. */
+static void hints(const char *typed)
+{
+	char key[64], wkey[64], word[128];
+	plain(typed, key, sizeof(key));
+	size_t len = strlen(key);
+	const char *fix = correction(typed);
+	char fixed[128] = "-";
+	if (fix)
+		snprintf(fixed, sizeof(fixed), "%s", fix);
+	struct { double score; size_t i; } top[3] = { { -INFINITY, 0 }, { -INFINITY, 0 }, { -INFINITY, 0 } };
+	for (size_t i = 0; len && i < nwords; i++) {
+		if (!isfinite(words[i].logp))
+			continue;
+		plain(words[i].text, wkey, sizeof(wkey));
+		size_t wl = strlen(wkey);
+		double score;
+		if (!strncmp(wkey, key, len)) {
+			score = words[i].logp;
+		} else if (len >= 3 && wl + 1 >= len && wl <= len + 1) {
+			double cost = edit_cost(key, wkey, 1.0);
+			if (cost > 1.0)
+				continue;
+			score = words[i].logp - FIX_COST * cost;
+		} else {
+			continue;
+		}
+		for (int b = 0; b < 3; b++) {
+			if (score > top[b].score) {
+				memmove(&top[b + 1], &top[b], (2 - b) * sizeof(top[0]));
+				top[b].score = score;
+				top[b].i = i;
+				break;
+			}
+		}
+	}
+	printf("hints %s", fixed);
+	int shown = 0;
+	if (fix) {
+		printf(" %s", fix);
+		shown++;
+	}
+	for (int b = 0; b < 3 && shown < 3; b++) {
+		if (!isfinite(top[b].score))
+			break;
+		with_case(typed, words[top[b].i].text, word, sizeof(word));
+		if (!strcmp(word, "i"))
+			strcpy(word, "I");
+		if (fix && !strcasecmp(word, fix))
+			continue;
+		printf(" %s", word);
+		shown++;
+	}
+	printf("\n");
+	fflush(stdout);
+}
+
+static void saved_soon(void)
+{
+	if (++unsaved >= 5)
+		save_user_words();
+}
+
 static void command(char *line)
 {
 	char *arg = strchr(line, ' ');
@@ -463,8 +824,39 @@ static void command(char *line)
 		}
 	} else if (!strcmp(line, "learn") && arg) {
 		learn(arg, 1);
-		if (++unsaved >= 5)
-			save_user_words();
+		saved_soon();
+	} else if (!strcmp(line, "keep") && arg) {
+		learn(arg, 2);
+		saved_soon();
+	} else if (!strcmp(line, "hint") && arg) {
+		hints(arg);
+	} else if (!strcmp(line, "space")) {
+		/* A correction replaces the word before the space goes out, here,
+		 * so a key typed meanwhile comes after both. A typo it corrected
+		 * is not learned; the word it typed is. */
+		const char *fix = arg ? correction(arg) : NULL;
+		if (fix) {
+			for (size_t i = strlen(arg); i > 0; i--)
+				tap(KEY_BACKSPACE, false);
+			type_text(fix);
+		}
+		if (arg && (fix || strlen(arg) >= 2)) {
+			learn(fix ? fix : arg, 1);
+			saved_soon();
+		}
+		tap(KEY_SPACE, false);
+		printf("fixed %s%s%s\n", arg ? arg : "", fix ? " " : "", fix ? fix : "");
+		fflush(stdout);
+	} else if (!strcmp(line, "unfix") && arg) {
+		char *word = strchr(arg, ' ');
+		if (!word)
+			return;
+		*word++ = 0;
+		for (size_t i = strlen(arg) + 1; i > 0; i--)
+			tap(KEY_BACKSPACE, false);	/* the correction and its space */
+		type_text(word);
+		learn(word, 2);
+		saved_soon();
 	} else if (!strcmp(line, "swipe") && arg) {
 		static struct point path[2048];
 		size_t n;
@@ -511,6 +903,13 @@ int main(int argc, char **argv)
 		return 1;
 	}
 	vkbd = zwp_virtual_keyboard_manager_v1_create_virtual_keyboard(manager, seat);
+	if (im_manager) {
+		im = zwp_input_method_manager_v2_get_input_method(im_manager, seat);
+		zwp_input_method_v2_add_listener(im, &im_listener, NULL);
+		fprintf(stderr, "vkbd: input method bound\n");
+	} else {
+		fprintf(stderr, "vkbd: the compositor has no input method protocol\n");
+	}
 	if (upload_keymap() < 0) {
 		fprintf(stderr, "vkbd: no keymap\n");
 		return 1;

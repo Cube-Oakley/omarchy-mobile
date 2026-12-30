@@ -1,0 +1,33 @@
+From: Omarchy Mobile <noreply@omarchy.invalid>
+Subject: [PATCH] media: iris: encode raw frames at their data offset
+
+The HFI gen2 firmware reads an encoder's raw input frame from the buffer's
+base address and ignores data_offset. A frame queued at an offset into its
+dma-buf (V4L2 data_offset; several frames in one buffer, as a camera's
+high-speed batch: Qualcomm's NV12_UBWC_FLEX_N_BATCH) was encoded from the
+start of the buffer instead, the same frame N times. Point the base address
+at the frame. Input buffers come back matched by index alone.
+
+Seen on the OnePlus 13 (SM8750): 240 fps slow motion from the camera in
+batches of four compressed frames.
+
+--- a/drivers/media/platform/qcom/iris/iris_hfi_gen2_command.c
++++ b/drivers/media/platform/qcom/iris/iris_hfi_gen2_command.c
+@@ -1301,6 +1301,17 @@
+ 		buf->buffer_size = ALIGN(buffer->buffer_size, 256);
+ 	buf->data_offset = buffer->data_offset;
+ 	buf->data_size = buffer->data_size;
++	/*
++	 * A raw frame to encode at an offset into its buffer (one of several in
++	 * a dma-buf, as a camera's high-speed batch): the firmware reads the
++	 * frame from the base address and ignores data_offset, so the frame's
++	 * own address goes there.
++	 */
++	if (domain == ENCODER && buffer->type == BUF_INPUT && buffer->data_offset) {
++		buf->base_address += buffer->data_offset;
++		buf->buffer_size -= buffer->data_offset;
++		buf->data_offset = 0;
++	}
+ 	if (buffer->attr & BUF_ATTR_PENDING_RELEASE)
+ 		buf->flags |= HFI_BUF_HOST_FLAG_RELEASE;
+ 	buf->flags |= HFI_BUF_HOST_FLAGS_CB_NON_SECURE;

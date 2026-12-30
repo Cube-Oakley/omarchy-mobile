@@ -1,0 +1,94 @@
+Subject: [PATCH] pmdomain: qcom: rpmhpd: hold SM8750's MXC at retention
+
+[omarchy] Not applied. Stock's ARC regulators keep MXC, the multimedia
+memory rail, at RETENTION or above in every set; mainline votes it off when
+no multimedia block is in use. This was tried (RAM image test106) against
+the stock camera's post-sleep IPE failures and made no difference: those
+were IPE under-volted with the display off (power/0009). It stays as the
+way to floor an rpmhpd rail with max semantics, for the deep-sleep work.
+
+Record the Retention corner of each ARC resource while reading cmd-db, and
+for the resources a SoC lists (SM8750: mxc.lvl) floor the aggregated
+active, wake and sleep corners at it: max semantics, so a consumer's higher
+vote still wins. (The bring-up module out/arc-floor cannot do this: its
+sleep-only vote replaces rpmhpd's, which lowered MXC under video and EVA.)
+---
+--- a/drivers/pmdomain/qcom/rpmhpd.c
++++ b/drivers/pmdomain/qcom/rpmhpd.c
+@@ -57,11 +57,15 @@
+ 	const char	*res_name;
+ 	u32		addr;
+ 	bool		state_synced;
++	unsigned int	ret_corner;
++	unsigned int	floor_corner;
+ };
+ 
+ struct rpmhpd_desc {
+ 	struct rpmhpd **rpmhpds;
+ 	size_t num_pds;
++	/* resources held at Retention or above in every set, as stock does */
++	const char * const *retention_floor;
+ };
+ 
+ static DEFINE_MUTEX(rpmhpd_lock);
+@@ -651,9 +655,17 @@
+ 	[RPMHPD_NSP2] = &nsp2,
+ };
+ 
++/*
++ * [omarchy] Stock keeps MXC, the multimedia memory rail, at Retention through
++ * system sleep. Voted off instead, the camera's state did not survive one: IPE
++ * failed its multi-frame blends afterwards, until a reboot.
++ */
++static const char * const sm8750_retention_floor[] = { "mxc.lvl", NULL };
++
+ static const struct rpmhpd_desc sm8750_desc = {
+ 	.rpmhpds = sm8750_rpmhpds,
+ 	.num_pds = ARRAY_SIZE(sm8750_rpmhpds),
++	.retention_floor = sm8750_retention_floor,
+ };
+ 
+ /* KAANAPALI RPMH powerdomains */
+@@ -979,7 +991,8 @@
+ 				&peer_sleep_corner);
+ 	}
+ 
+-	active_corner = max(this_active_corner, peer_active_corner);
++	active_corner = max3(this_active_corner, peer_active_corner,
++			     pd->floor_corner);
+ 
+ 	ret = rpmhpd_send_corner(pd, RPMH_ACTIVE_ONLY_STATE, active_corner,
+ 				 active_corner > pd->active_corner);
+@@ -996,7 +1009,8 @@
+ 		if (ret)
+ 			return ret;
+ 
+-		sleep_corner = max(this_sleep_corner, peer_sleep_corner);
++		sleep_corner = max3(this_sleep_corner, peer_sleep_corner,
++				    pd->floor_corner);
+ 
+ 		return rpmhpd_send_corner(pd, RPMH_SLEEP_STATE, sleep_corner,
+ 					  false);
+@@ -1097,8 +1111,10 @@
+ 		 * failures when the PD is enabled without first having an
+ 		 * explicit OPP level set.
+ 		 */
+-		if (buf[i] == RPMH_REGULATOR_LEVEL_RETENTION)
++		if (buf[i] == RPMH_REGULATOR_LEVEL_RETENTION) {
++			rpmhpd->ret_corner = i;
+ 			continue;
++		}
+ 
+ 		rpmhpd->level[i] = buf[i];
+ 
+@@ -1170,6 +1186,10 @@
+ 		if (ret)
+ 			return ret;
+ 
++		if (desc->retention_floor && rpmhpds[i]->ret_corner &&
++		    match_string(desc->retention_floor, -1, rpmhpds[i]->res_name) >= 0)
++			rpmhpds[i]->floor_corner = rpmhpds[i]->ret_corner;
++
+ 		rpmhpds[i]->pd.power_off = rpmhpd_power_off;
+ 		rpmhpds[i]->pd.power_on = rpmhpd_power_on;
+ 		rpmhpds[i]->pd.set_performance_state = rpmhpd_set_performance_state;

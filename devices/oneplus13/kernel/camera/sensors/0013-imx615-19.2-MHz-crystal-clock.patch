@@ -1,0 +1,67 @@
+Subject: [PATCH] media: i2c: imx615: run from the 19.2 MHz crystal clock
+
+[omarchy] As for the LYT-600 and LYT-808 (0011, 0012): the 24 MHz camera
+clock from the BIST MCLK PLL runs about 5% fast and disturbs the readout.
+At 8x gain the front camera showed about 35 rows a frame some 5 levels
+bright, about 68 rows apart. From the 19.2 MHz crystal, as stock clocks
+it, there are none at the same exposure time and gain. The preview table's
+PLL is kept, EXTCLK says 19.2 MHz and the pixel rate is 0.8x, so the 15 fps
+default (0010) recomputes its frame length. Applies after 0010.
+
+---
+--- a/drivers/media/i2c/imx615.c
++++ b/drivers/media/i2c/imx615.c
+@@ -1,7 +1,7 @@
+ // SPDX-License-Identifier: GPL-2.0
+ /*
+  * Sony IMX615 sensor driver (32 MP quad Bayer; 2x2 binned 3280x2464 RAW10 on
+- * four CSI-2 lanes at 709.25 MHz from a 24 MHz MCLK).
++ * four CSI-2 lanes at 567.4 MHz from the 19.2 MHz crystal clock, as stock).
+  *
+  * Register tables from OnePlus's MT6893 kernel (imx615mipiraw_Sensor.c,
+  * GPL-2.0, its preview mode); the driver structure follows Qualcomm's S5KJN5
+@@ -58,16 +58,21 @@
+ #define IMX615_EXPOSURE_MIN		16
+ #define IMX615_EXPOSURE_DEFAULT		0x0a22
+ 
+-#define IMX615_XVCLK_RATE		24000000
++#define IMX615_XVCLK_RATE		19200000
+ #define IMX615_DATA_LANES		4
+ #define IMX615_RGB_DEPTH		10
+ 
++/* The 24 MHz table's rate, as the DT lists it; at 19.2 MHz the lanes run at
++ * 0.8x (567.4 MHz), which the PHY accepts. */
+ static const s64 imx615_link_freqs[] = {
+ 	709250000LL,
+ };
+ 
+-/* VT pixel clock of the 24 MHz preview table; distinct from CSI link rate. */
+-#define IMX615_PIXEL_RATE 597600000ULL
++/*
++ * VT pixel clock of the preview table's PLL from a 19.2 MHz INCK (0.8x its
++ * 24 MHz rate); distinct from CSI link rate.
++ */
++#define IMX615_PIXEL_RATE 478080000ULL
+ #define IMX615_DEFAULT_FPS 15
+ 
+ static const char * const imx615_supply_names[] = {
+@@ -88,10 +93,16 @@
+ 	u32 num_regs;
+ };
+ 
+-/* From OnePlus's MT6893 kernel (imx615mipiraw_Sensor.c, GPL-2.0), 24 MHz EXTCLK. */
++/*
++ * From OnePlus's MT6893 kernel (imx615mipiraw_Sensor.c, GPL-2.0), with
++ * EXTCLK set to 19.2 MHz: the board's 24 MHz camera clock (BIST MCLK PLL)
++ * runs about 5% fast and disturbs the readout (faint rows at high gain);
++ * stock clocks the sensor from the crystal. The PLL values stay as OnePlus
++ * set them, so every rate is 0.8x.
++ */
+ static const struct cci_reg_sequence imx615_init_regs[] = {
+-	{ CCI_REG8(0x0136), 0x18 },
+-	{ CCI_REG8(0x0137), 0x00 },
++	{ CCI_REG8(0x0136), 0x13 },
++	{ CCI_REG8(0x0137), 0x33 },
+ 	{ CCI_REG8(0x3c7e), 0x02 },
+ 	{ CCI_REG8(0x3c7f), 0x09 },
+ 	{ CCI_REG8(0x0111), 0x02 },

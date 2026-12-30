@@ -1,0 +1,91 @@
+Subject: [PATCH] media: qcom: camss: fully reset retained CSID 980 state
+
+On CPH2655, a ten-frame front capture immediately followed by ultrawide
+capture reproducibly stalls before the first ultrawide frame. The sensor
+continues streaming and VFE reports no overflow. Front-sensor autosuspend
+at 0 ms passes sixty switches; the normal 1000 ms and a 10000 ms delay fail
+on the first switch. The sensor holds TITAN_TOP on across the transition.
+
+Match the stock CSID global software reset for full CSID 980 instances:
+cut off the previous input, reset the complete receiver immediately, and
+restore capture IRQ masks afterward. Software reset preserves reset-done
+but clears the top buffer-done and per-RDI buffer masks; a live snapshot
+confirmed completed DMA with those masks cleared. Keep lite reset
+unchanged.
+
+Twelve and then sixty rapid front/ultrawide captures passed with the
+original power delay and the corrected reset. A 25-capture sequence
+exercised every directed transition between the four cameras twice,
+followed by a 1000-frame front stream; all passed after a normal boot.
+
+Reference: OnePlusOSS/android_kernel_modules_and_devicetree_oneplus_sm8750
+d50b305f7da9e14715a25120a4ac7b1a4b8b97c3,
+cam_ife_csid_ver2_internal_reset and cam_ife_csid_980_cmn_reg_info.
+
+---
+--- a/drivers/media/platform/qcom/camss/camss-csid-980.c
++++ b/drivers/media/platform/qcom/camss/camss-csid-980.c
+@@ -24,6 +24,7 @@
+ /* Reset and Command Registers */
+ #define CSID_RST_CMD				0x10
+ #define		SELECT_HW_RST				BIT(0)
++#define		SELECT_SW_RST				BIT(1)
+ #define		SELECT_IRQ_RST				BIT(2)
+ #define CSID_IRQ_CMD				0x14
+ #define		IRQ_CMD_CLEAR				BIT(0)
+@@ -478,8 +479,14 @@
+ static int csid_reset(struct csid_device *csid)
+ {
+ 	unsigned long time;
+-	u32 val;
++	u32 val, top_mask, buf_mask;
+ 	int i;
++
++	/* A retained TITAN_TOP domain must not preserve the previous PHY. */
++	if (!csid_is_lite(csid)) {
++		writel(0, csid->base + CSID_CSI2_RX_CFG0);
++		writel(0, csid->base + CSID_CSI2_RX_CFG1);
++	}
+ 
+ 	reinit_completion(&csid->reset_complete);
+ 
+@@ -491,6 +498,7 @@
+ 	}
+ 	writel(val, csid->base + CSID_TOP_IRQ_CLEAR);
+ 	writel(val, csid->base + CSID_TOP_IRQ_MASK);
++	top_mask = val;
+ 
+ 	val = 0;
+ 	for (i = 0; i < MSM_CSID_MAX_SRC_STREAMS_980; i++) {
+@@ -505,6 +513,7 @@
+ 	}
+ 	writel(val, csid->base + CSID_BUF_DONE_IRQ_CLEAR);
+ 	writel(val, csid->base + CSID_BUF_DONE_IRQ_MASK);
++	buf_mask = val;
+ 
+ 	/* Clear all IRQ status with CLEAR bits set */
+ 	val = IRQ_CMD_CLEAR;
+@@ -513,7 +522,7 @@
+ 	val = RST_LOCATION | RST_MODE;
+ 	writel(val, csid->base + CSID_RST_CFG);
+ 
+-	val = SELECT_HW_RST | SELECT_IRQ_RST;
++	val = csid_is_lite(csid) ? SELECT_HW_RST | SELECT_IRQ_RST : SELECT_SW_RST;
+ 	writel(val, csid->base + CSID_RST_CMD);
+ 
+ 	time = wait_for_completion_timeout(&csid->reset_complete,
+@@ -522,6 +531,14 @@
+ 	if (!time) {
+ 		dev_err(csid->camss->dev, "CSID reset timeout\n");
+ 		return -ETIMEDOUT;
++	}
++
++	/* Software reset preserves reset-done, but clears capture IRQ masks. */
++	if (!csid_is_lite(csid)) {
++		writel(buf_mask, csid->base + CSID_BUF_DONE_IRQ_MASK);
++		if (rx_debug)
++			writel(~0u, csid->base + CSID_CSI2_RX_IRQ_MASK);
++		writel(top_mask, csid->base + CSID_TOP_IRQ_MASK);
+ 	}
+ 
+ 	return 0;

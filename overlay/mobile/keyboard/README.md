@@ -21,6 +21,49 @@ Gboard's, in ASCII:
 - Backspace repeats while held. Characters are typed when the finger
   lifts; each finger is followed on its own, for typing with two thumbs.
 
+## Capitals and corrections
+
+`vkbd` is also the seat's input method (`zwp_input_method_v2`): the
+compositor tells it which text field has focus in apps that speak
+text-input-v3 (Qt, GTK, foot), its purpose and hints, and the text before
+the cursor. Keys still go out through the virtual keyboard (no keyboard
+grab), so an app without text-input types as before. Our apps keep Qt's
+input method on for this (they ran with `QT_IM_MODULE=none` until October
+23, and no field was ever seen); Qt sends no text for an empty field, so one
+that asks for capitals and sends none is taken to be at its start.
+
+Android's fields come from the keyboard bridge in Android (Android's input
+method there, `BridgeIme`): it logs each field's purpose (from its input
+type), the 64 characters before the cursor (never in a password field),
+Android's own answer for a capital at the cursor (`getCursorCapsMode`) and
+"no suggestions"; the Waydroid watcher writes it to
+`$XDG_RUNTIME_DIR/omarchy-mobile/android-field`. Over an Android window that
+field counts, and its capital answer decides Shift. Corrections reach the
+app as keys, like everything typed.
+
+- **Capitals** follow the field: at its start, after `. ! ?` and a space,
+  and after a new line, none in URL, email, password, terminal or number
+  fields (nor with the lowercase, hidden or sensitive hints), each word in
+  a title-case field. While typing, the keyboard's own sentence rule
+  decides (the field's report trails the keys); when the typing pauses
+  (250 ms), a field gains focus or the cursor moves, the field does.
+- **Hints:** while a word is tapped in a prose field, the strip shows what
+  a space would type (in the accent colour) and the likeliest words that
+  start with it or are one edit away; tap one to put it in place.
+- **Corrections** on the space, in prose fields only (not names, terminals,
+  nor fields that ask for no suggestions): a contraction typed without its apostrophe gets it ("dont",
+  "im"), "i" is "I", and a word the list does not know (or knows only from
+  its long tail of misspellings, under 2 in a million, as "seperate") is
+  replaced by a close and much more common word when one clearly wins. A
+  neighbouring key costs half an edit, a swap 0.6, a missed or extra letter
+  0.8 (neighbours: within 1.6 key widths, the diagonal ones too); two
+  letters allow only a neighbouring key, towards a very common word ("kf"
+  is "of"), three a neighbouring key or a swap towards a common one, two edits
+  only from six letters on, with the last letter kept, and the first letter
+  changes only by a neighbouring key or a swap. A known word, or one the
+  user has typed, is never changed. One Backspace right after a correction
+  brings the typed word back, and it is learned at once.
+
 ## Swipe typing
 
 A finger that leaves a letter by more than half a key, onto another letter,

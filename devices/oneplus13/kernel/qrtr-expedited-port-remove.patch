@@ -1,0 +1,16 @@
+--- a/net/qrtr/af_qrtr.c
++++ b/net/qrtr/af_qrtr.c
+@@ -769,8 +769,11 @@
+ 	xa_erase(&qrtr_ports, port);
+ 
+ 	/* Ensure that if qrtr_port_lookup() did enter the RCU read section we
+-	 * wait for it to up increment the refcount */
+-	synchronize_rcu();
++	 * wait for it to up increment the refcount. Expedited: a normal grace
++	 * period takes tens of milliseconds, and a QMI client library that
++	 * closes a dozen sockets (a camera HAL opening or closing a camera)
++	 * waited most of a second for them. */
++	synchronize_rcu_expedited();
+ 
+ 	__sock_put(&ipc->sk);
+ }

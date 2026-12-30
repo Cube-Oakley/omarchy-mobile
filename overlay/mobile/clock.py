@@ -510,11 +510,19 @@ def main(argv):
         now = time.time()
         # Only the watcher advances the state (rings, reports missed alarms).
         with locked():
+            try:
+                before = store_path().read_text()
+            except OSError:
+                before = None
             state = load()
             if command != 'status':
                 stdin = sys.stdin.read() if command in ('alarm-save', 'zones-set') else ''
                 apply(state, command, args, stdin, now)
-            save(state)
+            # Written only when it changed: the Clock app reloads at every
+            # write, and a status that wrote anyway asked for another status
+            # forever (October 19: 95 queued, each tap waited ~4 s).
+            if json.dumps(state) != before:
+                save(state)
         if command != 'status':
             tell_watcher()
         print(json.dumps(public(state, now)))

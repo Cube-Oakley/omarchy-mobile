@@ -1,0 +1,14 @@
+// SPDX-License-Identifier: BSD-3-Clause
+/*
+ * The video codec (Iris, VPU 3.5) with stock's signed firmware
+ * (vendor/firmware/vpu35_4v.mbn, installed as qcom/oneplus13/vpu35_4v.mbn;
+ * mainline's name for it is qcom/vpu/vpu35_p4.mbn). Its firmware region is
+ * stock's video_region at 0x9c300000, the same 8 MiB mainline reserves;
+ * prepare-probe-dtb.py --video keeps and checks it.
+ */
+#include "sm8750-oneplus13-fingerprint.dts"
+
+&iris {
+	firmware-name = "qcom/oneplus13/vpu35_4v.mbn";
+	status = "okay";
+};

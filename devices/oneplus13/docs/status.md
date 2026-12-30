@@ -1,6 +1,588 @@
-# OnePlus 13 status — October 12, 2026
+# OnePlus 13 development log through October 18, 2026
+
+For later work see the [device overview](../README.md), [camera guide](camera.md)
+and [power notes](power.md). Installed images and machine state in this log
+describe the test handset at the time of each experiment.
 
 ## Latest checkpoint
+
+### October 18 morning: camera switches 1.5 s, image test108
+
+- **`out/native-test108-qrtr` is in `boot_a`** (marked successful): the
+  CDSP image (#164) with `kernel/qrtr-expedited-port-remove.patch` in the
+  initramfs's `qrtr.ko`. Closing a QRTR socket waited a full RCU grace
+  period, and the camera provider's QMI clients close a dozen per camera
+  open and close: about a second each. Now 0.1-0.3 s. Everything came up
+  (modem and data, Wi-Fi, sensors, audio, CDSP, stock processing at 57 s).
+- **Camera switches** (front/back, Photo/Night): the new camera's picture
+  at about 0.75 s, stock processing ready at about 1.1 s in the installed
+  app, against 3.3-3.9 s
+  ([camera algorithms](camera-algorithms.md)). Installed: bridge,
+  collector, `aps-photo-lab.sh`, app plugin.
+- **50 MP photos** (Photo at 1x on the back camera, the "50 MP" chip): the
+  collector reads the main sensor out at full resolution (stock's feature
+  73 plan), APS makes its 12 MP photo, and the app adds the readout's fine
+  detail to it at 8192x6144 (saved about 4 s after the shutter; 12 MP in
+  dim light). Installed.
+
+### October 16 overnight: the camera on stock's stack, video formats
+
+- **`out/native-test107-pmdebug` is in `boot_a`** (October 16, 07:10,
+  marked successful): image 88 (`out/native-test105-stockcam`, the stock
+  camera stack, installed after the owner's supervised sleep test) with
+  `kernel/sleep-debug.config`, so wakes are named (`pm_wakeup_irq`: the RTC
+  alarm reads `pm8xxx_rtc_alarm`). Same release (probe21), modules
+  unchanged; RAM-tested first (desktop, camera, sensors, Wi-Fi, 5G, a
+  function-soak round, sleeps). The tree's experimental rpmhpd MXC floor
+  (test106, `kernel/power/experimental/0002`) is not in it.
+- **Photos after sleep:** the IPE failures "after sleep" were the IPE
+  under-volted with the display off (MMCX at LOW_SVS; the display's vote had
+  hidden it), not sleep. The camera and EVA clock controllers now vote
+  MMCX/MXC per clock rate from stock's tables (`kernel/power/0010`,
+  `kernel/camera-stock/eva/0003`, modules installed): LOW_SVS in preview, up
+  to NOM for captures. 8 of 8 photos clean after sleep with the display off.
+- **Video:** 1080p30, 1080p60, 4K30 and 4K60 H.264 with stabilisation (on by
+  default), every size to the Iris encoder without a copy; measured 29.6,
+  60.0, 27.9 (dark room) and 60.0 fps at 19, 40, 75 and 101 Mbit/s; HEVC
+  as an option (about 60% of the size; 4K60 at 63 Mbit/s).
+- **Slow motion on October 16** (later [restored at full rate](camera.md#what-changed-after-the-first-video-failures)) — the HAL's 240 fps mode streams on the
+  main lens, but CamX serves 30 to 40 of the sensor's 60 batches a second
+  (light processing on), and those sessions twice hung the GPU's GMU
+  (Hyprland aborted; the watchdog restarted it). CamX's cap on requests in
+  flight is the limit: at 24 one session got all 60, but above 16 the HAL
+  crashes. A stock logcat of a slow-motion recording should show what
+  differs ([camera-stock README](../kernel/camera-stock/README.md), Step 17).
+- **The camera service restarts itself** when its HAL dies (CamX's health
+  monitor aborts it on a stalled pipeline): cameras back 17 s later.
+- **Soak:** 20 full-size photos a minute apart through the HAL, 15 of them
+  with the display off (the case that failed before the voltage votes):
+  all saved, no IPE failures, SMMU faults or GPU timeouts, the camera rails
+  off between them.
+- **Three lenses at once:** the logical back camera fills a stream from each
+  of main, ultrawide and tele in the same requests, 30 fps each
+  (`cam-client lenses`): pictures from every lens together are possible.
+- **Remote app** for the infrared transmitter: Samsung, LG/Vizio, Sony and
+  Philips TV codes; the transmitter takes all four kinds of frame.
+
+- **Idle desktop, fewer wake-ups:** the Link daemon re-read the texts twice
+  a second for good (SQLite, run as root, chowns its log on every open and
+  the watch took that for a change: c01a10f), and every open app ran `cat`
+  six times a second for the back gesture (now a file watch: f44cd75).
+  Processes started on the idle desktop: 69 to 48 in 10 s; an open app adds
+  none.
+
+- **Apps open a second sooner:** an app's first frame could wait a second
+  on the GPU (its fence signalled late unless another process was waiting
+  on one); the launcher now runs a small GPU pulse beside each app it
+  starts (c157fee). The camera: window shown at 0.2 s instead of 1.2 s,
+  a live picture at 1.5 s instead of 2.6 s.
+
+- **Function soak** (`scripts/ui-tests/function-soak.py`, the Pixel's on the
+  root desktop): 20 rounds of screen off/on, always-on display, seven apps
+  opened and closed and a camera photo, no failures, memory flat. It found
+  a brightness write racing the screen turning off (a DSI timeout and a
+  stuck pixel clock); `kernel/display/0008` keeps brightness to the enabled
+  panel: 40 more rounds clean after a reboot.
+
+- **The phone sleeps under the always-on clock** (`ambientSleep` on, as on
+  the Pixel): the panel keeps the clock through suspend
+  (`kernel/display/0009`), the phone wakes 0.25 s a minute to draw the new
+  minute, and the clock's pocket check lets its sensors go meanwhile (their
+  samples woke every suspend at once). The shell's own loop slept 233 s of
+  four minutes under the clock; before, the always-on display kept the
+  phone awake (about 108 mA). Unplugged current still to measure
+  ([power](power.md)).
+
+Open tests as of October 16 included a look at the always-on clock while the phone
+sleeps on battery (the minute should keep changing); the unplugged
+always-on current (`scripts/ambient-sleep-test.sh 600` with the cable out);
+a TV for the Remote app; a stock logcat of a slow-motion recording (for
+the HAL settings stock uses); stabilisation and HEVC files checked by
+eye.
+
+### October 15 afternoon: image 87 (tele upright) installed; automatic sleep on
+
+`out/native-persistent87-tele/boot-persistent.img` (`465576fb...`) is in
+`boot_a`, marked successful: image 86's tree with one change, the telephoto's
+DT `rotation` 270 to 90 (`kernel/sm8750-oneplus13-camss-tele.dts`; the
+periscope's prism and the sensor's mirror made a half turn). Owner-checked:
+preview and photo upright, not mirrored. The suspend adapter is installed
+after the owner's wake test (power key, text and call all wake it); it does
+not sleep under the always-on display yet ([power](power.md)).
+
+### October 15 midday: the GPU is sound; Android on the GPU
+
+- **The "A830 two-client hang" was not a GPU fault.** msm kills an A830
+  submit after 4 x 250 ms (its progress check is a stub), and the
+  GStreamer test packed thousands of draws into one submit. Paced load is
+  clean: 4 and 8 GL clients at 60 fps beside the desktop, no hitch, no
+  recovery (`scripts/thermal/gpu-clients.sh`). The upstream draft is
+  withdrawn ([hardware support](hardware-support.md)).
+- **Android renders on the GPU** with Mesa 26.2.3 built for Android (the
+  vendor image's Mesa 26.0.8 really hung the GPU): scrolling takes 9% of
+  the CPU instead of 93%, with 0.13% janky frames instead of 92%
+  ([Waydroid](waydroid.md)).
+- **The desktop comes back after a GPU reset** (Hyprland aborts on a lost
+  context): `scripts/desktop-watchdog.sh`, back on the home screen in 8 s.
+- **Pixel parity, afternoon:** step counting on the sensor hub's pedometer
+  without wake-ups (Settings > Activity); incoming texts and picture
+  messages (owner-tested; MMS fetched over cellular); the charge limit
+  (Settings > Battery, a 50 mA trickle at the limit); network time with the
+  RTC anchor kept; Omarchy Link built and paired with the laptop as
+  "OnePlus 13". Desktop mode stage 1 (USB-C connector, UCSI, DisplayPort,
+  dual role) RAM-tested ([desktop mode](desktop-mode.md)).
+
+### October 15 morning: image 86 (probe21) installed, Android apps
+
+`out/native-persistent86-android/boot-persistent.img` (`894728d2...`) is in
+`boot_a`, marked successful (owner's go-ahead): kernel release probe21 with
+`kernel/android-container.config`, every module tree rebuilt beside probe20's
+(image 83 and its modules stay usable). Checked on it: display, touch,
+Wi-Fi, Bluetooth, mobile data with IMS, a 40 s call to the echo line, audio,
+all four cameras and a photo, sensors, fingerprint, NFC, haptics, video
+decode, thermal guards, the RTC. Android apps run in Waydroid (on the GPU
+since midday): Signal, WhatsApp and microG installed,
+accounts to set up by the owner ([Waydroid](waydroid.md)).
+
+### October 15 overnight
+
+For the owner in the morning:
+
+1. Replug the USB cable: the charger input was stopped for the power
+   measurements and stays off until a replug.
+2. Photos from all four cameras (orientation of the tele and front, and the
+   lens shading, colour and sharpening of stills).
+3. The home screen's framed style: tap the bar to search, type a sentence
+   to ask Wisp, the recent apps and the system widget; Settings >
+   Appearance > Home screen goes back to Classic.
+4. Wisp and the keyboard's voice typing (they work on this phone now).
+   The phone was reset once at 06:28 (a GPU wedge from the Waydroid test)
+   and came back cleanly.
+5. Wake tests before the suspend adapter goes on: with the screen dark,
+   the power key, a text and a call from an approved number.
+6. Still waiting on the owner: the speakerphone call test, a dock for
+   desktop mode, the talk with Derek Ross. (The GPU report is withdrawn:
+   there was no GPU fault.)
+
+- **Cameras:** upright (image 82: DT `rotation` 270 back, 90 front), the tele
+  unmirrored (`sensors/0014`), ultrawide autofocus (image 83: DW9800K lens,
+  `sensors/0015`), stock colour matrices on the phone only
+  (`scripts/camera/install-stock-ccm.sh`). Image 83 is in `boot_a`, marked
+  successful.
+- **Suspend:** the fingerprint sensor's own interrupt woke the phone about
+  once a minute; waking on it is now opt-in (`oneplus13-fp wake_on_irq`).
+  Production suspend then sleeps the full alarm (six of six 300 s sleeps,
+  `scripts/suspend-wake-survey.sh`). The DDR-sleep hang is narrowed to DDR's
+  own low-power transition ([power](power.md)).
+- **Stills:** stock's lens shading tables, applied by the stills merge
+  (private, `scripts/camera/install-stock-shading.sh`): main-camera corners
+  were 2.3 stops dark; a still of the same scene went from 82-178 to
+  143-209 (of 255) in the corners, centre unchanged ([cameras](camera-plan.md)).
+- **Home screen:** the shell's new framed style (after omalauncher) is on
+  here, with accent icons; Settings > Appearance switches back. As in
+  omalauncher, the home bar is one bar for apps and the assistant: a tap
+  opens the drawer typing (search row with terminal and settings, a denser
+  grid in linux and android sections); a sentence, or "ask wisp", starts a
+  Wisp chat with it (Wisp has no model server on this phone yet). The Yaru
+  icon theme was missing on this phone (only `hicolor`): installed from the
+  laptop's cached `yaru-icon-theme` (`any` package) with `pacman -U -dd`,
+  because `gtk-update-icon-cache` is not installed (Qt does not need it).
+- **Wisp and voice typing** now work here as on the Pixel: an i8mm build of
+  `llama-server` and both Qwen3-VL models (copied from the laptop's cache,
+  SHA-256 checked); the 2B writes 41 tokens a second (the Pixel 12.5), the
+  4B 18. Moonshine small for the keyboard's voice typing and Kokoro for
+  spoken replies were installed on the phone by their own installers (pip);
+  Kokoro makes speech at 0.21 s per second, and Moonshine transcribed a
+  Kokoro sentence word for word (tested to files, nothing played aloud).
+- **Waydroid (Android apps):** installed with 64-bit-only images (the Oryon
+  cores have no AArch32), a patched vendor Mesa and hwcomposer, and netd's
+  netfilter modules; Android boots to lmkd and stops there. It needs a kernel
+  image with PSI, policy routing and two netfilter core options, with every
+  module tree rebuilt ([Waydroid](waydroid.md)). Android on the GPU wedged the
+  GPU through the vendor's Mesa 26.0.8 (a placeholder A830 entry); with
+  Mesa 26.2.3 built for Android it renders on the GPU (October 15:
+  a tenth of the CPU of llvmpipe, smooth scrolling).
+  Nothing starts it on its own.
+- **Time zone.** The root image lacked `/etc/localtime`. Configuring the
+  local time zone and restarting the shell and its helpers fixed the clock.
+- See [desktop mode](desktop-mode.md) and [Omamobile porting notes](omamobile.md).
+
+### October 15 — additional tests
+
+- Board thermistors: the PMIH0108 channels (USB connector, battery
+  connector, SUPERVOOC MOSFET, wireless coil) read now (27-31 C at the
+  desk). They are ADC5 Gen4 channels (stock marks them `qcom,adc5-gen4`):
+  ratiometric codes span 0xffff, not Gen3's 0x4000, so mainline's
+  thermistor table rejected every code. `kernel/thermal/0001` (installed in
+  `/opt/oneplus13-thermal`, `gen4_sids=0x80` from `start-native-thermal.sh`;
+  the thermal tree marks the channels for future images).
+- Front camera exposure (66 ms instead of 16 ms), autofocus back on the main
+  and tele cameras, adaptive refresh measured at about 0.4 W saved, the
+  5 GHz hotspot ruled out in legacy mode too, and stock-shaped speakerphone
+  graphs staged (loudspeaker output to be checked by ear).
+
+### October 15: two-way calls
+
+Calls now carry audio both ways (earpiece and microphone, owner-verified on
+the normal phone path). The fix came from a capture of stock's own call
+start on rooted stock Android: two RX media formats that stock's PAL sets
+(MFCs 0x465B/0x41DD at 48 kHz/24-bit, I2S at 24 bits) start the TX voice
+timeline. The handset bundles are now stock-shaped and `call-audio` runs the
+two back ends graph-less during calls. The native root was backed up,
+replaced by stock for the capture and restored (procedure in
+[recovery](recovery.md)). Also: the Wi-Fi regulatory waits are gone
+(`kernel/peach-ath12k-regulatory.patch`). Details in
+[voice calls](voice-calls.md).
+
+### October 14 (late night): Wi-Fi hotspot
+
+Still image 78. The phone shares mobile data over a 2.4 GHz hotspot from
+Settings > Network (the shared helper): AP mode in the Peach Wi-Fi profile
+(`kernel/peach-ath12k-hotspot.patch`, `/opt/oneplus13-wifi`), legacy-iptables
+NAT modules built from `kernel/hotspot.config` into the private module tree
+and loaded only while the hotspot is up (`adapter/hotspot-dispatcher.sh`),
+NetworkManager's firewall off, and `dnsmasq`. A laptop client got WPA2/WPA3,
+DHCP and 48-70 Mbit/s through mobile data. A 5 GHz hotspot beacons but the
+firmware passes up no client frames; one Wi-Fi firmware hang (SMMU fault)
+was seen once and not again. See [wireless](wireless.md).
+
+### October 14 (late night): adaptive refresh; DDR sleep narrowed
+
+Still image 78 in `boot_a`. The panel module in `/opt/oneplus13-audio`
+(package manifest updated, previous files in `/root/op13-dev/before-adfr`)
+adds stock's ADFR minimum refresh (`min_fps`), and `start-ram-desktop.sh`
+sets 1 Hz: an idle screen refreshes at 1 Hz, the next frame shows at 120 Hz,
+and brightness changes refresh at 120 Hz for a second, measured on the
+panel's test TE ([display](display-mainline.md)).
+Deep sleep: the reset when DDR may enter low power is the first wake out of
+it hanging, about 50 s before the reset, whatever wakes it; production
+suspend keeps DDR up through pcie-qcom's vote and stays safe
+([power](power.md)).
+
+### October 14 (night): image 78 — full GPU clocks, board thermistors, skin guard
+
+Current `boot_a` is image 78,
+`out/native-persistent78-gpu-thermistors/boot-persistent.img`, SHA256
+`d3d726891fadb904cb1610c52459a15b20acd556f5a50f34592a38e890a1bb9d` (slot A
+marked successful after a full readback). It is image 77's tree with two
+device-tree changes, made on image 77's decompiled DTB (saved beside the
+image as `embedded.dts`) and mirrored in `kernel/sm8750-oneplus13-gpu.dts`
+and `kernel/sm8750-oneplus13-thermal.dts`: mainline's full GPU OPP table (the
+speed bin keeps 160 MHz-1.1 GHz; a load reached 1.1 GHz without GPU faults),
+and twelve PMK8550 thermistor channels. `/opt/oneplus13-thermal` carries
+`qcom-vadc-common` and `qcom-spmi-adc5-gen3`; `start-native-thermal.sh`
+loads them and runs the skin guard, which now reads `pm8550_skin_therm`
+(32.7 C at the desk) instead of the battery. PA2 reads open and the PMIH0108
+(SID 7) channels return no value. Earlier the same night: automatic
+brightness and proximity through sensor-proxy (front TCS3720 `wise_rgb`,
+libssc `0002`), and the call uplink localized to Smart Sync
+([voice calls](voice-calls.md)).
+
+
+### October 14: persistent native sensor loader and factory calibration fixed
+
+Image 77 now starts independent native audio and sensor FastRPC listeners.
+The sensor listener loads the extended-protocol DSP libraries without the
+old HexagonRPC exit, exposing 95 endpoints including CHRE. The original
+sensor package omitted registry version/index files and changed config
+timestamps; the complete captured metadata is now supplied with a disposable
+RAM registry. The DSP reports the captured accelerometer bias instead of
+zeros, and all 748 registry files match the originals after initialization.
+
+Installed boot `run-004` passed automatic
+startup, saved fingerprint state, muted local voice routes, microphone
+restoration and 30 frames from each camera. The boot image is unchanged.
+See [FastRPC](../adapter/userspace/fastrpc/README.md) for package provenance,
+calibration evidence, limitations and rollback. Actual sensor axes, full
+CHRE functionality, OIS and physical acceptance remain pending.
+
+### October 14: full speaker DSP chain and independent FastRPC contexts installed
+
+Current `boot_a` is image 77,
+`out/native-persistent77-static-contexts/boot-persistent.img`, SHA256
+`66de8a29b2a0c1dca5612fb0966fd213ae8b8953801a349c06730d02c426cb05`.
+It retains the image-76 UFS fix and adds explicitly selected root, sensor
+and audio FastRPC contexts. The native read-only audio file service starts
+before the sound card and loads the stock NLC library alongside the Awinic
+speaker/VI graph and original per-phone calibration.
+
+RAM tests passed automatic startup, eight-second silent and quiet-tone
+playback, 100 status reads across stream stop, duplicate-VI exclusion,
+handset/speaker voice switching and microphone restoration. Installed boot
+`run-003` passed service readiness, the saved
+fingerprint enrollment, voice routes, ordinary microphone capture (151,200
+frames, RMS 436.33), front/ultrawide captures and live accelerometer data.
+Root attach/reuse and pre-initialization guards passed while the audio
+listener remained active. Full boot readback and both GPT success markers
+passed. [Audio](audio.md) and [FastRPC](../adapter/userspace/fastrpc/README.md)
+record the source, private package and recovery procedure.
+
+This verifies DSP library loading, graph operation and integration. Acoustic
+quality, real-call echo/noise suppression, effective speaker limiting and
+live thermal convergence still need acceptance. The later sensor update above
+replaces HexagonRPC and fixes its extended-file-operation/calibration gaps.
+
+### October 14: experimental calibrated speaker processing installed
+
+The private module package now connects stock Awinic speaker processing and
+VI feedback, retaining the original per-phone calibration. Clean image-76
+reboot, playback, concurrent status reads, duplicate-capture exclusion,
+handset/speaker switching and post-voice microphone capture passed. The DSP
+reports the loaded calibration, but live feedback convergence, effective
+limiting and audible quality remain unverified. The later image-77 update
+above adds stock NLC loading. The opt-in marker and complete rollback are documented
+in [audio](audio.md). Boot image 76 is unchanged by this module update.
+
+### October 14: UFS deadlock fix and amplifier feedback installed
+
+The preceding image-76 checkpoint was
+`out/native-persistent76-ufs-lock/boot-persistent.img`, SHA256
+`32480c54e0aeac06dabd123b7066ac82f02dcac12f0bdba75b42fd7e9a4ae69e`.
+It fixes a startup deadlock between UFS management commands and clock
+scaling. RAM and normal installed boots passed concurrent descriptor reads,
+frequency changes and verified file I/O, followed by persistent fingerprint
+state and voice-profile checks. Complete partition readback and both GPT
+success markers passed. See [power](power.md) for the captured failure and
+validation limits.
+
+This also retains image 75's stereo amplifier-feedback DAI and full-width
+capture support. Both feedback channels captured a known 997 Hz tone with
+matching spectral peaks, and closing feedback capture preserved playback
+clocks. The packed feedback format still needs independent decoding. The newer
+opt-in stock processing is described above; raw feedback alone is not protection. The voice adapter
+now waits for normal audio restoration before its stop command returns.
+See [audio](audio.md) and [voice](voice-calls.md).
+
+### October 14: calibrated voice receive processing installed
+
+The handset/speaker voice package now adds each device's stock RX processing
+and calibration before the native output formatter. Nine generator tests
+pass and the previous default bundles reproduce byte-for-byte. A three-minute
+muted local test passed profile switching, volume controls, running RX/TX
+PCMs and amplifier clock checks; calibration cleanup and subsequent normal
+microphone capture passed. The private package and manifest are installed,
+with the previous files backed up. Audible acceptance and real calls remain pending; the subsequent speaker
+processing experiment is described above. See [voice](voice-calls.md).
+
+### October 14: camera priorities and retained receiver reset fixed
+
+Image `out/native-persistent74-secure-qos/boot-persistent.img` is installed
+on `boot_a`, SHA256
+`134e9233e4c540ad72817d0207a949d0cc0aa826ba8272220fdd4a17a448cf7a`.
+CAMSS `0046` asks secure firmware to apply its static camera priority table,
+as the stock driver does. All five RT4 priority registers now read back the
+stock values. Sixty consecutive 300-frame front captures passed, and all
+four cameras produced ten-second 1080p H.264/Opus recordings with clean
+independent decoding and strictly increasing video timestamps.
+
+The separate `0047` module fix fully resets retained CSID state and
+restores capture interrupt masks. With normal sensor power timing, sixty
+rapid front/ultrawide captures, every directed camera transition twice,
+and a 1000-frame front stream passed. Longer stability, image quality,
+autofocus and OIS still need acceptance. Normal installed boot,
+180-frame capture, fingerprint enrollment state, local voice-profile
+switching and full boot-partition readback passed. Both GPT copies mark
+slot A successful. Recovery to image 72 requires its backed-up CAMSS module
+too, because `0046` uses a new SCM export. See [cameras](camera-plan.md).
+
+### October 14: credential failure handling and larger media checks
+
+The shared fingerprint client now fails closed on malformed/unreadable
+credential files, rather than reporting an unprotected state. Seven host
+credential-file tests pass. The installed client restarts normally with the
+existing enrollment, exposes a 0600 socket and survives a normal image-72
+boot; no personal PIN or enrollment data was changed. The shared phone
+watcher also retries failed call-audio startup/shutdown; fourteen phone tests
+pass and its updated idle watcher is running. See [fingerprint](fingerprint-plan.md)
+and [voice](voice-calls.md).
+
+4K Main10 and 8K Main HEVC hardware decoding match independent software
+output across sixty and thirty frames respectively. An 8K30 Main level-6
+hardware encode also yields thirty valid frames with matching independent
+decodes. These are synthetic codec checks, separate from camera modes or
+HDR display acceptance. See [video](video.md).
+
+Two ten-second RTC sleeps passed on a RAM-only diagnostic kernel, followed
+by fingerprint-state and voice-profile checks. Installed image 72 resumes
+cleanly too, but early wakes remain intermittent. Automatic suspend stays
+disabled; [power](power.md) records the exact limits and measurements.
+
+### October 14: second handset microphone and audio routing corrected
+
+Image `out/native-persistent72-micbias/boot-persistent.img` is installed on
+`boot_a`, SHA256
+`d752e58b321a9dbab2da5655d94e124aa54dfad62df95799821ffecb03ad89ae`.
+It adds the missing stock AMIC5-to-MIC-BIAS1 dependency to image 71.
+Two RAM boots, normal installed boot and complete partition readback passed;
+both GPT copies mark slot A successful. Fingerprint and desktop autostart
+remain available. Image 71 remains available for recovery.
+
+AMIC5 now produces signal, and AMIC1/5 simultaneous capture passed through
+two independent ADCs. The separately installed AudioReach patch `audio/0005`
+fixes an unused mixer control disconnecting the selected source. The exact
+previously failing capture sequence now passes without a route-order workaround.
+A ten-second local voice run also passed startup and calibration teardown,
+followed by ordinary microphone capture. The subsequent opt-in ECNS package has
+separate calibrated handset/speaker profiles and a matching shared adapter.
+A three-minute handset run, bounded speaker run and four live profile switches
+passed, preserving mute/volume and restoring microphone audio afterward.
+The installed package also passed handset/speaker switching after a normal reboot.
+Audible loopback, actual suppression quality and real calls remain unverified.
+See [audio](audio.md) and [voice](voice-calls.md).
+
+### October 14: media codecs and recording dependencies verified
+
+On installed image 71, HEVC Main/Main10, VP9 and AV1 hardware decoding
+matches software decoding byte-for-byte across sixty 720p frames each.
+HEVC hardware encoding also produces sixty valid frames with an explicit
+level 3.1. Missing MP4/Matroska, Opus and microphone-source plugins are now
+installed from matching, checksum-pinned GStreamer 1.28.7 sources;
+`scripts/phone-gst-media.sh` reproduces the build without replacing system
+libraries. A five-second synthetic video plus native microphone recording
+contains 150 H.264 frames and a five-second Opus track. See [video](video.md)
+for the acceptance limits. The actual Omarchy Camera engine also recorded
+1080p H.264 plus Opus from all four cameras. Physical sensor size now selects
+the main rear lens first; H.264 level 4.2 accommodates the front sensor's
+roughly 63 fps output. Audiovisual synchronization and perceptual quality
+still need owner testing.
+
+CAMSS `0045` now requires the two initial buffers before starting hardware.
+Tracing verified the corrected startup ordering, but front and ultrawide
+stalls still reproduce. The temporary buffer tracing has been removed;
+this is not recorded as a complete stability fix.
+
+### October 14: front-camera gain corrected
+
+The native IMX615 driver and libcamera 0.7.2-2 now match the captured
+CPH2655 front-camera exposure library: 1024/(1024-code), codes 0–1008
+(1–64x). The previous 12-bit formula wrapped the actual 10-bit register.
+Grouped control writes and the mode's VT pixel-rate metadata are also
+corrected. Clean reboot, register readback, a 150-frame RGB capture and
+20 repeated 300-frame captures passed. Low-light image quality and the
+previous intermittent capture stalls remain separate open issues. See
+[cameras](camera-plan.md).
+
+### October 14: native laser-ranging diagnostic installed
+
+Image `out/native-persistent71-tof/boot-persistent.img` is installed on
+`boot_a`, SHA256
+`31df9b0c3e0950ea85972644b07bb2bd398317b11ca5f2d4ccd4264cedf4746f`.
+Normal boot and complete partition readback passed. It extends image 70 with
+I2C hub 2 and off-by-default ToF power control. The TOF8801 responds with its
+expected ID; its stock RAM firmware and original factory calibration produce
+repeated high-confidence distance reports. The installed `range.py` command
+powers up only for a bounded sample, then releases the supplies. A 30-second
+kernel deadline also passed. RTC-woken, USB-connected deep suspend preserved
+the boot and powered the enabled sensor down correctly. Known-distance
+accuracy, clock trim and application integration remain pending. Image 70 remains available for
+recovery. See [laser ranging](tof.md).
+
+### October 14: magnetic accessory sensor installed
+
+Image `out/native-persistent70-cover/boot-persistent.img` is now installed on
+`boot_a`, SHA256
+`3c9899509eca9012be3e7dee2c18c28a0252c4f910f365184d489a7633c4fca8`.
+It adds the MXM1120 sensor and L2B supply to image 69. RAM testing passed
+identity and repeated/concurrent raw IIO reads, with L2B off between reads.
+Normal boot, automatic module loading, raw measurement and complete boot
+partition readback passed. Image 69 remains available for recovery.
+Accessory detection and screen behavior await a physical accessory test.
+See [controls](controls.md).
+
+### October 14 overnight: native NFC transport installed
+
+Image `out/native-persistent69-nci/boot-persistent.img` is now installed on
+`boot_a`, SHA256
+`acfb3b5b5220fb10a1885f6bc949c481cb9040b9410960a76149de129c9a002d`.
+It extends image 68 with the stock-wired SN220 NFC node. Normal boot, complete
+partition readback and guarded slot-success update passed. neard and the NCI
+controller start automatically, with the saved Settings preference off.
+Repeated power/discovery cycles pass; a physical NFC tag and data exchange
+remain untested. Six audio PCMs, Hyprland and the fingerprint service with
+its saved enrollment also started automatically. Image 68 remains a recovery
+artifact. See [controls](controls.md) and [hardware checklist](hardware-support.md).
+
+Camera stress testing remains open: repeated GPU-processed captures can
+stall with RDI0 overflow even though raw front captures pass. Higher camera bandwidth and additional
+libcamera buffers did not prevent the stalls. The original camera bandwidth
+configuration was restored and loaded on a normal reboot. See [camera plan](camera-plan.md).
+
+### October 14: native GNSS application integration
+
+GeoClue and its authorization agent are installed. The GNSS bridge now
+handles the modem's fresh-boot engine lock, permits local positioning only
+while needed, and restores the previous setting when the session ends.
+A GeoClue D-Bus probe obtained a fix before and after a normal phone reboot.
+The first post-reboot attempt timed out at 90 seconds indoors; a second
+attempt obtained a fix in 44 seconds. Interactive app permission prompts and
+resume still need testing. No coordinates were logged. See [GNSS](gnss.md).
+
+### October 14 review: camera/audio coexistence and fingerprint lab
+
+Installed image `out/native-persistent68-audio-camera/boot-persistent.img`
+(`f3cabadbf4286421c0abc41d546bb12503806468eb9c0b777d9cb12e5cc2d255`)
+is image 67 with the unused CCI1 master 1 disabled and its pins released.
+CCI1 had claimed GPIO164, the bottom amplifier's reset, so that amplifier
+failed to probe and the entire sound card was missing. The corrected image
+exposes all four multimedia PCMs, PipeWire speakers and microphone, and four
+cameras together. A five-second microphone recording contained signal;
+the tele delivered ten libcamera frames at about 25 fps. The amp controls
+remain at 959 (6 dB below the stock profile).
+
+A second RAM boot passed automatic audio, four-camera and Iris startup;
+H.264 hardware decoding completed without manual rebinding. Ten-frame
+libcamera runs also passed on main, front and ultrawide (approximately
+32, 63 and 30 fps in these short runs). These are frame-delivery checks,
+not image-quality, sustained-rate or stock-zoom equivalence measurements.
+Existing DSI PLL/clock disable warnings still occur at boot (also present
+in the image-67 log); the kernel is not warning-free.
+
+Image 68 was flashed to **boot_a** on October 14 after two RAM tests.
+Partition readback matches the SHA256 above; both GPT copies mark slot A
+successful. The owner confirmed normal display/touch after the installed boot.
+The kernel image is unchanged by the later module-only voice work. The private
+audio package now has opt-in hostless RX/TX voice graphs, stock calibration,
+verified DSP loopback startup and live volume/mute controls. A 30-second run
+held both hardware back ends RUNNING with amplifier clocks locked; teardown
+cleanly deregistered calibration. The installed call-audio adapter restores
+ordinary PipeWire audio after the local test. Audible loopback, real calls,
+echo/noise suppression and speaker protection remain unverified or incomplete;
+no call was placed. See [voice](voice-calls.md).
+
+Sony camera modules now report native pixel-array/crop metadata. A longer
+main-camera capture produced a recognizable scene after automatic exposure
+reached 64x analogue and 4x digital gain in the dark room. Early 20–30-frame
+samples were underexposed before AGC settled. Color, daylight quality, all-lens
+visual acceptance and stock feature parity remain pending.
+
+SSC enumeration found 94 sensor endpoints, including the Bosch BMP5 barometer,
+front TCS3720 `wise_rgb` and rear TCS3449 light, RGB, flicker and spectral
+interfaces. The standard `ambient_light` name is absent. Real pressure samples
+around 1018.8 hPa passed. A private libssc build fixes incorrectly declared
+GObject property types; full enumeration and sample logs remain private.
+
+The video startup helper now waits for videocc as well as SMEM. The session
+loads videocc after 45 seconds, later than Iris's deferred-probe timeout;
+waiting only for SMEM left the codec unbound on a fresh boot. The helper and
+fingerprint lab fixes are installed in the native root with backups under
+`/root/op13-dev/`. See [video](video.md) and
+[fingerprint](fingerprint-plan.md). Review evidence stays private under
+`out/review-20261014/`.
+
+Fingerprint enrollment and matching now pass: the owner enrolled one finger,
+it was accepted with a signed secure-OS token, a different finger was rejected,
+and matching passed again after restarting all services. Native board touch
+events and a confined legacy GPFS listener fixed interrupted captures and
+the final template save. Persistent state is on native ext4; normal reboot
+verified automatic startup and reloaded the saved enrollment. The service is
+installed for the shell's existing Security and lock-screen interface.
+See the [later PIN test](fingerprint-plan.md) for credential enrollment.
+Credential mode makes authenticated RPMB writes. Factory persist stays
+read-only.
+See [fingerprint](fingerprint-plan.md) and the new
+[complete hardware acceptance checklist](hardware-support.md).
+
+### Earlier installed checkpoint and bring-up history
 
 The installed native kernel now boots directly from `boot_a` into the ext4 Arch
 root, Adreno desktop and shared mobile shell. Repeated normal boots and clean
@@ -21,17 +603,18 @@ started, mounted the native root and initialized touch/display/ADSP, then
 failed the session's USB-network prerequisite after a DWC3 reset timeout.
 `qcom,select-utmi-as-pipe-clk` fixes USB startup; USB SSH now starts independently
 of the local desktop. No AVB verification-policy change was needed. A proposed
-VBMeta flag test was rejected by automatic review, later explicitly approved
-by the owner, and abandoned after the USB diagnosis; it was never flashed.
+VBMeta flag test was abandoned after the USB diagnosis. It was never flashed.
 
 Startup also waits for all six UFS LUNs before setting disks and partitions
 read-only, then opens only the native userdata root for writes. It mounts the
 verified root before display startup and saves early kernel/startup logs.
-Actual protection flags and saved logs were checked on-device. The installed
-image is `out/native-persistent22-audio/boot-persistent.img`, SHA256
-`31c8b49bf190b10c5f3b3fcf33814f88e6037fa12deaee5a60601c94daf12c11`
-(audio, panel control, Bluetooth in the base tree); see [recovery](recovery.md)
-for the earlier images.
+Actual protection flags and saved logs were checked on-device. The earlier installed
+image was `out/native-persistent39-watchdog/boot-persistent.img`, SHA256
+`16a953af5620200cfa33de29bba13b975890d134ced34699f2adbd412a589584`
+(installed October 13 and slot A marked successful after the owner's check:
+rail votes with the rails synced at boot, lockup detectors; before it
+`native-persistent37-camera`: camera power and IDs, torch, always-on display, NFC power switch, alert slider and IR LED, deep CPU idle and interconnect votes, modem with IPA, interrupt-driven
+touch, audio, panel control, Bluetooth in the base tree); see [recovery](recovery.md) for the earlier images.
 The earlier 120 Hz image remains a verified rollback artifact (see recovery).
 The diagnostic and USB revisions retain the probe 20 module ABI.
 
@@ -40,6 +623,134 @@ root. No physical reset is currently required. See [recovery](recovery.md) for
 stock restoration artifacts and the current boot procedure.
 
 Additional verified progress:
+
+- Cameras in the everyday image (October 14, RAM image
+  `native-persistent64-cams`, 6223105f...): image 59 plus all four cameras
+  in the DT (rotation from stock); libcamera with the software ISP and
+  autofocus works on the tele, the camera app's engine is built; the main
+  camera stalls after one frame (CSID path frame drop). See
+  [camera plan](camera-plan.md).
+- Cameras deliver frames (October 14, RAM image `native-persistent47b-cams4`):
+  main, tele and front cameras stream clean RAW10 frames through mainline
+  CAMSS (the main one needs its exposure set: at the driver's defaults its
+  frames break), the ultrawide still nothing. See [camera plan](camera-plan.md).
+
+- Suspend to RAM (October 13-14, RAM-tested image
+  `native-persistent57-pcieret`, 26403875...): PSCI system suspend works
+  with USB unbound (as unplugged), woken by the RTC; s2idle resets the SoC
+  and is not used. The unplugged reset was PCIe 0's GDSCs being cut under
+  a live L1 link (`kernel/power/0005`). Wi-Fi comes back connected or
+  blocked, across several suspends (`kernel/peach-ath12k-suspend.patch`,
+  `kernel/qrtr-mhi-new-endpoint-on-resume.patch`, modules in
+  `/opt/oneplus13-wifi`), and an idle Bluetooth controller suspends too.
+  Open: CX, AOSS and DDR never sleep in these (charging) suspends, the
+  Bluetooth controller never sleeps on its own (Peri patch and NVM not
+  loaded), and the shell's suspend adapter is not installed yet. Earlier
+  power fixes on images 51-56: UFS lane clock leak, panel off when dark,
+  display and GPU clock controllers idle (screen off unplugged, awake:
+  86 to 70-78 mA). See [power](power.md).
+
+- Test images waiting for the phone (October 13, night; RAM boot each with
+  `scripts/op13-boot.py ram IMAGE SHA256`, install new modules first with
+  `scripts/install-phone-modules.sh IMAGE/System.map MODULES`):
+  - `native-persistent59-wakelow` (4c30a528...): the newest stable RAM
+    test image, image 57's kernel (suspend to RAM, PCIe GDSC retention,
+    mainline display) plus UART14's Bluetooth wake interrupt and sleep
+    pins (image 58) and the Wi-Fi WAKE# line as active low. Images 60-63
+    are PCIe/DDR sleep experiments that reset in suspend; do not use.
+  - `native-persistent50-picture` (eba28291...): mainline display with a
+    correct picture (SPR and DSC native 4:2:2, `kernel/display/0002`,
+    `0003`, `0006`) and working screen off/on (`0004`, `0005`), both
+    owner-checked from cold boot and across screen cycles ("looks like
+    stock"); see [mainline display](display-mainline.md). Next on it: the
+    panel powered down with the screen dark, the always-on display, and the
+    unplugged measurement. The camera images below keep the bootloader
+    scanout (their DT chain has no mainline display), so they are unaffected.
+  - `native-persistent44-cams` (84980e5d...): ultrawide and front cameras,
+    with the PHY module from image 47 (programmed in reset, released last;
+    `cmn_ctrl35=0x0e` as a second try). Front camera: check the camera-top
+    mux at 0x0ac041e0 (bits 0 and 8 clear) while streaming.
+  - `native-persistent46b-main` (50bf8b49...): adds the main camera (C-PHY,
+    LYT-808) and its AK7316 lens (load `ak7375` too, or the sensor never
+    registers); `camcap.sh lyt808 5 3 /tmp/main.raw 2048x1536`.
+  - `native-persistent47b-cams4` (1e32e8c8...): all four cameras (adds the
+    LYT-600 tele on CSIPHY3 and its lens).
+  One capture attempt per boot; reboot instead of unloading CAMSS.
+
+- CAMSS (October 13, RAM-tested images `native-persistent40-camss` and
+  `native-persistent41-ultrawide`, not installed): the SM8750 CAMSS series
+  plus Qualcomm's S5KJN5 driver; test pattern frames captured end to end;
+  the ultrawide streams but its CSI-2 link to CSIPHY1 delivers nothing yet.
+  See [camera plan](camera-plan.md).
+
+- Hang recovery (October 13, session and module tree updated on the phone;
+  kernel `native-persistent39-watchdog` RAM-tested): Gunyah's watchdog
+  started at probe and pinged by the watchdog core resets the phone after
+  32 s without scheduling (bite tested: clean reset into `boot_a`), panics
+  restart after 10 s, and a kernel-warning keeper writes to disk as it goes,
+  since RAM keeps nothing across a reset here. Rail votes for CX and MMCX
+  are in place; syncing rpmhpd saves 49 mA with the screen off (unplugged:
+  126 to 77 mA).
+  See [hang recovery](hang-recovery.md) and [power](power.md).
+
+- Cameras powered and identified (October 13, image
+  `native-persistent37-camera`, installed): all four sensors answer with
+  their IDs over CCI and QUP I2C (main LYT-808, ultrawide S5KJN5, tele
+  LYT-600, front IMX615). Streaming needs CAMSS, not yet in mainline for
+  SM8750. See [camera plan](camera-plan.md).
+
+- Torch and camera plan (October 13, image `native-persistent36-torch`,
+  installed and slot A marked successful): the PM8550 flash block as
+  `white:flash`, which the shell's flashlight uses. Cameras: SM8750 CAMSS
+  is not in mainline yet and main/tele need C-PHY; see
+  [camera plan](camera-plan.md).
+
+- Always-on display and Wi-Fi power save (October 13, image
+  `native-persistent35-aod`, installed and slot A marked successful): the
+  panel's own AOD (idle) mode from stock's commands, switched by the display
+  hook when the shell shows its clock; Wi-Fi power save on (no loss, ~5 ms).
+  See [panel](panel.md).
+
+- Alert slider and IR LED (October 13, image `native-persistent33-controls`,
+  installed and slot A marked successful): a new AK09970 slider driver on
+  the sound-profile axis (the shell reads it), positions by stock's rule;
+  mainline ir-spi on SPI 5 with a supply-name fix. The middle and bottom
+  slider positions and the LED's light still need the owner. NFC is a power
+  switch as on the Pixel (off by default, Settings turns it on). See
+  [controls](controls.md).
+
+- GNSS (October 13): the modem's location engine works over QMI LOC once
+  the client gives its revision and registers as a framework client; a fix
+  indoors in about 45 s. `op13-gnss` serves NMEA on `/run/gnss-share.sock`
+  and runs the engine only while a client reads. See [gnss](gnss.md).
+
+- Speakers louder (October 13): the amps were 12 dB under stock instead of
+  6 (UCM boot sequence never ran); fixed, plus the Pixel's limiter filter.
+  Owner: much louder, clean. See [audio](audio.md).
+
+- Power, first pass (October 13, image `native-persistent30-idle`, installed
+  and slot A marked successful): DDR no longer pinned at 4224 MHz (the
+  scanout votes its bandwidth and the interconnect providers sync; 1353 MHz
+  with the screen on, down to 547 MHz off), cluster power-down and APSS
+  collapse enabled, TE interrupts only while the compositor needs vblank.
+  Ten screen off/on cycles with the modem up and the owner's check: no
+  faults. Rails, clocks and panel power remain. See [power](power.md).
+
+- Modem and its data path (October 12, image `native-persistent26-modem`,
+  installed and slot A marked successful): the stock modem firmware starts
+  with each boot, with the EFS/NV partitions served read-only, and IPA v5.5
+  carries its data (`rmnet_ipa0`). Three IPA patches: SM8750 memory and
+  endpoint data, the SMEM size and statistics TLVs the modem needs in its
+  init request, and IPA power held until the modem is offline (an orderly
+  stop no longer resets the SoC). ModemManager creates the modem over QRTR
+  (LTE and 5G NR bands). No SIM yet: the tray is empty and the eSIM has no
+  enabled profile. A modem restart after a stop still resets the SoC. See
+  [modem](modem.md).
+
+- Touch power (October 12): the S3910 reports on its attention interrupt
+  instead of 8 ms polling; an inhibited (closed) touchscreen turns its
+  interrupt off and puts the chip into deep sleep. The OnePlus display hook
+  (`adapter/display-hook.sh`) inhibits touch while the screen is dark.
 
 - Audio (October 12, image `native-persistent22-audio`, installed and slot A
   marked successful): AudioReach on the stock ADSP, WCD9395 microphones over
@@ -72,9 +783,11 @@ Additional verified progress:
   LE discovery found 27 nearby advertisers; BlueZ/mobile-shell scanning and
   three off/on cycles passed with Wi-Fi HTTPS. The complete Bluetooth stack
   was rebuilt with LE/RFCOMM/BNEP enabled. Startup validates hashes and retains
-  a failure marker if interrupted. Pairing, accessory data/audio, range and
-  suspend remain pending; a private test address is used until the factory
-  retrieval path is implemented. See [Bluetooth bring-up](bluetooth.md).
+  a failure marker if interrupted. Startup now also patches the UART-side
+  peripheral core as stock does, which gives working in-band sleep (October
+  14). Pairing, accessory data/audio, range and wake from suspend remain
+  pending; a private test address is used until the factory retrieval path
+  is implemented. See [Bluetooth bring-up](bluetooth.md).
 
 - The installed PCIe profile powers the stock-matched six Peach rails
   and enumerates Wi-Fi `17cb:110e` on a Gen1 x2 link. DWC internal MSI routing
@@ -95,7 +808,8 @@ Additional verified progress:
   passed without stale devices or new faults. Connected station removal also
   passed. Native startup verifies module/firmware hashes and skips a previous
   interrupted initialization. Factory MAC retrieval, 2.4/6 GHz association,
-  AP mode, suspend, power saving and sustained reliability remain unvalidated.
+  AP mode and sustained reliability remain unvalidated; suspend to RAM and
+  power save now work (entries above).
   See [wireless bring-up](wireless.md).
 
 - Owner verified responsive desktop and power-key wake while unplugged. The
@@ -251,8 +965,7 @@ Full Pixel parity and stock-quality 120x zoom are goals, not established support
 
 ## Bootloader unlock checkpoint
 
-After the completed photo backup, the owner authorized unlocking and asked for
-the physical confirmation instructions. `adb reboot bootloader` succeeded.
+The test began after backup. `adb reboot bootloader` succeeded.
 Fastboot reported product `sun`, slot `a`, `unlocked: no`, and
 `get_unlock_ability: 1`. `fastboot flashing unlock` returned OKAY, and the owner
 was instructed to select **Unlock the bootloader** with volume keys and confirm
@@ -269,7 +982,7 @@ Raw evidence is saved locally in `out/post-unlock-getprop.txt` and
 The owner observed brief Chinese text and a progress bar during the reset. Its
 exact content is unknown. The successful return to the same stock build and
 US identity supplies no evidence of a region conversion or failed unlock.
-After explicit owner authorization, Magisk-patched `init_boot_a` was flashed
+Magisk-patched `init_boot_a` was flashed
 and Android booted successfully. Magisk 30.7 is running and the separately
 authorized ADB Shell grant provides `uid=0`. The first native Linux RAM probe now reaches userspace and USB ACM;
 the root shell, eight CPU cores and timed Android return are verified.

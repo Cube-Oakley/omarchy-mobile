@@ -168,12 +168,14 @@ Flickable {
             font.bold: true
         }
         DetailRow { width: parent.width; label: "Battery status"; value: page.battery.status || "Unavailable" }
-        DetailRow { width: parent.width; label: "Stored charge"; value: page.amount(page.battery.charge_mah, "mAh") }
-        DetailRow { width: parent.width; label: "Reported full"; value: page.amount(page.battery.full_mah, "mAh") }
-        DetailRow { width: parent.width; label: "Design capacity"; value: page.amount(page.battery.design_mah, "mAh") }
+        DetailRow { width: parent.width; visible: page.battery.charge_mah != null; label: "Stored charge"; value: page.amount(page.battery.charge_mah, "mAh") }
+        DetailRow { width: parent.width; visible: page.battery.full_mah != null; label: "Reported full"; value: page.amount(page.battery.full_mah, "mAh") }
+        DetailRow { width: parent.width; visible: page.battery.design_mah != null; label: "Design capacity"; value: page.amount(page.battery.design_mah, "mAh") }
         DetailRow { width: parent.width; label: "Net current"; value: page.amount(page.battery.current_ma, "mA") }
         DetailRow { width: parent.width; label: "Voltage"; value: page.amount(page.battery.voltage_v, "V", 3) }
         DetailRow { width: parent.width; label: "Temperature"; value: page.amount(page.battery.temperature_c, "°C", 1) }
+        DetailRow { width: parent.width; visible: page.battery.cycles != null; label: "Charge cycles"; value: String(page.battery.cycles) }
+        DetailRow { width: parent.width; visible: page.battery.health_percent != null; label: "Battery health"; value: page.amount(page.battery.health_percent, "%") }
         Text {
             width: parent.width
             topPadding: 12
@@ -281,7 +283,7 @@ Flickable {
                 width: body.width
                 spacing: 12
                 DetailRow { width: parent.width; label: "Charger"; value: modelData.status }
-                DetailRow { width: parent.width; label: "USB input limit"; value: page.amount(modelData.input_limit_ma, "mA") }
+                DetailRow { width: parent.width; label: "Input limit"; value: page.amount(modelData.input_limit_ma, "mA") }
             }
         }
         SettingsRow {
@@ -354,7 +356,7 @@ Flickable {
         Text {
             width: parent.width
             wrapMode: Text.WordWrap
-            text: "Net current is what enters (+) or leaves (−) the battery. The USB input limit is a configured ceiling, not measured charge current."
+            text: "Net current is what enters (+) or leaves (−) the battery. The input limit is a configured ceiling, not measured charge current."
             color: MobileTheme.secondary
             font.family: MobileTheme.fontFamily
             font.pixelSize: 12

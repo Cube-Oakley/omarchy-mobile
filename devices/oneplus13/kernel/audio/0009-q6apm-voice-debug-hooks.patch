@@ -1,0 +1,44 @@
+From: Claude <noreply@anthropic.com>
+Subject: [PATCH] ASoC: q6apm: voice debugging hooks (GET_CFG dump, capture tap)
+
+Development only: while q6apm-voice's voice_debug_cfg "get" command waits,
+log the raw APM_CMD_RSP_GET_CFG payload (for example APM path delays), and
+let q6apm-voice's voice_tap parameter feed a capture graph from a module
+output inside a running call (for example a spare TX stream splitter port).
+---
+--- a/sound/soc/qcom/qdsp6/q6apm.c
++++ b/sound/soc/qcom/qdsp6/q6apm.c
+@@ -80,9 +80,20 @@
+ 		kfree(graph);
+ 		return ERR_PTR(ret);
+ 	}
+-	graph->graph = graph->speaker ? q6apm_speaker_packet(graph) :
+-		graph->voice ? q6apm_voice_graph_packet(graph) :
+-		audioreach_alloc_graph_pkt(apm, info);
++	if (graph->speaker || graph->voice) {
++		graph->graph = graph->speaker ? q6apm_speaker_packet(graph) :
++			q6apm_voice_graph_packet(graph);
++	} else {
++		u32 iid = info->src_mod_inst_id, port = info->src_mod_op_port_id;
++
++		/* Development: a voice tap feeds this capture from inside the call. */
++		if (q6apm_voice_tap(graph_id, &info->src_mod_inst_id, &info->src_mod_op_port_id))
++			dev_info(apm->dev, "graph %u fed from voice module %#x port %u\n", graph_id,
++				 info->src_mod_inst_id, info->src_mod_op_port_id);
++		graph->graph = audioreach_alloc_graph_pkt(apm, info);
++		info->src_mod_inst_id = iid;
++		info->src_mod_op_port_id = port;
++	}
+ 	if (IS_ERR(graph->graph)) {
+ 		void *err = graph->graph;
+ 
+@@ -994,6 +1005,9 @@
+ 		apm->result.opcode = hdr->opcode;
+ 		apm->result.status = data->payload_size >= 4 ?
+ 			get_unaligned_le32(data->payload) : 2;
++		if (q6apm_voice_debug_get)
++			print_hex_dump(KERN_INFO, "apm get_cfg: ", DUMP_PREFIX_OFFSET, 16, 4,
++				       data->payload, min_t(u32, data->payload_size, 512), false);
+ 		wake_up(&apm->wait);
+ 		break;
+ 	case GPR_BASIC_RSP_RESULT:

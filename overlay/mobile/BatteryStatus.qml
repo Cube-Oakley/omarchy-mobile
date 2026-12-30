@@ -6,6 +6,10 @@ import Quickshell.Io
 Item {
     id: battery
     property var state: MobileStatus.battery
+    // The bolt while on a charger, as Android shows it: charging, full, or
+    // held at the charge limit (the OnePlus 13's gauge says Discharging at
+    // 100% on the cable).
+    readonly property bool plugged: state.charging === true || (state.chargers || []).length > 0
     visible: state.available === true
     implicitWidth: visible ? content.width : 0
     implicitHeight: 24
@@ -24,12 +28,12 @@ Item {
                 Rectangle {
                     x: 2; y: 17 - height; width: 9; radius: 1
                     height: 15 * Math.max(0, Math.min(100, battery.state.capacity || 0)) / 100
-                    color: battery.state.charging ? MobileTheme.accent : MobileTheme.foreground
+                    color: battery.plugged ? MobileTheme.accent : MobileTheme.foreground
                 }
             }
             Shape {
                 anchors.fill: parent
-                visible: battery.state.charging === true
+                visible: battery.plugged
                 ShapePath {
                     strokeColor: MobileTheme.background; strokeWidth: 0.9
                     fillColor: MobileTheme.foreground

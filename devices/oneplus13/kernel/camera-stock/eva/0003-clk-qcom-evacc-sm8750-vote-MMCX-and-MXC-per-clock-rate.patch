@@ -1,0 +1,185 @@
+Subject: [PATCH] clk: qcom: evacc-sm8750: vote MMCX and MXC per clock rate
+
+[omarchy] Replaces 0002's flat NOMINAL, as power/0010 does for camcc: EVA's
+core clock source gets its rate's level from stock's evacc-sun.c table
+(1050 MHz LOW_SVS_D1, 1200 LOW_SVS, 1350 SVS, 1500 SVS_L1, 1650 NOMINAL)
+while it is prepared, never below the device tree's LOW_SVS. With the
+display off: LOW_SVS at rest, SVS_L1 while EVA works; 8 of 8 photos clean.
+---
+--- a/drivers/clk/qcom/evacc-sm8750.c
++++ b/drivers/clk/qcom/evacc-sm8750.c
+@@ -15,6 +15,7 @@
+ #include <linux/regmap.h>
+ 
+ #include <dt-bindings/clock/qcom,sm8750-evacc.h>
++#include <dt-bindings/power/qcom,rpmhpd.h>
+ 
+ #include "clk-alpha-pll.h"
+ #include "clk-branch.h"
+@@ -436,37 +437,154 @@
+ MODULE_DEVICE_TABLE(of, eva_cc_sm8750_match_table);
+ 
+ /*
+- * Mainline sets no voltage per clock rate, and the device tree asks only
+- * LOW_SVS of MMCX and MXC; stock's evacc table needs SVS from 1350 MHz and
+- * NOMINAL at EVA's top 1650 MHz (as camcc-sm8750.c, where IPE failed on
+- * LOW_SVS once the display stopped holding MMCX up). While EVA's clocks
+- * are in use, ask NOMINAL of both.
++ * Voltage per clock rate, which mainline's qcom clock drivers do not have
++ * (as camcc-sm8750.c): the device tree asks only LOW_SVS of MMCX and MXC,
++ * while stock's evacc-sun.c table gives EVA's core clock source its level
++ * per rate. While it is prepared, MMCX and MXC get that level (never below
++ * LOW_SVS), raised before a faster rate and lowered after a slower one; all
++ * under the clock framework's prepare lock.
+  */
+-static void eva_cc_sm8750_vote_nominal(struct device *dev)
++static const struct {
++	u32 level;
++	unsigned long rate;
++} eva_cc_mvs0_vdd[] = {
++	{ RPMH_REGULATOR_LEVEL_LOW_SVS_D1, 1050000000 },
++	{ RPMH_REGULATOR_LEVEL_LOW_SVS, 1200000000 },
++	{ RPMH_REGULATOR_LEVEL_SVS, 1350000000 },
++	{ RPMH_REGULATOR_LEVEL_SVS_L1, 1500000000 },
++	{ RPMH_REGULATOR_LEVEL_NOM, 1650000000 },
++};
++
++static struct {
++	struct device *pd_devs[2];
++	int num_pd_devs;
++	bool prepared;
++	u32 level, voted;
++} eva_cc_vdd_state;
++
++static u32 eva_cc_vdd_rate_level(unsigned long rate)
++{
++	int i;
++
++	for (i = 0; i < ARRAY_SIZE(eva_cc_mvs0_vdd); i++)
++		if (rate <= eva_cc_mvs0_vdd[i].rate)
++			return eva_cc_mvs0_vdd[i].level;
++	return RPMH_REGULATOR_LEVEL_TURBO;
++}
++
++static void eva_cc_vdd_vote(u32 floor)
++{
++	u32 level = max_t(u32, floor, RPMH_REGULATOR_LEVEL_LOW_SVS);
++	int i;
++
++	if (eva_cc_vdd_state.prepared)
++		level = max(level, eva_cc_vdd_state.level);
++	if (level == eva_cc_vdd_state.voted)
++		return;
++	for (i = 0; i < eva_cc_vdd_state.num_pd_devs; i++)
++		dev_pm_genpd_set_performance_state(eva_cc_vdd_state.pd_devs[i], level);
++	eva_cc_vdd_state.voted = level;
++}
++
++static int eva_cc_vdd_prepare(struct clk_hw *hw)
++{
++	eva_cc_vdd_state.level = eva_cc_vdd_rate_level(clk_hw_get_rate(hw));
++	eva_cc_vdd_state.prepared = true;
++	eva_cc_vdd_vote(0);
++	return 0;
++}
++
++static void eva_cc_vdd_unprepare(struct clk_hw *hw)
++{
++	eva_cc_vdd_state.prepared = false;
++	eva_cc_vdd_vote(0);
++}
++
++static int eva_cc_vdd_set_rate(struct clk_hw *hw, unsigned long rate,
++			       unsigned long parent_rate)
++{
++	u32 level = eva_cc_vdd_rate_level(rate);
++	int ret;
++
++	if (eva_cc_vdd_state.prepared)
++		eva_cc_vdd_vote(level);
++	ret = clk_rcg2_shared_ops.set_rate(hw, rate, parent_rate);
++	if (!ret)
++		eva_cc_vdd_state.level = level;
++	eva_cc_vdd_vote(0);
++	return ret;
++}
++
++static int eva_cc_vdd_set_rate_and_parent(struct clk_hw *hw, unsigned long rate,
++					  unsigned long parent_rate, u8 index)
++{
++	u32 level = eva_cc_vdd_rate_level(rate);
++	int ret;
++
++	if (eva_cc_vdd_state.prepared)
++		eva_cc_vdd_vote(level);
++	ret = clk_rcg2_shared_ops.set_rate_and_parent(hw, rate, parent_rate, index);
++	if (!ret)
++		eva_cc_vdd_state.level = level;
++	eva_cc_vdd_vote(0);
++	return ret;
++}
++
++static struct clk_ops eva_cc_vdd_rcg_ops;
++
++static int eva_cc_vdd_init(struct device *dev)
++{
++	struct clk_hw *hw = &eva_cc_mvs0_clk_src.clkr.hw;
++	struct clk_init_data *init;
++
++	/* registration clears init: nothing to do on a second probe */
++	if (!hw->init || hw->init->ops != &clk_rcg2_shared_ops)
++		return 0;
++	eva_cc_vdd_rcg_ops = clk_rcg2_shared_ops;
++	eva_cc_vdd_rcg_ops.prepare = eva_cc_vdd_prepare;
++	eva_cc_vdd_rcg_ops.unprepare = eva_cc_vdd_unprepare;
++	eva_cc_vdd_rcg_ops.set_rate = eva_cc_vdd_set_rate;
++	eva_cc_vdd_rcg_ops.set_rate_and_parent = eva_cc_vdd_set_rate_and_parent;
++	init = devm_kmemdup(dev, hw->init, sizeof(*init), GFP_KERNEL);
++	if (!init)
++		return -ENOMEM;
++	init->ops = &eva_cc_vdd_rcg_ops;
++	hw->init = init;
++	return 0;
++}
++
++/* After registration: MMCX's and MXC's virtual devices, "genpd:N:<dev>". */
++static void eva_cc_vdd_find_domains(struct device *dev)
+ {
+ 	struct device_link *link;
+ 
+ 	list_for_each_entry(link, &dev->links.suppliers, c_node) {
+ 		struct device *pd_dev = link->supplier;
+-
+-		/* "genpd:N:<this device>": MMCX's and MXC's virtual devices */
+ 		const char *name = strchr(dev_name(pd_dev), ':');
+ 
+ 		if (strncmp(dev_name(pd_dev), "genpd:", 6) || !name ||
+-		    !(name = strchr(name + 1, ':')) || strcmp(name + 1, dev_name(dev)))
++		    !(name = strchr(name + 1, ':')) || strcmp(name + 1, dev_name(dev)) ||
++		    eva_cc_vdd_state.num_pd_devs == ARRAY_SIZE(eva_cc_vdd_state.pd_devs))
+ 			continue;
+-		if (dev_pm_genpd_set_performance_state(pd_dev, 256))	/* NOM */
+-			dev_warn(dev, "%s: NOMINAL not set\n", dev_name(pd_dev));
++		eva_cc_vdd_state.pd_devs[eva_cc_vdd_state.num_pd_devs++] = pd_dev;
+ 	}
++	if (eva_cc_vdd_state.num_pd_devs != 2)
++		dev_warn(dev, "%d of MMCX and MXC found: no voltage per rate\n",
++			 eva_cc_vdd_state.num_pd_devs);
++	eva_cc_vdd_state.voted = 0;
++	eva_cc_vdd_vote(0);
+ }
+ 
+ static int eva_cc_sm8750_probe(struct platform_device *pdev)
+ {
+ 	int ret;
+ 
++	ret = eva_cc_vdd_init(&pdev->dev);
++	if (ret)
++		return ret;
+ 	ret = qcom_cc_probe(pdev, &eva_cc_sm8750_desc);
+ 	if (!ret)
+-		eva_cc_sm8750_vote_nominal(&pdev->dev);
++		eva_cc_vdd_find_domains(&pdev->dev);
+ 	return ret;
+ }
+ 
